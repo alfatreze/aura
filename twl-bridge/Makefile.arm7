@@ -87,7 +87,7 @@ ARCH		:= -mthumb -mcpu=arm7tdmi
 
 SPECS		?= arm7/dldi_ds_arm7.specs
 
-WARNFLAGS	:= -Wall
+WARNFLAGS	:= -Wall -Wextra -Werror
 
 ifeq ($(SOURCES_CPP),)
 	LIBS	+= -lc

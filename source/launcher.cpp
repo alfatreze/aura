@@ -101,9 +101,47 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
             EnsureDirRecursive(JoinProfileSdPath("sdmc:", aura::ProfilePaths::NdsSavesDir(activeProfile.uid8)));
         }
 
+        char resolvedSav[256]{};
+        if (!aura_resolve_effective_ds_sav_path(
+                activeProfile.isOwner,
+                activeProfile.uid8.c_str(),
+                entry.productCode.c_str(),
+                entry.ndsPath.c_str(),
+                resolvedSav,
+                sizeof(resolvedSav))) {
+            outError = "Failed resolving DS save path";
+            return false;
+        }
+
+        if (!activeProfile.isOwner) {
+            const std::string effectiveFull = JoinProfileSdPath("sdmc:", resolvedSav);
+            if (!aura_fs_file_exists(effectiveFull.c_str())) {
+                char legacySav[256]{};
+                if (aura_resolve_legacy_crc8_save(
+                        activeProfile.uid8.c_str(),
+                        entry.productCode.c_str(),
+                        entry.ndsPath.c_str(),
+                        legacySav,
+                        sizeof(legacySav))) {
+                    const std::string legacyFull = JoinProfileSdPath("sdmc:", legacySav);
+                    if (aura_fs_file_exists(legacyFull.c_str())) {
+                        if (!aura_atomic_copy_file(legacyFull.c_str(), effectiveFull.c_str())) {
+                            outError = "Failed migrating legacy CRC-8 DS .sav";
+                            return false;
+                        }
+                        AuraLog(LogLevel::Info, "Migrated legacy DS .sav -> " + effectiveFull);
+                    }
+                }
+            }
+        }
+
         // Never clobber global /_nds/nds-bootstrap.ini; atomically stage Aura's isolated ini.
         std::string ini = AuraController::BuildNdsBootstrapIni(
             entry, entry.lumaPatchOrWide, activeProfile.isOwner, activeProfile.uid8);
+        if (ini.find("SAV_PATH =") == std::string::npos) {
+            outError = "Generated nds-bootstrap.ini missing SAV_PATH";
+            return false;
+        }
         const char* destPath = "sdmc:/_aura/nds-bootstrap.ini";
         if (!aura_atomic_write_bytes(destPath, ini.data(), ini.size())) {
             outError = "Failed atomically writing /_aura/nds-bootstrap.ini";
@@ -114,13 +152,7 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
         aura_sanitize_uid8(activeProfile.uid8.c_str(), launchState.uid8);
         aura_launch_copy_clean_str(launchState.romPath, sizeof(launchState.romPath), entry.ndsPath.c_str());
         aura_launch_copy_clean_str(launchState.gameCode, sizeof(launchState.gameCode), entry.productCode.c_str());
-        aura_resolve_effective_ds_sav_path(
-            activeProfile.isOwner,
-            activeProfile.uid8.c_str(),
-            entry.productCode.c_str(),
-            entry.ndsPath.c_str(),
-            launchState.savePath,
-            sizeof(launchState.savePath));
+        aura_launch_copy_clean_str(launchState.savePath, sizeof(launchState.savePath), resolvedSav);
         aura_launch_copy_clean_str(launchState.loaderId, sizeof(launchState.loaderId), "nds-bootstrap");
         launchState.launchedAtUtc = static_cast<uint64_t>(std::time(nullptr));
         launchState.valid = true;

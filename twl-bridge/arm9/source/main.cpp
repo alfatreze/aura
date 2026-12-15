@@ -4,20 +4,32 @@
 // - RAM-staged DMA handoff to nds-bootstrap or Aura Lite via Pico-Loader (no bytewise VRAM writes)
 
 #include "aura/aura_atomic_fs.h"
+#include "aura/nds_bootstrap_tx.hpp"
 #include "picoLoader7.h"
 
 #include <fat.h>
 #include <nds.h>
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <sys/stat.h>
 
 namespace {
 
 bool FileExists(const char* path) {
     return aura_fs_file_exists(path);
+}
+
+void WaitForStartExit() {
+    std::printf("\nPress START to exit.\n");
+    while (1) {
+        swiWaitForVBlank();
+        scanKeys();
+        if (keysDown() & KEY_START) break;
+    }
 }
 
 void AppendBridgeLog(const char* line) {
@@ -41,14 +53,17 @@ bool ReadWholeAligned(const char* path, u8*& outBuf, size_t& outSize, size_t min
         std::fclose(f);
         return false;
     }
-    outBuf = static_cast<u8*>(aligned_alloc(32, (static_cast<size_t>(sz) + 31u) & ~31u));
+    const size_t rawSize = static_cast<size_t>(sz);
+    const size_t paddedSize = (rawSize + 31u) & ~31u;
+    outBuf = static_cast<u8*>(aligned_alloc(32, paddedSize));
     if (!outBuf) {
         std::fclose(f);
         return false;
     }
-    size_t n = std::fread(outBuf, 1, static_cast<size_t>(sz), f);
+    std::memset(outBuf, 0, paddedSize);
+    size_t n = std::fread(outBuf, 1, rawSize, f);
     std::fclose(f);
-    if (n != static_cast<size_t>(sz)) {
+    if (n != rawSize) {
         std::free(outBuf);
         outBuf = nullptr;
         return false;
@@ -60,17 +75,25 @@ bool ReadWholeAligned(const char* path, u8*& outBuf, size_t& outSize, size_t min
 bool BootTargetViaPicoLoader(const char* targetNdsPath, char* errOut, size_t errLen) {
     u8* buf9 = nullptr;
     size_t size9 = 0;
-    if (!ReadWholeAligned("/_pico/picoLoader9.bin", buf9, size9, 512)) {
-        std::snprintf(errOut, errLen, "Missing /_pico/picoLoader9.bin");
+    if (!ReadWholeAligned("/_pico/picoLoader9.bin", buf9, size9, PLOAD_MIN_ARM9_SIZE)) {
+        std::snprintf(errOut, errLen, "Missing or invalid /_pico/picoLoader9.bin");
         return false;
     }
     u8* buf7 = nullptr;
     size_t size7 = 0;
-    if (!ReadWholeAligned("/_pico/picoLoader7.bin", buf7, size7, sizeof(pload_header7_t))) {
+    if (!ReadWholeAligned("/_pico/picoLoader7.bin", buf7, size7, offsetof(pload_header7_t, v2))) {
         std::free(buf9);
-        std::snprintf(errOut, errLen, "Missing /_pico/picoLoader7.bin");
+        std::snprintf(errOut, errLen, "Missing or invalid /_pico/picoLoader7.bin");
         return false;
     }
+
+    bool hasSafePle1 = false;
+    if (!pload_validate_images(buf9, size9, buf7, size7, &hasSafePle1, errOut, errLen)) {
+        std::free(buf9);
+        std::free(buf7);
+        return false;
+    }
+    (void)hasSafePle1;
 
     auto* hdrRam = reinterpret_cast<pload_header7_t*>(buf7);
     hdrRam->bootDrive = PLOAD_BOOT_DRIVE_DSI_SD;
@@ -94,11 +117,11 @@ bool BootTargetViaPicoLoader(const char* targetNdsPath, char* errOut, size_t err
     vramSetBankC(VRAM_C_LCD);
     vramSetBankD(VRAM_D_LCD);
 
-    DC_FlushRange(buf9, size9);
+    DC_FlushRange(buf9, (size9 + 31u) & ~31u);
     dmaCopyHalfWords(3, buf9, (void*)0x06800000, (size9 + 1u) & ~1u);
     std::free(buf9);
 
-    DC_FlushRange(buf7, size7);
+    DC_FlushRange(buf7, (size7 + 31u) & ~31u);
     dmaCopyHalfWords(3, buf7, (void*)0x06840000, (size7 + 1u) & ~1u);
     std::free(buf7);
 
@@ -145,12 +168,8 @@ int main(void) {
     std::printf("Mode: %s\n\n", isDSiMode() ? "TWL / DSi" : "NTR");
 
     if (!fatInitDefault()) {
-        std::printf("FAT init failed.\nPress START to exit.\n");
-        while (1) {
-            swiWaitForVBlank();
-            scanKeys();
-            if (keysDown() & KEY_START) break;
-        }
+        std::printf("FAT init failed.\n");
+        WaitForStartExit();
         return 1;
     }
 
@@ -162,32 +181,61 @@ int main(void) {
     static constexpr const char* kAuraIni = "/_aura/nds-bootstrap.ini";
     static constexpr const char* kGlobalIni = "/_nds/nds-bootstrap.ini";
     static constexpr const char* kBackupIni = "/_aura/backups/nds-bootstrap.ini.bak";
-
-    aura_recover_atomic_file(kGlobalIni);
-    aura_recover_atomic_file(kBackupIni);
+    static constexpr const char* kTxJson = "/_aura/backups/nds-bootstrap.tx.json";
 
     if (FileExists(kAuraIni)) {
-        if (FileExists(kGlobalIni) && !FileExists(kBackupIni)) {
-            if (aura_atomic_copy_file(kGlobalIni, kBackupIni)) {
-                AppendBridgeLog("Backed up /_nds/nds-bootstrap.ini -> /_aura/backups/");
-            }
+        if (aura::RestoreNdsBootstrapIniTx(kGlobalIni, kBackupIni, kTxJson) ==
+            aura::BootstrapRestoreStatus::FailedPreserveEvidence) {
+            AppendBridgeLog("ABORT: Corrupt nds-bootstrap tx state before staging");
+            std::printf("Error: corrupt nds-bootstrap tx state.\nLaunch aborted to protect saves.\n");
+            WaitForStartExit();
+            return 1;
         }
-        if (aura_atomic_copy_file(kAuraIni, kGlobalIni)) {
-            std::remove(kAuraIni);
-            AppendBridgeLog("Staged Aura ini atomically to /_nds/nds-bootstrap.ini");
+        std::string txErr;
+        if (!aura::StageNdsBootstrapIniTx(kAuraIni, kGlobalIni, kBackupIni, kTxJson, "twlbridge", txErr)) {
+            AppendBridgeLog(txErr.empty() ? "ABORT: StageNdsBootstrapIniTx failed" : txErr.c_str());
+            std::printf(
+                "Error staging nds-bootstrap.ini:\n%s\nLaunch aborted.\n",
+                txErr.empty() ? "Unknown staging error" : txErr.c_str());
+            WaitForStartExit();
+            return 1;
         }
-    } else if (FileExists(kBackupIni)) {
-        // Restore user's original nds-bootstrap.ini when invoked without a pending Aura launch.
-        if (aura_atomic_copy_file(kBackupIni, kGlobalIni)) {
-            std::remove(kBackupIni);
-            AppendBridgeLog("Restored /_nds/nds-bootstrap.ini from backup");
-            std::printf("Restored original /_nds/nds-bootstrap.ini.\n");
+        AppendBridgeLog("Staged Aura ini transactionally to /_nds/nds-bootstrap.ini");
+    } else {
+        const aura::BootstrapRestoreStatus rst =
+            aura::RestoreNdsBootstrapIniTx(kGlobalIni, kBackupIni, kTxJson);
+        switch (rst) {
+            case aura::BootstrapRestoreStatus::RestoredOriginal:
+                AppendBridgeLog("Restored /_nds/nds-bootstrap.ini from tx backup");
+                std::printf("Restored original /_nds/nds-bootstrap.ini.\n");
+                break;
+            case aura::BootstrapRestoreStatus::RemovedStagedOriginalAbsent:
+                AppendBridgeLog("Removed temporary /_nds/nds-bootstrap.ini (no original)");
+                std::printf("Removed temporary /_nds/nds-bootstrap.ini.\n");
+                break;
+            case aura::BootstrapRestoreStatus::SkippedExternalModification:
+                AppendBridgeLog("Preserved externally edited /_nds/nds-bootstrap.ini");
+                std::printf("Preserved edited /_nds/nds-bootstrap.ini.\n");
+                break;
+            case aura::BootstrapRestoreStatus::FailedPreserveEvidence:
+                AppendBridgeLog("Failed restoring /_nds/nds-bootstrap.ini (evidence kept)");
+                std::printf("Restore warning: kept /_aura/backups evidence.\n");
+                break;
+            case aura::BootstrapRestoreStatus::Clean:
+                if (!FileExists(kGlobalIni) && FileExists(kBackupIni)) {
+                    if (aura_atomic_copy_file(kBackupIni, kGlobalIni)) {
+                        std::remove(kBackupIni);
+                        AppendBridgeLog("Restored legacy /_nds/nds-bootstrap.ini from backup");
+                        std::printf("Restored original /_nds/nds-bootstrap.ini.\n");
+                    }
+                }
+                break;
         }
     }
 
     const char* target = LocateBootstrapOrFallback();
     if (target) {
-        char bootErr[64]{};
+        char bootErr[128]{};
         AppendBridgeLog(target);
         std::printf("Booting %s...\n", target);
         if (!BootTargetViaPicoLoader(target, bootErr, sizeof(bootErr))) {
@@ -199,11 +247,6 @@ int main(void) {
         std::printf("Missing nds-bootstrap / Aura Lite on SD.\nCopy /_nds/nds-bootstrap.nds or /_aura/lite_3ds.nds.\n");
     }
 
-    std::printf("\nPress START to exit.\n");
-    while (1) {
-        swiWaitForVBlank();
-        scanKeys();
-        if (keysDown() & KEY_START) break;
-    }
+    WaitForStartExit();
     return 0;
 }

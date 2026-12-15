@@ -1,5 +1,6 @@
 #include "aura3ds/audio_engine.hpp"
 #include "aura/aura_atomic_fs.h"
+#include "aura/nds_bootstrap_tx.hpp"
 #include "aura3ds/cia_installer.hpp"
 #include "aura3ds/launcher.hpp"
 #include "aura3ds/logger.hpp"
@@ -140,12 +141,25 @@ int main(int, char**) {
     recoverValidated("sdmc:/_aura/settings.json", aura_validate_json_object_file);
     recoverValidated("sdmc:/_aura/shelves.json", aura_validate_json_object_file);
     recoverValidated("sdmc:/_aura/backlog.json", aura_validate_json_object_file);
-    recoverValidated("sdmc:/_nds/nds-bootstrap.ini", aura_validate_nonempty_file);
-    if (!aura_fs_file_exists("sdmc:/_nds/nds-bootstrap.ini") &&
-        aura_fs_file_exists("sdmc:/_aura/backups/nds-bootstrap.ini.bak")) {
+    const aura::BootstrapRestoreStatus bootstrapTxStatus = aura::RestoreNdsBootstrapIniTx(
+        "sdmc:/_nds/nds-bootstrap.ini",
+        "sdmc:/_aura/backups/nds-bootstrap.ini.bak",
+        "sdmc:/_aura/backups/nds-bootstrap.tx.json");
+    if (bootstrapTxStatus == aura::BootstrapRestoreStatus::RestoredOriginal) {
+        aura3ds::AuraLog(aura3ds::LogLevel::Info, "Restored /_nds/nds-bootstrap.ini from Aura tx backup");
+    } else if (bootstrapTxStatus == aura::BootstrapRestoreStatus::RemovedStagedOriginalAbsent) {
+        aura3ds::AuraLog(aura3ds::LogLevel::Info, "Removed temporary /_nds/nds-bootstrap.ini (no original existed)");
+    } else if (bootstrapTxStatus == aura::BootstrapRestoreStatus::SkippedExternalModification) {
+        aura3ds::AuraLog(aura3ds::LogLevel::Info, "Preserved externally modified /_nds/nds-bootstrap.ini");
+    } else if (bootstrapTxStatus == aura::BootstrapRestoreStatus::FailedPreserveEvidence) {
+        aura3ds::AuraLog(
+            aura3ds::LogLevel::Error,
+            "Blocked corrupt nds-bootstrap tx recovery (evidence preserved)");
+    } else if (!aura_fs_file_exists("sdmc:/_nds/nds-bootstrap.ini") &&
+               aura_fs_file_exists("sdmc:/_aura/backups/nds-bootstrap.ini.bak")) {
         if (aura_atomic_copy_file("sdmc:/_aura/backups/nds-bootstrap.ini.bak", "sdmc:/_nds/nds-bootstrap.ini")) {
             std::remove("sdmc:/_aura/backups/nds-bootstrap.ini.bak");
-            aura3ds::AuraLog(aura3ds::LogLevel::Info, "Restored /_nds/nds-bootstrap.ini backup on boot");
+            aura3ds::AuraLog(aura3ds::LogLevel::Info, "Restored /_nds/nds-bootstrap.ini legacy backup on boot");
         }
     }
     aura3ds::LoadAuraSettings(controller.State().settings);

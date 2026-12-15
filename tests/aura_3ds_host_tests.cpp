@@ -1,6 +1,8 @@
 #include "aura/aura_atomic_fs.h"
 #include "aura/aura_launch_state.h"
 #include "aura/aura_resolve_save.h"
+#include "aura/nds_bootstrap_tx.hpp"
+#include "aura/pico_loader_header.h"
 #include "aura/profiles.hpp"
 #include "aura3ds/audio_engine.hpp"
 #include "aura3ds/backdrop_fx_loader.hpp"
@@ -1867,6 +1869,205 @@ void TestWave3SelectionModalsSafeguardsConsentAndManifestGuard() {
     ++gPassed;
 }
 
+void TestWave4SaveIdentityTransferAndBootstrapTx() {
+    using namespace aura3ds;
+    const std::string pidStr = std::to_string(static_cast<unsigned>(getpid()));
+
+    // 1. P0-10: Canonical DS save identity across NTR-AMCE / AMCE and sdmc:/ / slash variants
+    {
+        char savA[256]{}, savB[256]{}, savC[256]{}, effA[256]{};
+        CHECK(aura_resolve_save(false, "alice002", "NTR-AMCE", "sdmc:/roms/nds/Mario Kart DS.nds", savA, sizeof(savA)));
+        CHECK(aura_resolve_save(false, "alice002", "AMCE", "/roms/nds/Mario Kart DS.nds", savB, sizeof(savB)));
+        CHECK(aura_resolve_save(false, "alice002", "NTR-AMCE", "sdmc:\\roms\\nds\\Mario Kart DS.nds", savC, sizeof(savC)));
+        CHECK(aura_resolve_effective_ds_sav_path(
+            false, "alice002", "NTR-AMCE", "sdmc:/roms/nds/Mario Kart DS.nds", effA, sizeof(effA)));
+
+        const std::string expected = "/_aura/p/alice002/nds/AMCE_e96525d0.sav";
+        CHECK(std::string(savA) == expected);
+        CHECK(std::string(savB) == expected);
+        CHECK(std::string(savC) == expected);
+        CHECK(std::string(effA) == expected);
+
+        TitleEntry mkds{};
+        mkds.platform = PlatformKind::NdsSd;
+        mkds.mediaType = 1;
+        mkds.name = "Mario Kart DS";
+        mkds.productCode = "NTR-AMCE";
+        mkds.ndsPath = "sdmc:/roms/nds/Mario Kart DS.nds";
+        const std::string ini = AuraController::BuildNdsBootstrapIni(mkds, false, false, "alice002");
+        CHECK(ini.find("NDS_PATH = sd:/roms/nds/Mario Kart DS.nds\n") != std::string::npos);
+        CHECK(ini.find("SAV_PATH = sd:/_aura/p/alice002/nds/AMCE_e96525d0.sav\n") != std::string::npos);
+    }
+
+    // 2. P0-11: TransferSelectedDsSaveToNextProfile archives newer dst to .prev.sav, verifies dst before move removal,
+    //    migrates legacy CRC-8 source saves, and PrepareLatestRestorePreview / BackupTitleSaveAndExtData honor activeUid
+    {
+        const std::string sdRoot = "/tmp/aura_test_wave4_p011_" + pidStr;
+        aura::swap_detail::RemoveDirRecursive(sdRoot);
+
+        AuraController ctrl;
+        aura::ProfilesManifest manifest;
+        manifest.profiles.push_back(aura::DefaultOwnerProfile());
+        aura::UserProfile alice = aura::DefaultOwnerProfile();
+        alice.uid8 = "alice002";
+        alice.displayName = "Alice";
+        alice.isOwner = false;
+        manifest.profiles.push_back(alice);
+        manifest.activeUid = "owner001";
+        ctrl.LoadProfiles(manifest);
+        ctrl.State().profileSdRoot = sdRoot;
+
+        TitleEntry mkds{};
+        mkds.platform = PlatformKind::NdsSd;
+        mkds.mediaType = 1;
+        mkds.name = "Mario Kart DS";
+        mkds.productCode = "NTR-AMCE";
+        mkds.ndsPath = "/roms/nds/Mario Kart DS.nds";
+        ctrl.SetLibrary({mkds});
+
+        char ownerRel[256]{}, aliceRel[256]{};
+        CHECK(aura_resolve_effective_ds_sav_path(true, "owner001", "NTR-AMCE", mkds.ndsPath.c_str(), ownerRel, sizeof(ownerRel)));
+        CHECK(aura_resolve_effective_ds_sav_path(false, "alice002", "NTR-AMCE", mkds.ndsPath.c_str(), aliceRel, sizeof(aliceRel)));
+        const std::string ownerFull = JoinProfileSdPath(sdRoot, ownerRel);
+        const std::string aliceFull = JoinProfileSdPath(sdRoot, aliceRel);
+        const std::string alicePrev = aliceFull + ".prev.sav";
+
+        aura::swap_detail::EnsureDirTree(ownerFull.substr(0, ownerFull.find_last_of('/')));
+        aura::swap_detail::EnsureDirTree(aliceFull.substr(0, aliceFull.find_last_of('/')));
+        CHECK(aura_atomic_write_bytes(ownerFull.c_str(), "OWNER_V1", 8));
+        CHECK(aura_atomic_write_bytes(aliceFull.c_str(), "ALICE_NEWER_SAVE", 16));
+
+        // Copy: archives Alice's existing different .sav to <dst>.prev.sav before replacing
+        CHECK(ctrl.TransferSelectedDsSaveToNextProfile(false));
+        CHECK(aura_fs_file_exists(ownerFull.c_str()));
+        CHECK(aura::swap_detail::ReadTextFile(ownerFull) == "OWNER_V1");
+        CHECK(aura::swap_detail::ReadTextFile(aliceFull) == "OWNER_V1");
+        CHECK(aura_fs_file_exists(alicePrev.c_str()));
+        CHECK(aura::swap_detail::ReadTextFile(alicePrev) == "ALICE_NEWER_SAVE");
+
+        // Move: archives Alice's existing .sav to .prev.sav, verifies destination, and removes source
+        CHECK(aura_atomic_write_bytes(ownerFull.c_str(), "OWNER_V2_MOVE", 13));
+        CHECK(aura_atomic_write_bytes(aliceFull.c_str(), "ALICE_PRE_MOVE", 14));
+        CHECK(ctrl.TransferSelectedDsSaveToNextProfile(true));
+        CHECK(!aura_fs_file_exists(ownerFull.c_str()));
+        CHECK(aura::swap_detail::ReadTextFile(aliceFull) == "OWNER_V2_MOVE");
+        CHECK(aura::swap_detail::ReadTextFile(alicePrev) == "ALICE_PRE_MOVE");
+
+        // Legacy CRC-8 source migration when canonical FNV-32 source does not exist
+        std::remove(aliceFull.c_str());
+        std::remove(alicePrev.c_str());
+        char legacyRel[256]{};
+        CHECK(aura_resolve_legacy_crc8_save("alice002", "NTR-AMCE", mkds.ndsPath.c_str(), legacyRel, sizeof(legacyRel)));
+        const std::string legacyFull = JoinProfileSdPath(sdRoot, legacyRel);
+        CHECK(aura_atomic_write_bytes(legacyFull.c_str(), "LEGACY_CRC8_DATA", 16));
+        std::string xferErr;
+        CHECK(ctrl.CopyOrMoveDsSaveBetweenProfiles(mkds, "alice002", "owner001", true, xferErr));
+        CHECK(!aura_fs_file_exists(legacyFull.c_str()));
+        CHECK(aura::swap_detail::ReadTextFile(ownerFull) == "LEGACY_CRC8_DATA");
+
+        // PrepareLatestRestorePreview & BackupTitleSaveAndExtData do not hardcode owner001
+        RestorePreview nonOwnerPrev = PrepareLatestRestorePreview(mkds, "alice002", false);
+        CHECK(nonOwnerPrev.targetProfileUid == "alice002");
+        CHECK(!nonOwnerPrev.targetProfileIsOwner);
+
+        std::string savedDir, bakErr;
+        CHECK(!BackupTitleSaveAndExtData(mkds, "slot1", savedDir, bakErr, "alice002", false));
+        CHECK(bakErr == "Live Save backup requires 3DS hardware");
+
+        aura::swap_detail::RemoveDirRecursive(sdRoot);
+    }
+
+    // 3. P1-04: StageNdsBootstrapIniTx / RestoreNdsBootstrapIniTx preserves external edits and aborts on staging failure
+    {
+        const std::string sdRoot = "/tmp/aura_test_wave4_p104_" + pidStr;
+        aura::swap_detail::RemoveDirRecursive(sdRoot);
+        aura::swap_detail::EnsureDirTree(sdRoot + "/_aura/backups");
+        aura::swap_detail::EnsureDirTree(sdRoot + "/_nds");
+
+        const std::string pendingIni = sdRoot + "/_aura/nds-bootstrap.ini";
+        const std::string globalIni = sdRoot + "/_nds/nds-bootstrap.ini";
+        const std::string backupIni = sdRoot + "/_aura/backups/nds-bootstrap.ini.bak";
+        const std::string txJson = sdRoot + "/_aura/backups/nds-bootstrap.tx.json";
+
+        // 3a. Staging failure (missing pending ini) aborts cleanly and keeps globalIni untouched
+        const std::string origIni = "[NDS-BOOTSTRAP]\nSAV_PATH = sd:/roms/nds/Original.sav\n";
+        CHECK(aura_atomic_write_bytes(globalIni.c_str(), origIni.data(), origIni.size()));
+        std::string txErr;
+        CHECK(!aura::StageNdsBootstrapIniTx(pendingIni, globalIni, backupIni, txJson, "twlbridge", txErr));
+        CHECK(!txErr.empty());
+        CHECK(aura::swap_detail::ReadTextFile(globalIni) == origIni);
+        CHECK(!aura_fs_file_exists(txJson.c_str()));
+
+        // 3b. Successful staging + clean restore
+        const std::string stagedIni = "[NDS-BOOTSTRAP]\nSAV_PATH = sd:/_aura/p/alice002/nds/AMCE_e96525d0.sav\n";
+        CHECK(aura_atomic_write_bytes(pendingIni.c_str(), stagedIni.data(), stagedIni.size()));
+        CHECK(aura::StageNdsBootstrapIniTx(pendingIni, globalIni, backupIni, txJson, "twlbridge", txErr));
+        CHECK(!aura_fs_file_exists(pendingIni.c_str()));
+        CHECK(aura::swap_detail::ReadTextFile(globalIni) == stagedIni);
+        CHECK(aura::swap_detail::ReadTextFile(backupIni) == origIni);
+        CHECK(aura_fs_file_exists(txJson.c_str()));
+
+        CHECK(aura::RestoreNdsBootstrapIniTx(globalIni, backupIni, txJson) ==
+              aura::BootstrapRestoreStatus::RestoredOriginal);
+        CHECK(aura::swap_detail::ReadTextFile(globalIni) == origIni);
+        CHECK(!aura_fs_file_exists(backupIni.c_str()));
+        CHECK(!aura_fs_file_exists(txJson.c_str()));
+
+        // 3c. External edit (e.g. TWiLight Menu++) after staging is preserved by RestoreNdsBootstrapIniTx
+        CHECK(aura_atomic_write_bytes(pendingIni.c_str(), stagedIni.data(), stagedIni.size()));
+        CHECK(aura::StageNdsBootstrapIniTx(pendingIni, globalIni, backupIni, txJson, "twlbridge", txErr));
+        const std::string userEditIni = "[NDS-BOOTSTRAP]\nSAV_PATH = sd:/roms/nds/UserTwilightEdit.sav\n";
+        CHECK(aura_atomic_write_bytes(globalIni.c_str(), userEditIni.data(), userEditIni.size()));
+        CHECK(aura::RestoreNdsBootstrapIniTx(globalIni, backupIni, txJson) ==
+              aura::BootstrapRestoreStatus::SkippedExternalModification);
+        CHECK(aura::swap_detail::ReadTextFile(globalIni) == userEditIni);
+        CHECK(!aura_fs_file_exists(backupIni.c_str()));
+        CHECK(!aura_fs_file_exists(txJson.c_str()));
+
+        // 3d. Staging when original globalIni was absent cleans up temporary ini on restore
+        std::remove(globalIni.c_str());
+        CHECK(aura_atomic_write_bytes(pendingIni.c_str(), stagedIni.data(), stagedIni.size()));
+        CHECK(aura::StageNdsBootstrapIniTx(pendingIni, globalIni, backupIni, txJson, "twlbridge", txErr));
+        CHECK(aura::RestoreNdsBootstrapIniTx(globalIni, backupIni, txJson) ==
+              aura::BootstrapRestoreStatus::RemovedStagedOriginalAbsent);
+        CHECK(!aura_fs_file_exists(globalIni.c_str()));
+
+        aura::swap_detail::RemoveDirRecursive(sdRoot);
+    }
+
+    // 4. P1-05 / P1-06: pload_validate_images validates ARM9/ARM7 bounds & PLE1 before display blanking
+    {
+        std::vector<uint8_t> arm9(1024, 0);
+        std::vector<uint8_t> arm7(2048, 0);
+        auto writeLe16 = [](uint8_t* p, uint16_t v) {
+            p[0] = static_cast<uint8_t>(v & 0xFFu);
+            p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        };
+        auto writeLe32 = [](uint8_t* p, uint32_t v) {
+            p[0] = static_cast<uint8_t>(v & 0xFFu);
+            p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+            p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+            p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+        };
+        writeLe32(arm7.data() + 0, PLOAD_ARM7_VRAM_BASE + sizeof(pload_header7_t));
+        writeLe16(arm7.data() + 10, 4u);
+        writeLe32(arm7.data() + offsetof(pload_header7_t, enhanced), PLOAD_ENHANCED_MAGIC);
+
+        bool hasPle1 = false;
+        char err[128]{};
+        CHECK(pload_validate_images(arm9.data(), arm9.size(), arm7.data(), arm7.size(), &hasPle1, err, sizeof(err)));
+        CHECK(hasPle1);
+
+        // Truncated ARM9 rejected
+        CHECK(!pload_validate_images(arm9.data(), 256, arm7.data(), arm7.size(), &hasPle1, err, sizeof(err)));
+        // Out-of-bounds entryPoint rejected
+        writeLe32(arm7.data() + 0, PLOAD_ARM7_VRAM_BASE + 4096u);
+        CHECK(!pload_validate_images(arm9.data(), arm9.size(), arm7.data(), arm7.size(), &hasPle1, err, sizeof(err)));
+    }
+
+    ++gPassed;
+}
+
 }  // namespace
 
 int main() {
@@ -1887,6 +2088,7 @@ int main() {
     TestValidatedAtomicRecoveryAndSaves();
     Test3dsSwapWave2RecoveryAndPreLaunchGuards();
     TestWave3SelectionModalsSafeguardsConsentAndManifestGuard();
+    TestWave4SaveIdentityTransferAndBootstrapTx();
 
     std::printf("=== Aura 3DS Host Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;

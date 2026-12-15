@@ -456,6 +456,17 @@ bool BackupTitleSaveAndExtData(
         std::string savPath = std::string("sdmc:") + resolvedSav;
 
         struct stat st{};
+        if (stat(savPath.c_str(), &st) != 0 && !activeIsOwner) {
+            char legacySav[192]{};
+            if (aura_resolve_legacy_crc8_save(
+                    cleanUid.c_str(), entry.productCode.c_str(), entry.ndsPath.c_str(),
+                    legacySav, sizeof(legacySav))) {
+                std::string legacyPath = std::string("sdmc:") + legacySav;
+                if (stat(legacyPath.c_str(), &st) == 0) {
+                    savPath = std::move(legacyPath);
+                }
+            }
+        }
         if (stat(savPath.c_str(), &st) != 0) {
             outError = "No DS .sav file yet for this ROM";
             return false;

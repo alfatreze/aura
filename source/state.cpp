@@ -1,6 +1,7 @@
 #include "aura3ds/state.hpp"
 #include "aura/aura_atomic_fs.h"
 #include "aura/aura_resolve_save.h"
+#include "aura/nds_bootstrap_tx.hpp"
 #include "aura3ds/profile_store.hpp"
 
 #include <algorithm>
@@ -331,8 +332,28 @@ bool AuraController::CopyOrMoveDsSaveBetweenProfiles(
 
     std::string srcFull = JoinProfileSdPath(_state.profileSdRoot, srcRel);
     std::string dstFull = JoinProfileSdPath(_state.profileSdRoot, dstRel);
+    if (!aura_fs_file_exists(srcFull.c_str()) && !fromProf->isOwner) {
+        char legacyRel[256]{};
+        if (aura_resolve_legacy_crc8_save(
+                fromProf->uid8.c_str(),
+                title.productCode.c_str(),
+                title.ndsPath.c_str(),
+                legacyRel,
+                sizeof(legacyRel))) {
+            std::string legacyFull = JoinProfileSdPath(_state.profileSdRoot, legacyRel);
+            if (aura_fs_file_exists(legacyFull.c_str())) {
+                srcFull = std::move(legacyFull);
+            }
+        }
+    }
     if (!aura_fs_file_exists(srcFull.c_str())) {
         outError = "Source DS .sav file does not exist";
+        return false;
+    }
+
+    std::string srcSha;
+    if (!aura::ComputeFileSha256Hex(srcFull, srcSha)) {
+        outError = "Failed hashing source DS .sav";
         return false;
     }
 
@@ -341,8 +362,31 @@ bool AuraController::CopyOrMoveDsSaveBetweenProfiles(
         EnsureDirRecursive(dstFull.substr(0, slash));
     }
 
+    if (aura_fs_file_exists(dstFull.c_str())) {
+        std::string dstSha;
+        const bool haveDstSha = aura::ComputeFileSha256Hex(dstFull, dstSha);
+        if (!haveDstSha || dstSha != srcSha) {
+            const std::string prevPath = dstFull + ".prev.sav";
+            if (!aura_atomic_copy_file(dstFull.c_str(), prevPath.c_str())) {
+                outError = "Failed archiving existing destination .sav to .prev.sav";
+                return false;
+            }
+            std::string prevSha;
+            if (haveDstSha && (!aura::ComputeFileSha256Hex(prevPath, prevSha) || prevSha != dstSha)) {
+                outError = "Archived .prev.sav verification mismatch";
+                return false;
+            }
+        }
+    }
+
     if (!aura_atomic_copy_file(srcFull.c_str(), dstFull.c_str())) {
         outError = "Atomic copy failed committing target .sav";
+        return false;
+    }
+
+    std::string verifiedDstSha;
+    if (!aura::ComputeFileSha256Hex(dstFull, verifiedDstSha) || verifiedDstSha != srcSha) {
+        outError = "Target .sav verification mismatch after copy; source kept intact";
         return false;
     }
 
@@ -1267,9 +1311,15 @@ std::string AuraController::BuildNdsBootstrapIni(
     bool isOwner,
     const std::string& uid8) {
 
-    const char* rawRel = aura_strip_drive_prefix(entry.ndsPath.c_str());
-    std::string ndsRel = (rawRel && rawRel[0]) ? rawRel : "/roms/nds/game.nds";
-    if (ndsRel.front() != '/') ndsRel.insert(ndsRel.begin(), '/');
+    char canonRom[256]{};
+    std::string ndsRel;
+    if (!entry.ndsPath.empty() && aura_canonicalize_rom_path(entry.ndsPath.c_str(), canonRom, sizeof(canonRom))) {
+        ndsRel = canonRom;
+    } else {
+        const char* rawRel = aura_strip_drive_prefix(entry.ndsPath.c_str());
+        ndsRel = (rawRel && rawRel[0]) ? rawRel : "/roms/nds/game.nds";
+        if (ndsRel.front() != '/') ndsRel.insert(ndsRel.begin(), '/');
+    }
     for (char& c : ndsRel) {
         if (c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
             c = '_';
