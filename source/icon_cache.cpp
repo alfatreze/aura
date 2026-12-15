@@ -175,6 +175,67 @@ bool GpuIconCache::GetOrUploadRgb565_32(uint64_t cacheKey, const uint16_t* linea
     return true;
 }
 
+bool GpuIconCache::GetOrUploadRgb565_128(
+    uint64_t cacheKey, const uint16_t* linearPixels, int w, int h, C2D_Image& outImg) {
+
+    if (!linearPixels || w <= 0 || w > 128 || h <= 0 || h > 128) return false;
+    ++_useCounter;
+    for (auto& e : _entries) {
+        if (e.valid && e.titleId == cacheKey) {
+            e.lastUsedTick = _useCounter;
+            outImg.tex = &e.tex;
+            outImg.subtex = &e.subtex;
+            return true;
+        }
+    }
+
+    EvictLruIfNeeded(_maxEntries > 0 ? _maxEntries - 1 : 0);
+
+    Entry entry;
+    entry.titleId = cacheKey;
+    entry.lastUsedTick = _useCounter;
+    if (!C3D_TexInit(&entry.tex, 128, 128, GPU_RGB565)) {
+        return false;
+    }
+    C3D_TexSetFilter(&entry.tex, GPU_LINEAR, GPU_LINEAR);
+    std::memset(entry.tex.data, 0, entry.tex.size);
+
+    u16* dst = static_cast<u16*>(entry.tex.data);
+    int tilesX = (w + 7) / 8;
+    int tilesY = (h + 7) / 8;
+    for (int ty = 0; ty < tilesY; ++ty) {
+        for (int tx = 0; tx < tilesX; ++tx) {
+            u16* dTile = dst + (ty * 16 + tx) * 64;
+            for (int py = 0; py < 8; ++py) {
+                int sy = ty * 8 + py;
+                if (sy >= h) continue;
+                for (int px = 0; px < 8; ++px) {
+                    int sx = tx * 8 + px;
+                    if (sx >= w) continue;
+                    int m = (px & 1) | ((py & 1) << 1) | ((px & 2) << 1) | ((py & 2) << 2) |
+                            ((px & 4) << 2) | ((py & 4) << 3);
+                    dTile[m] = linearPixels[sy * w + sx];
+                }
+            }
+        }
+    }
+    GSPGPU_FlushDataCache(entry.tex.data, entry.tex.size);
+
+    entry.subtex.width = static_cast<u16>(w);
+    entry.subtex.height = static_cast<u16>(h);
+    entry.subtex.left = 0.0f;
+    entry.subtex.top = 1.0f;
+    entry.subtex.right = static_cast<float>(w) / 128.0f;
+    entry.subtex.bottom = 1.0f - (static_cast<float>(h) / 128.0f);
+    entry.valid = true;
+
+    _entries.push_back(std::move(entry));
+    Entry& stored = _entries.back();
+    outImg.tex = &stored.tex;
+    outImg.subtex = &stored.subtex;
+    return true;
+}
+
 void GpuIconCache::Clear() {
     for (auto& e : _entries) {
         if (e.valid) C3D_TexDelete(&e.tex);

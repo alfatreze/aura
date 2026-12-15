@@ -546,6 +546,31 @@ void DrawTopScreenForEye(
             DrawRoundedRect(24, 28, 78, 15, 7, C2D_Color32(235, 168, 52, 225));
             DrawTextC2D(buf, font, 63, 28, 0.31f, C2D_Color32(28, 18, 8, 255), C2D_AlignCenter, "GUEST LOCK");
         }
+        if (st.activeShelfIndex >= 0 && static_cast<size_t>(st.activeShelfIndex) < st.shelves.size()) {
+            const auto& sh = st.shelves[static_cast<size_t>(st.activeShelfIndex)];
+            float sx = st.settings.kioskMode ? 108.0f : 24.0f;
+            DrawRoundedRect(sx, 28, 128, 15, 7, ToC2D(sh.accent, 65));
+            DrawTextC2D(buf, font, sx + 64, 28, 0.31f, ToC2D(accInk), C2D_AlignCenter, ("Shelf: " + sh.name).c_str());
+        }
+    } else if (st.view == AppView::Memories) {
+        DrawRoundedRect(44, 30, 312, 178, 14, cardBg);
+        DrawRoundedOutline(44, 30, 312, 178, 14, 1.2f, cardBorder);
+        if (st.memories.empty()) {
+            DrawTextC2D(buf, font, 200, 108, 0.44f, ToC2D(sub), C2D_AlignCenter, "No Rosalina screenshots found in /luma/screenshots");
+        } else {
+            const auto& pair = st.memories[st.memoryIndex % st.memories.size()];
+            C2D_Image topImg{};
+            if (!st.memoryTopRgb565.empty() && iconCache &&
+                iconCache->GetOrUploadRgb565_128(0xAE010000ULL ^ st.memoryIndex, st.memoryTopRgb565.data(), 128, 76, topImg)) {
+                C2D_ImageTint tint{};
+                C2D_PlainImageTint(&tint, C2D_Color32(255, 255, 255, 255), 0.0f);
+                C2D_DrawImageAt(topImg, 52.0f, 38.0f, 0.5f, &tint, 296.0f / 128.0f, 162.0f / 76.0f);
+            } else {
+                DrawTextC2D(buf, font, 200, 108, 0.42f, ToC2D(sub), C2D_AlignCenter, "Missing *_top.bmp");
+            }
+            DrawTextC2D(buf, font, 200, 212, 0.36f, ToC2D(txt), C2D_AlignCenter,
+                ("Memory " + std::to_string(st.memoryIndex + 1) + "/" + std::to_string(st.memories.size()) + " · " + pair.stem).c_str());
+        }
     }
 
     // Floating Toast Banner
@@ -575,15 +600,39 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
     const aura::Locale loc = controller.CurrentLocale();
     auto drawBottomDock = [&]() {
         const char* cta = (sel && sel->giftWrapped) ? "Unwrap Gift" : aura::Tr(loc, aura::UiStr::Launch);
-        DrawRoundedRect(12, 206, 202, 26, 13, ToC2D(accInk));
-        DrawTextC2D(buf, font, 113, 211, 0.44f, ToC2D(onAcc), C2D_AlignCenter, cta);
+        DrawRoundedRect(12, 206, 134, 26, 13, ToC2D(accInk));
+        DrawTextC2D(buf, font, 79, 211, 0.42f, ToC2D(onAcc), C2D_AlignCenter, cta);
 
-        DrawRoundedRect(222, 206, 86, 26, 13, cardBg);
-        DrawRoundedOutline(222, 206, 86, 26, 13, st.settings.highContrast ? 1.8f : 1.0f, cardBorder);
-        DrawTextC2D(buf, font, 265, 211, 0.40f, ToC2D(txt), C2D_AlignCenter, aura::Tr(loc, aura::UiStr::Options));
+        bool hasSearch = !st.searchQuery.empty();
+        DrawRoundedRect(152, 206, 46, 26, 13, hasSearch ? ToC2D(accInk, 55) : cardBg);
+        DrawRoundedOutline(152, 206, 46, 26, 13, 1.0f, cardBorder);
+        DrawTextC2D(buf, font, 175, 211, 0.35f, hasSearch ? ToC2D(accInk) : ToC2D(txt), C2D_AlignCenter, hasSearch ? "Clr" : "Find");
+
+        bool hasShelf = (st.activeShelfIndex >= 0);
+        DrawRoundedRect(204, 206, 48, 26, 13, hasShelf ? ToC2D(accInk, 55) : cardBg);
+        DrawRoundedOutline(204, 206, 48, 26, 13, 1.0f, cardBorder);
+        DrawTextC2D(buf, font, 228, 211, 0.35f, hasShelf ? ToC2D(accInk) : ToC2D(txt), C2D_AlignCenter, "Shelf");
+
+        DrawRoundedRect(258, 206, 50, 26, 13, cardBg);
+        DrawRoundedOutline(258, 206, 50, 26, 13, st.settings.highContrast ? 1.8f : 1.0f, cardBorder);
+        DrawTextC2D(buf, font, 283, 211, 0.35f, ToC2D(txt), C2D_AlignCenter, aura::Tr(loc, aura::UiStr::Options));
     };
 
-    if (st.view == AppView::HomeGrid) {
+    if (st.cartSpotlight.has_value()) {
+        const auto& cart = *st.cartSpotlight;
+        DrawRoundedRect(18, 26, 284, 188, 16, cardBg);
+        DrawRoundedOutline(18, 26, 284, 188, 16, 1.6f, ToC2D(accInk));
+        DrawTextC2D(buf, font, 160, 36, 0.42f, ToC2D(accInk), C2D_AlignCenter, "Slot-1 Cartridge Detected");
+        DrawTextC2D(buf, font, 160, 62, 0.46f, ToC2D(txt), C2D_AlignCenter, cart.name.c_str());
+        DrawTextC2D(buf, font, 160, 84, 0.35f, ToC2D(sub), C2D_AlignCenter, (cart.publisher + " · " + cart.productCode).c_str());
+
+        DrawRoundedRect(34, 112, 252, 28, 12, ToC2D(accInk));
+        DrawTextC2D(buf, font, 160, 119, 0.40f, ToC2D(onAcc), C2D_AlignCenter, "Launch Cartridge (A)");
+        DrawRoundedRect(34, 146, 252, 26, 12, pillBg);
+        DrawTextC2D(buf, font, 160, 152, 0.37f, ToC2D(txt), C2D_AlignCenter, "Back Up Cart Save (Y)");
+        DrawRoundedRect(34, 178, 252, 24, 11, pillBg);
+        DrawTextC2D(buf, font, 160, 183, 0.35f, ToC2D(sub), C2D_AlignCenter, "Dismiss (B)");
+    } else if (st.view == AppView::HomeGrid) {
         // Filter chips (All, 3DS, DS, Fav, Play, Log)
         const char* fLabels[6] = {"All", "3DS", "DS", "Fav", "Play", "Log"};
         for (int i = 0; i < 6; ++i) {
@@ -693,11 +742,12 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             DrawRoundedRect(170, 174, 100, 28, 11, pillBg);
             DrawTextC2D(buf, font, 220, 181, 0.38f, ToC2D(txt), C2D_AlignCenter, "Cancel");
         } else if (!st.drawerDetailsOpen) {
-            DrawRoundedRect(50, 50, 248, 28, 12, ToC2D(accInk));
-            DrawTextC2D(buf, font, 174, 56, 0.44f, ToC2D(onAcc), C2D_AlignCenter, "Launch Title (A)");
+            DrawRoundedRect(50, 44, 248, 24, 11, ToC2D(accInk));
+            DrawTextC2D(buf, font, 174, 49, 0.40f, ToC2D(onAcc), C2D_AlignCenter, "Launch Title (A)");
 
-            const char* rows[4] = {
+            const char* rows[5] = {
                 sel->favorite ? "Favorite: Pinned (X)" : "Favorite: Off (X)",
+                nullptr,
                 nullptr,
                 (sel->platform == PlatformKind::NdsSd)
                     ? (sel->lumaPatchOrWide ? "nds-bootstrap Wide: On" : "nds-bootstrap Wide: Off")
@@ -707,11 +757,20 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             char ribLine[48];
             std::snprintf(ribLine, sizeof(ribLine), "Ribbon: %s (Tap to cycle)", aura::BacklogRibbonLabel(sel->ribbon));
             rows[1] = ribLine;
+            std::string shelfRow = "Shelf: " + controller.SelectedShelfLabel();
+            rows[2] = shelfRow.c_str();
 
-            for (int r = 0; r < 4; ++r) {
-                float ry = 86.0f + r * 34.0f;
-                DrawRoundedRect(50, ry, 248, 28, 10, pillBg);
-                DrawTextC2D(buf, font, 62, ry + 6, 0.40f, (r == 3 ? ToC2D(accInk) : ToC2D(txt)), C2D_AlignLeft, rows[r]);
+            for (int r = 0; r < 5; ++r) {
+                float ry = 74.0f + r * 28.0f;
+                if (r == 2) {
+                    DrawRoundedRect(50, ry, 184, 24, 9, pillBg);
+                    DrawTextC2D(buf, font, 60, ry + 5, 0.36f, ToC2D(txt), C2D_AlignLeft, rows[r]);
+                    DrawRoundedRect(240, ry, 58, 24, 9, ToC2D(accInk, 48));
+                    DrawTextC2D(buf, font, 269, ry + 5, 0.34f, ToC2D(accInk), C2D_AlignCenter, "+New");
+                } else {
+                    DrawRoundedRect(50, ry, 248, 24, 9, pillBg);
+                    DrawTextC2D(buf, font, 60, ry + 5, 0.36f, (r == 4 ? ToC2D(accInk) : ToC2D(txt)), C2D_AlignLeft, rows[r]);
+                }
             }
         } else {
             DrawTextC2D(buf, font, 52, 50, 0.40f, ToC2D(accInk), C2D_AlignLeft, "< Back to Options");
@@ -866,11 +925,13 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
         DrawRoundedRect(80, 196, 160, 26, 13, pillBg);
         DrawTextC2D(buf, font, 160, 202, 0.40f, ToC2D(txt), C2D_AlignCenter, "Return to Home (B)");
     } else if (st.view == AppView::ToolsHub) {
-        DrawTextC2D(buf, font, 16, 12, 0.48f, ToC2D(txt), C2D_AlignLeft, "Utilities Hub");
+        DrawTextC2D(buf, font, 16, 12, 0.46f, ToC2D(txt), C2D_AlignLeft, "Utilities");
+        DrawRoundedRect(114, 10, 66, 20, 10, pillBg);
+        DrawTextC2D(buf, font, 147, 13, 0.34f, ToC2D(txt), C2D_AlignCenter, "Memories");
         DrawRoundedRect(184, 10, 64, 20, 10, ToC2D(accInk, 48));
-        DrawTextC2D(buf, font, 216, 13, 0.36f, ToC2D(accInk), C2D_AlignCenter, aura::Tr(loc, aura::UiStr::System));
-        DrawRoundedRect(256, 10, 52, 20, 10, pillBg);
-        DrawTextC2D(buf, font, 282, 13, 0.38f, ToC2D(sub), C2D_AlignCenter, "Close");
+        DrawTextC2D(buf, font, 216, 13, 0.34f, ToC2D(accInk), C2D_AlignCenter, aura::Tr(loc, aura::UiStr::System));
+        DrawRoundedRect(254, 10, 54, 20, 10, pillBg);
+        DrawTextC2D(buf, font, 281, 13, 0.35f, ToC2D(sub), C2D_AlignCenter, "Close");
 
         struct HubTile { const char* title; aura::Rgb8 col; };
         static constexpr HubTile kTiles[6] = {
@@ -982,29 +1043,61 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             DrawRoundedRect(212, 210, 96, 22, 11, pillBg);
             DrawTextC2D(buf, font, 260, 213, 0.36f, ToC2D(txt), C2D_AlignCenter, "Next >");
         } else {
-            DrawRoundedRect(16, 40, 288, 32, 11, cardBg);
-            DrawTextC2D(buf, font, 28, 48, 0.40f, ToC2D(txt), C2D_AlignLeft, "Toggle Light / Dark Mode");
+            DrawRoundedRect(16, 38, 288, 26, 9, cardBg);
+            DrawTextC2D(buf, font, 26, 44, 0.36f, ToC2D(txt), C2D_AlignLeft,
+                light ? "Mode: Light (Tap to toggle)" : "Mode: Dark (Tap to toggle)");
 
-            DrawRoundedRect(16, 78, 288, 32, 11, cardBg);
+            DrawRoundedRect(16, 68, 288, 26, 9, st.settings.autoDayNight ? ToC2D(accInk, 48) : cardBg);
+            DrawTextC2D(buf, font, 26, 74, 0.36f, ToC2D(txt), C2D_AlignLeft,
+                st.settings.autoDayNight ? "Auto Day/Night (RTC 07-19): ON" : "Auto Day/Night (RTC 07-19): OFF");
+
+            DrawRoundedRect(16, 98, 140, 26, 9, pillBg);
+            DrawTextC2D(buf, font, 86, 104, 0.33f, ToC2D(txt), C2D_AlignCenter, ("Day: " + st.settings.dayThemeId).c_str());
+            DrawRoundedRect(164, 98, 140, 26, 9, pillBg);
+            DrawTextC2D(buf, font, 234, 104, 0.33f, ToC2D(txt), C2D_AlignCenter, ("Night: " + st.settings.nightThemeId).c_str());
+
+            DrawRoundedRect(16, 128, 288, 26, 9, cardBg);
             char dStr[48];
             std::snprintf(dStr, sizeof(dStr), "3D Depth Scale: %u%% (Tap to step)", static_cast<unsigned>(st.settings.depth3dPercent));
-            DrawTextC2D(buf, font, 28, 86, 0.40f, ToC2D(txt), C2D_AlignLeft, dStr);
+            DrawTextC2D(buf, font, 26, 134, 0.36f, ToC2D(txt), C2D_AlignLeft, dStr);
 
-            DrawRoundedRect(16, 116, 288, 32, 11, st.settings.highContrast ? ToC2D(accInk, 48) : cardBg);
-            std::string hcStr = std::string(aura::Tr(loc, aura::UiStr::HighContrast)) + ": " +
-                (st.settings.highContrast ? "ON" : "OFF");
-            DrawTextC2D(buf, font, 28, 124, 0.40f, ToC2D(txt), C2D_AlignLeft, hcStr.c_str());
+            DrawRoundedRect(16, 158, 140, 26, 9, st.settings.highContrast ? ToC2D(accInk, 48) : cardBg);
+            DrawTextC2D(buf, font, 86, 164, 0.33f, ToC2D(txt), C2D_AlignCenter,
+                st.settings.highContrast ? "Contrast: High" : "Contrast: Std");
+            DrawRoundedRect(164, 158, 140, 26, 9, st.settings.reducedMotion ? ToC2D(accInk, 48) : cardBg);
+            DrawTextC2D(buf, font, 234, 164, 0.33f, ToC2D(txt), C2D_AlignCenter,
+                st.settings.reducedMotion ? "Motion: Reduced" : "Motion: Full");
 
-            DrawRoundedRect(16, 154, 288, 32, 11, st.settings.reducedMotion ? ToC2D(accInk, 48) : cardBg);
-            std::string rmStr = std::string(aura::Tr(loc, aura::UiStr::ReducedMotion)) + ": " +
-                (st.settings.reducedMotion ? "ON" : "OFF");
-            DrawTextC2D(buf, font, 28, 162, 0.40f, ToC2D(txt), C2D_AlignLeft, rmStr.c_str());
-
-            DrawRoundedRect(16, 192, 288, 32, 11, cardBg);
-            std::string langStr = std::string(aura::Tr(loc, aura::UiStr::Language)) + ": " +
-                aura::LocaleDisplayName(loc);
-            DrawTextC2D(buf, font, 28, 200, 0.40f, ToC2D(accInk), C2D_AlignLeft, langStr.c_str());
+            DrawRoundedRect(16, 188, 140, 26, 9, st.settings.audioMuted ? cardBg : ToC2D(accInk, 48));
+            DrawTextC2D(buf, font, 86, 194, 0.33f, ToC2D(txt), C2D_AlignCenter,
+                st.settings.audioMuted ? "Audio: Muted" : "Audio: Chimes ON");
+            DrawRoundedRect(164, 188, 140, 26, 9, cardBg);
+            DrawTextC2D(buf, font, 234, 194, 0.33f, ToC2D(accInk), C2D_AlignCenter,
+                (std::string("Lang: ") + aura::LocaleDisplayName(loc)).c_str());
         }
+    } else if (st.view == AppView::Memories) {
+        DrawTextC2D(buf, font, 16, 10, 0.44f, ToC2D(txt), C2D_AlignLeft, "Memories (Rosalina)");
+        DrawRoundedRect(254, 8, 54, 20, 10, pillBg);
+        DrawTextC2D(buf, font, 281, 11, 0.35f, ToC2D(sub), C2D_AlignCenter, aura::Tr(loc, aura::UiStr::Back));
+
+        DrawRoundedRect(60, 34, 200, 150, 12, cardBg);
+        DrawRoundedOutline(60, 34, 200, 150, 12, 1.0f, cardBorder);
+        C2D_Image botImg{};
+        if (!st.memories.empty() && !st.memoryBotRgb565.empty() && iconCache &&
+            iconCache->GetOrUploadRgb565_128(0xAE020000ULL ^ st.memoryIndex, st.memoryBotRgb565.data(), 128, 96, botImg)) {
+            C2D_ImageTint tint{};
+            C2D_PlainImageTint(&tint, C2D_Color32(255, 255, 255, 255), 0.0f);
+            C2D_DrawImageAt(botImg, 66.0f, 40.0f, 0.5f, &tint, 188.0f / 128.0f, 138.0f / 96.0f);
+        } else {
+            DrawTextC2D(buf, font, 160, 102, 0.38f, ToC2D(sub), C2D_AlignCenter,
+                st.memories.empty() ? "No screenshots found" : "Missing *_bot.bmp");
+        }
+        DrawRoundedRect(16, 196, 88, 28, 12, pillBg);
+        DrawTextC2D(buf, font, 60, 203, 0.38f, ToC2D(txt), C2D_AlignCenter, "< Prev");
+        DrawRoundedRect(116, 196, 88, 28, 12, pillBg);
+        DrawTextC2D(buf, font, 160, 203, 0.38f, ToC2D(txt), C2D_AlignCenter, "Next >");
+        DrawRoundedRect(216, 196, 88, 28, 12, ToC2D(accInk));
+        DrawTextC2D(buf, font, 260, 203, 0.38f, ToC2D(onAcc), C2D_AlignCenter, "Done");
     } else if (st.view == AppView::SystemSheet) {
         DrawTextC2D(buf, font, 16, 10, 0.46f, ToC2D(txt), C2D_AlignLeft, "System & Diagnostics");
         DrawRoundedRect(256, 8, 52, 20, 10, pillBg);
@@ -1109,14 +1202,51 @@ void AuraRenderer::RenderFrame(const AuraController& controller, const uint16_t*
 void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint16_t ty) {
     const auto& st = controller.State();
 
+    // Highest-priority modal: Slot-1 Cartridge Click-In Spotlight
+    if (st.cartSpotlight.has_value()) {
+        if (ty >= 110 && ty <= 140 && tx >= 32 && tx <= 288) {
+            controller.State().pendingLaunch = *st.cartSpotlight;
+            controller.State().cartSpotlight.reset();
+            return;
+        }
+        if (ty >= 144 && ty <= 174 && tx >= 32 && tx <= 288) {
+            controller.SetFilter(FilterMode::All);
+            controller.SetSearchQuery("");
+            for (size_t fi = 0; fi < controller.State().filteredIndices.size(); ++fi) {
+                if (controller.State().library[controller.State().filteredIndices[fi]].platform == PlatformKind::Slot1Cart) {
+                    controller.SelectFilteredIndex(fi);
+                    break;
+                }
+            }
+            controller.State().customBackupLabel = "cart1";
+            controller.State().requestCustomBackupLabel = true;
+            controller.State().cartSpotlight.reset();
+            return;
+        }
+        if (ty >= 176 && ty <= 206) {
+            controller.State().cartSpotlight.reset();
+            return;
+        }
+        return;
+    }
+
     // Bottom Dock hitboxes (Home / CoverFlow / BannerList)
     if (st.view == AppView::HomeGrid || st.view == AppView::CoverFlow || st.view == AppView::BannerList) {
         if (ty >= 204 && ty <= 236) {
-            if (tx >= 10 && tx <= 216) {
+            if (tx >= 10 && tx <= 148) {
                 controller.RequestLaunchSelected();
                 return;
             }
-            if (tx >= 220 && tx <= 310) {
+            if (tx >= 150 && tx <= 200) {
+                if (!st.searchQuery.empty()) controller.SetSearchQuery("");
+                else controller.State().requestSearchKeyboard = true;
+                return;
+            }
+            if (tx >= 202 && tx <= 254) {
+                controller.CycleActiveShelf();
+                return;
+            }
+            if (tx >= 256 && tx <= 310) {
                 controller.OpenView(AppView::GameDrawer);
                 return;
             }
@@ -1186,17 +1316,22 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
         }
         if (!st.drawerDetailsOpen) {
             if (tx >= 50 && tx <= 298) {
-                if (ty >= 50 && ty <= 78) { controller.RequestLaunchSelected(); return; }
-                if (ty >= 86 && ty <= 114) { controller.ToggleFavorite(); return; }
-                if (ty >= 120 && ty <= 148) { controller.CycleRibbon(); return; }
-                if (ty >= 154 && ty <= 182) { controller.TogglePatchOrWide(); return; }
-                if (ty >= 188 && ty <= 216) { controller.ToggleDrawerDetails(); return; }
+                if (ty >= 44 && ty <= 68) { controller.RequestLaunchSelected(); return; }
+                if (ty >= 74 && ty <= 98) { controller.ToggleFavorite(); return; }
+                if (ty >= 102 && ty <= 126) { controller.CycleRibbon(); return; }
+                if (ty >= 130 && ty <= 154) {
+                    if (tx >= 240) controller.State().requestNewShelfKeyboard = true;
+                    else controller.ToggleSelectedInActiveShelf();
+                    return;
+                }
+                if (ty >= 158 && ty <= 182) { controller.TogglePatchOrWide(); return; }
+                if (ty >= 186 && ty <= 212) { controller.ToggleDrawerDetails(); return; }
             }
         } else {
             if (ty >= 44 && ty <= 70) { controller.ToggleDrawerDetails(); return; }
             if (ty >= 140 && ty <= 168) {
                 if (tx >= 52 && tx <= 166) {
-                    controller.State().requestBackupSave = true;
+                    controller.State().requestCustomBackupLabel = true;
                     return;
                 }
                 if (tx >= 178 && tx <= 292) {
@@ -1302,6 +1437,7 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
         if (ty >= 88 && ty <= 140 && tx >= 48 && tx <= 272) { controller.TriggerGiftUnwrap(); return; }
         if (ty >= 194) { controller.GoBack(); return; }
     } else if (st.view == AppView::ToolsHub) {
+        if (tx >= 112 && tx <= 180 && ty <= 34) { controller.State().requestOpenMemories = true; return; }
         if (tx >= 182 && tx <= 248 && ty <= 34) { controller.OpenView(AppView::SystemSheet); return; }
         if (tx >= 252 && ty <= 34) { controller.GoBack(); return; }
         for (int i = 0; i < 6; ++i) {
@@ -1357,11 +1493,31 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
                 if (ty >= ry && ty <= ry + 38) { controller.SelectThemeByIndex(startIdx + row); return; }
             }
         } else {
-            if (ty >= 40 && ty <= 72) { controller.ToggleDarkMode(); return; }
-            if (ty >= 78 && ty <= 110) { controller.StepDepth3D(20); return; }
-            if (ty >= 116 && ty <= 148) { controller.ToggleHighContrast(); return; }
-            if (ty >= 154 && ty <= 186) { controller.ToggleReducedMotion(); return; }
-            if (ty >= 192 && ty <= 224) { controller.CycleLocale(); return; }
+            if (ty >= 38 && ty <= 64) { controller.ToggleDarkMode(); return; }
+            if (ty >= 68 && ty <= 94) { controller.ToggleAutoDayNight(); return; }
+            if (ty >= 98 && ty <= 124) {
+                if (tx < 160) controller.CycleDayTheme();
+                else controller.CycleNightTheme();
+                return;
+            }
+            if (ty >= 128 && ty <= 154) { controller.StepDepth3D(20); return; }
+            if (ty >= 158 && ty <= 184) {
+                if (tx < 160) controller.ToggleHighContrast();
+                else controller.ToggleReducedMotion();
+                return;
+            }
+            if (ty >= 188 && ty <= 216) {
+                if (tx < 160) controller.ToggleAudioMute();
+                else controller.CycleLocale();
+                return;
+            }
+        }
+    } else if (st.view == AppView::Memories) {
+        if (tx >= 252 && ty <= 32) { controller.GoBack(); return; }
+        if (ty >= 194 && ty <= 228) {
+            if (tx >= 16 && tx <= 104) { controller.State().requestStepMemory = -1; return; }
+            if (tx >= 116 && tx <= 204) { controller.State().requestStepMemory = 1; return; }
+            if (tx >= 216) { controller.GoBack(); return; }
         }
     } else if (st.view == AppView::SystemSheet) {
         if (tx >= 252 && ty <= 32) { controller.GoBack(); return; }

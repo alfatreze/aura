@@ -1,6 +1,7 @@
 #pragma once
 
 #include "aura/metadata.hpp"
+#include "aura/shelves.hpp"
 #include "aura3ds/types.hpp"
 
 #include <cstdint>
@@ -32,8 +33,15 @@ void SaveAuraSettings(const aura::AuraSettings& settings);
 void ApplySavedFavorites(std::vector<TitleEntry>& titles);
 void SaveFavorites(const std::vector<TitleEntry>& titles);
 
+/// @brief Probes the currently inserted Slot-1 cartridge (if any) without a full library rescan.
+bool TryScanInsertedCart(TitleEntry& outCart);
+
 /// @brief Loads & saves /_aura/backlog.json atomically (.part -> rename) per backlog.schema.json.
 bool LoadBacklogRibbons(std::vector<TitleEntry>& titles, const char* path = "sdmc:/_aura/backlog.json");
 bool SaveBacklogRibbons(const std::vector<TitleEntry>& titles, const char* path = "sdmc:/_aura/backlog.json");
+
+/// @brief Loads & saves /_aura/shelves.json atomically (.part -> rename) per shelves.schema.json.
+bool LoadCustomShelves(std::vector<aura::CustomShelf>& outShelves, const char* path = "sdmc:/_aura/shelves.json");
+bool SaveCustomShelves(const std::vector<aura::CustomShelf>& shelves, const char* path = "sdmc:/_aura/shelves.json");
 
 }  // namespace aura3ds

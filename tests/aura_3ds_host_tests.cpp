@@ -1,6 +1,8 @@
+#include "aura3ds/audio_engine.hpp"
 #include "aura3ds/cia_installer.hpp"
 #include "aura3ds/icon_cache.hpp"
 #include "aura3ds/logger.hpp"
+#include "aura3ds/memories.hpp"
 #include "aura3ds/push_protocol.hpp"
 #include "aura3ds/qr_scanner.hpp"
 #include "aura3ds/save_manager.hpp"
@@ -522,6 +524,107 @@ void TestV03NonceGuardRibbonsGuestLockAndSaves() {
     ++gPassed;
 }
 
+void TestTactileAudioShelvesSpotlightDayNightAndMemories() {
+    using namespace aura3ds;
+
+    // 1. Procedural ndsp PCM16 generators produce bounded non-zero waveforms
+    auto tick = GenerateFocusTickPcm16();
+    auto whoosh = GenerateDrawerWhooshPcm16();
+    auto chime = GenerateGiftChimePcm16();
+    auto bgm = GenerateAmbientBgmPcm16();
+    CHECK(!tick.empty() && !whoosh.empty() && !chime.empty() && !bgm.empty());
+    bool nonZero = false;
+    for (int16_t s : chime) {
+        if (s != 0) nonZero = true;
+    }
+    CHECK(nonZero);
+
+    // 2. Cart Click-In Spotlight, Search, Custom Shelves & Auto Day/Night
+    AuraController ctrl;
+    ctrl.InitDefaultDemoLibrary();
+
+    TitleEntry cart;
+    cart.titleId = 0x000400000011C500ULL;
+    cart.mediaType = 2;
+    cart.name = "Pokemon Omega Ruby";
+    cart.productCode = "CTR-P-ECRE";
+    cart.platform = PlatformKind::Slot1Cart;
+    ctrl.OnCartSlotTransition(false, true, &cart);
+    CHECK(ctrl.State().cartSpotlight.has_value());
+    CHECK(ctrl.State().cartSpotlight->name == "Pokemon Omega Ruby");
+    ctrl.OnCartSlotTransition(true, false, nullptr);
+    CHECK(!ctrl.State().cartSpotlight.has_value());
+
+    // Custom shelves creation + toggling + filtering + crash-safe JSON persistence
+    size_t beforeCount = ctrl.State().shelves.size();
+    ctrl.SelectFilteredIndex(0);
+    ctrl.CreateShelf("Flight Sim", true);
+    CHECK(ctrl.State().shelves.size() == beforeCount + 1);
+    CHECK(ctrl.State().filteredIndices.size() == 1);
+    CHECK(!ctrl.ToggleSelectedInActiveShelf());  // removes it
+    CHECK(ctrl.State().filteredIndices.empty());
+    ctrl.CycleActiveShelf();                     // wraps back to -1 (All)
+    ctrl.SelectFilteredIndex(0);
+    ctrl.State().activeShelfIndex = static_cast<int>(ctrl.State().shelves.size() - 1);
+    CHECK(ctrl.ToggleSelectedInActiveShelf());   // re-adds cleanly
+    ctrl.RebuildFilter();
+    CHECK(ctrl.State().filteredIndices.size() == 1);
+
+    std::string shPath = "/tmp/aura_test_shelves_" + std::to_string(static_cast<unsigned>(getpid())) + ".json";
+    std::remove(shPath.c_str());
+    CHECK(SaveCustomShelves(ctrl.State().shelves, shPath.c_str()));
+    std::vector<aura::CustomShelf> loadedShelves;
+    CHECK(LoadCustomShelves(loadedShelves, shPath.c_str()));
+    CHECK(loadedShelves.size() == ctrl.State().shelves.size());
+    CHECK(loadedShelves.back().name == "Flight Sim");
+    std::remove(shPath.c_str());
+
+    ctrl.CycleActiveShelf();  // wraps back to -1 (All)
+    ctrl.SetSearchQuery("zelda");
+    CHECK(ctrl.State().searchQuery == "zelda");
+    ctrl.SetSearchQuery("");
+
+    // Auto Day/Night theme resolution
+    ctrl.ToggleAutoDayNight();
+    CHECK(ctrl.State().settings.autoDayNight);
+    ctrl.ApplyAutoDayNightForHour(11);
+    CHECK(ctrl.State().theme.id == "sakura-light");
+    ctrl.ApplyAutoDayNightForHour(21);
+    CHECK(ctrl.State().theme.id == "sakura");
+    ctrl.ToggleAudioMute();
+    CHECK(ctrl.State().settings.audioMuted);
+
+    // 3. Rosalina Screenshot Gallery pairing & 24-bit BMP -> RGB565 decoding
+    std::string memDir = "/tmp/aura_test_mem_" + std::to_string(static_cast<unsigned>(getpid()));
+    mkdir(memDir.c_str(), 0777);
+    auto writeTinyBmp24 = [](const std::string& p) {
+        std::vector<uint8_t> bmp(54 + 4 * 4 * 3, 0);
+        bmp[0] = 'B'; bmp[1] = 'M';
+        uint32_t fsz = static_cast<uint32_t>(bmp.size());
+        bmp[2] = fsz & 0xFF; bmp[3] = (fsz >> 8) & 0xFF;
+        bmp[10] = 54;
+        bmp[14] = 40;
+        bmp[18] = 4; bmp[22] = 4;
+        bmp[26] = 1; bmp[28] = 24;
+        for (size_t off = 54; off + 2 < bmp.size(); off += 3) {
+            bmp[off] = 64; bmp[off + 1] = 128; bmp[off + 2] = 255;
+        }
+        FILE* fp = std::fopen(p.c_str(), "wb");
+        if (fp) { std::fwrite(bmp.data(), 1, bmp.size(), fp); std::fclose(fp); }
+    };
+    writeTinyBmp24(memDir + "/bot_0001_top.bmp");
+    writeTinyBmp24(memDir + "/bot_0001_bot.bmp");
+    auto pairs = ScanRosalinaScreenshots(memDir);
+    CHECK(pairs.size() == 1 && pairs[0].stem == "bot_0001");
+    std::vector<uint16_t> rgb;
+    CHECK(DecodeBmp24ToRgb565(pairs[0].topPath, 16, 12, rgb) && rgb.size() == 16 * 12);
+    CHECK(rgb[0] != 0);
+    std::remove((memDir + "/bot_0001_top.bmp").c_str());
+    std::remove((memDir + "/bot_0001_bot.bmp").c_str());
+    rmdir(memDir.c_str());
+    ++gPassed;
+}
+
 }  // namespace
 
 int main() {
@@ -535,6 +638,7 @@ int main() {
     TestHardwareScalingAndBinaryIndex();
     TestSmdhColorNotesActivityAndThemePagination();
     TestV03NonceGuardRibbonsGuestLockAndSaves();
+    TestTactileAudioShelvesSpotlightDayNightAndMemories();
 
     std::printf("=== Aura 3DS Host Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;

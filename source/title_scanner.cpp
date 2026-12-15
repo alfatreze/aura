@@ -420,6 +420,15 @@ void LoadAuraSettings(aura::AuraSettings& outSettings) {
     if (!loc.empty()) outSettings.locale = loc;
     outSettings.highContrast = extractBool("highContrast", outSettings.highContrast);
     outSettings.reducedMotion = extractBool("reducedMotion", outSettings.reducedMotion);
+    outSettings.autoDayNight = extractBool("autoDayNight", outSettings.autoDayNight);
+    std::string dt = extractStr("dayThemeId");
+    if (!dt.empty()) outSettings.dayThemeId = dt;
+    std::string nt = extractStr("nightThemeId");
+    if (!nt.empty()) outSettings.nightThemeId = nt;
+    outSettings.dayStartHour = static_cast<uint8_t>(extractInt("dayStartHour", outSettings.dayStartHour));
+    outSettings.nightStartHour = static_cast<uint8_t>(extractInt("nightStartHour", outSettings.nightStartHour));
+    outSettings.audioMuted = extractBool("audioMuted", outSettings.audioMuted);
+    outSettings.bgmEnabled = extractBool("bgmEnabled", outSettings.bgmEnabled);
     outSettings.Clamp();
 }
 
@@ -447,7 +456,14 @@ void SaveAuraSettings(const aura::AuraSettings& settings) {
         "  \"guestPin\": \"%s\",\n"
         "  \"locale\": \"%s\",\n"
         "  \"highContrast\": %s,\n"
-        "  \"reducedMotion\": %s\n"
+        "  \"reducedMotion\": %s,\n"
+        "  \"autoDayNight\": %s,\n"
+        "  \"dayThemeId\": \"%s\",\n"
+        "  \"nightThemeId\": \"%s\",\n"
+        "  \"dayStartHour\": %u,\n"
+        "  \"nightStartHour\": %u,\n"
+        "  \"audioMuted\": %s,\n"
+        "  \"bgmEnabled\": %s\n"
         "}\n",
         clean.themeId.c_str(),
         static_cast<unsigned>(clean.darkModeOverride),
@@ -461,7 +477,14 @@ void SaveAuraSettings(const aura::AuraSettings& settings) {
         clean.guestPin.c_str(),
         clean.locale.c_str(),
         clean.highContrast ? "true" : "false",
-        clean.reducedMotion ? "true" : "false");
+        clean.reducedMotion ? "true" : "false",
+        clean.autoDayNight ? "true" : "false",
+        clean.dayThemeId.c_str(),
+        clean.nightThemeId.c_str(),
+        static_cast<unsigned>(clean.dayStartHour),
+        static_cast<unsigned>(clean.nightStartHour),
+        clean.audioMuted ? "true" : "false",
+        clean.bgmEnabled ? "true" : "false");
     std::fclose(f);
     std::remove(dest);
     if (std::rename(part, dest) != 0) {
@@ -582,6 +605,154 @@ bool SaveBacklogRibbons(const std::vector<TitleEntry>& titles, const char* path)
             aura::BacklogRibbonSlug(t.ribbon));
     }
     std::fprintf(f, "\n  ]\n}\n");
+    std::fclose(f);
+    std::remove(path);
+    if (std::rename(part.c_str(), path) != 0) {
+        std::remove(part.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool TryScanInsertedCart(TitleEntry& outCart) {
+#ifdef __3DS__
+    bool cardInserted = false;
+    if (R_FAILED(FSUSER_CardSlotIsInserted(&cardInserted)) || !cardInserted) {
+        return false;
+    }
+    FS_CardType cardType = CARD_CTR;
+    FSUSER_GetCardType(&cardType);
+    if (cardType == CARD_CTR) {
+        u32 cc = 0;
+        u64 ctid = 0;
+        if (R_SUCCEEDED(AM_GetTitleCount(MEDIATYPE_GAME_CARD, &cc)) && cc > 0 &&
+            R_SUCCEEDED(AM_GetTitleList(&cc, MEDIATYPE_GAME_CARD, 1, &ctid))) {
+            outCart = TitleEntry{};
+            outCart.titleId = ctid;
+            outCart.mediaType = MEDIATYPE_GAME_CARD;
+            outCart.platform = PlatformKind::Slot1Cart;
+            outCart.name = "Game Card";
+            outCart.publisher = "Slot-1 3DS Cart";
+            char pcode[16]{};
+            if (R_SUCCEEDED(AM_GetTitleProductCode(MEDIATYPE_GAME_CARD, ctid, pcode)) && pcode[0] != 0) {
+                outCart.productCode = pcode;
+            } else {
+                outCart.productCode = "CTR-CART";
+            }
+            outCart.coverAccent = aura::Rgb8(184, 146, 255);
+            TryReadTitleSmdh(ctid, MEDIATYPE_GAME_CARD, outCart.name, outCart.publisher, outCart.smdhIcon48, outCart.coverAccent);
+            return true;
+        }
+    }
+    outCart = TitleEntry{};
+    outCart.titleId = 0x0004800000000000ULL;
+    outCart.mediaType = MEDIATYPE_GAME_CARD;
+    outCart.platform = PlatformKind::Slot1Cart;
+    outCart.name = "Slot-1 DS Cartridge";
+    outCart.publisher = "Slot-1 DS / Flashcart";
+    outCart.productCode = "NTR-SLOT1";
+    outCart.coverAccent = aura::Rgb8(184, 146, 255);
+    return true;
+#else
+    (void)outCart;
+    return false;
+#endif
+}
+
+bool LoadCustomShelves(std::vector<aura::CustomShelf>& outShelves, const char* path) {
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return false;
+    std::string text;
+    char buf[1024];
+    while (size_t n = std::fread(buf, 1, sizeof(buf), f)) {
+        text.append(buf, n);
+        if (text.size() > 256 * 1024) break;
+    }
+    std::fclose(f);
+
+    std::vector<aura::CustomShelf> parsed;
+    size_t pos = 0;
+    while ((pos = text.find("\"name\"", pos)) != std::string::npos) {
+        size_t q1 = text.find('"', pos + 6);
+        size_t q2 = (q1 != std::string::npos) ? text.find('"', q1 + 1) : std::string::npos;
+        if (q2 == std::string::npos) break;
+        std::string sname = text.substr(q1 + 1, q2 - q1 - 1);
+
+        size_t nextName = text.find("\"name\"", q2 + 1);
+        size_t blockEnd = (nextName == std::string::npos) ? text.size() : nextName;
+
+        aura::CustomShelf sh;
+        sh.id = aura::SlugifyShelfId(sname);
+        sh.name = std::move(sname);
+        sh.accent = aura::PickShelfAccent(parsed.size());
+
+        auto parseU8After = [&](const char* k, uint8_t fb) -> uint8_t {
+            size_t kp = text.find(k, q2);
+            if (kp == std::string::npos || kp >= blockEnd) return fb;
+            size_t col = text.find(':', kp);
+            if (col == std::string::npos || col >= blockEnd) return fb;
+            return static_cast<uint8_t>(std::clamp(std::atoi(text.c_str() + col + 1), 0, 255));
+        };
+        sh.accent.r = parseU8After("\"r\"", sh.accent.r);
+        sh.accent.g = parseU8After("\"g\"", sh.accent.g);
+        sh.accent.b = parseU8After("\"b\"", sh.accent.b);
+
+        size_t keysPos = text.find("\"itemKeys\"", q2);
+        if (keysPos != std::string::npos && keysPos < blockEnd) {
+            size_t arrStart = text.find('[', keysPos);
+            size_t arrEnd = (arrStart != std::string::npos) ? text.find(']', arrStart) : std::string::npos;
+            if (arrStart != std::string::npos && arrEnd != std::string::npos && arrEnd <= blockEnd) {
+                size_t cur = arrStart + 1;
+                while (cur < arrEnd) {
+                    size_t kq1 = text.find('"', cur);
+                    if (kq1 == std::string::npos || kq1 >= arrEnd) break;
+                    size_t kq2 = text.find('"', kq1 + 1);
+                    if (kq2 == std::string::npos || kq2 >= arrEnd) break;
+                    std::string item = text.substr(kq1 + 1, kq2 - kq1 - 1);
+                    if (!item.empty()) sh.itemKeys.push_back(std::move(item));
+                    cur = kq2 + 1;
+                }
+            }
+        }
+
+        if (!sh.name.empty()) parsed.push_back(std::move(sh));
+        pos = q2 + 1;
+    }
+
+    if (parsed.empty()) return false;
+    outShelves = std::move(parsed);
+    return true;
+}
+
+bool SaveCustomShelves(const std::vector<aura::CustomShelf>& shelves, const char* path) {
+#ifdef __3DS__
+    mkdir("sdmc:/_aura", 0777);
+#endif
+    std::string part = std::string(path) + ".part";
+    FILE* f = std::fopen(part.c_str(), "wb");
+    if (!f) return false;
+
+    std::fprintf(f, "{\n  \"version\": 1,\n  \"shelves\": [\n");
+    for (size_t i = 0; i < shelves.size(); ++i) {
+        const auto& sh = shelves[i];
+        std::fprintf(
+            f,
+            "    {\n"
+            "      \"id\": \"%s\",\n"
+            "      \"name\": \"%s\",\n"
+            "      \"accent\": { \"r\": %u, \"g\": %u, \"b\": %u },\n"
+            "      \"itemKeys\": [",
+            JsonEscape(sh.id).c_str(),
+            JsonEscape(sh.name).c_str(),
+            static_cast<unsigned>(sh.accent.r),
+            static_cast<unsigned>(sh.accent.g),
+            static_cast<unsigned>(sh.accent.b));
+        for (size_t j = 0; j < sh.itemKeys.size(); ++j) {
+            std::fprintf(f, "%s\"%s\"", (j == 0 ? "" : ", "), JsonEscape(sh.itemKeys[j]).c_str());
+        }
+        std::fprintf(f, "]\n    }%s\n", (i + 1 < shelves.size()) ? "," : "");
+    }
+    std::fprintf(f, "  ]\n}\n");
     std::fclose(f);
     std::remove(path);
     if (std::rename(part.c_str(), path) != 0) {

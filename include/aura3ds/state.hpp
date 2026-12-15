@@ -4,8 +4,10 @@
 #include "aura/i18n.hpp"
 #include "aura/metadata.hpp"
 #include "aura/physics.hpp"
+#include "aura/shelves.hpp"
 #include "aura/theme.hpp"
 #include "aura3ds/cia_installer.hpp"
+#include "aura3ds/memories.hpp"
 #include "aura3ds/net_receiver.hpp"
 #include "aura3ds/qr_scanner.hpp"
 #include "aura3ds/save_manager.hpp"
@@ -61,6 +63,17 @@ struct AuraAppState {
     std::optional<QrInstallRequest> pendingQrConfirm;
     std::optional<QrInstallRequest> approvedQrDownload;
 
+    // Custom Shelves, Search, Cart Spotlight & Rosalina Memories
+    std::vector<aura::CustomShelf> shelves;
+    int activeShelfIndex = -1;
+    std::string searchQuery;
+    bool lastCartInserted = false;
+    std::optional<TitleEntry> cartSpotlight;
+    std::vector<MemoryPair> memories;
+    size_t memoryIndex = 0;
+    std::vector<uint16_t> memoryTopRgb565;
+    std::vector<uint16_t> memoryBotRgb565;
+
     // Interactive hardware / service action requests
     bool requestStartQr = false;
     bool requestStopQr = false;
@@ -68,6 +81,13 @@ struct AuraAppState {
     bool requestInspectOrphans = false;
     OrphanTicketReport lastOrphanReport;
     bool requestBackupSave = false;
+    std::string customBackupLabel;
+    bool requestCustomBackupLabel = false;
+    bool requestSearchKeyboard = false;
+    bool requestNewShelfKeyboard = false;
+    bool requestOpenMemories = false;
+    int requestStepMemory = 0;
+    bool requestMuteToggle = false;
     bool requestPrepareRestore = false;
     std::optional<RestorePreview> pendingRestoreConfirm;
     bool requestConfirmRestore = false;
@@ -130,6 +150,19 @@ public:
     void ToggleDrawerDetails();
     bool ToggleGuestLock();
     bool CanAccessAdminAction(std::string& outReason) const;
+
+    // Custom Shelves, Search, Cart Spotlight & Auto Day/Night
+    void CreateShelf(const std::string& name, bool addSelected = true);
+    void CycleActiveShelf();
+    bool ToggleSelectedInActiveShelf();
+    std::string SelectedShelfLabel() const;
+    void SetSearchQuery(const std::string& query);
+    void OnCartSlotTransition(bool prevInserted, bool nowInserted, const TitleEntry* cartEntry);
+    void ToggleAutoDayNight();
+    void CycleDayTheme();
+    void CycleNightTheme();
+    bool ApplyAutoDayNightForHour(int hour24);
+    void ToggleAudioMute();
 
     void TriggerGiftUnwrap();
     void SelectThemeByIndex(size_t idx);

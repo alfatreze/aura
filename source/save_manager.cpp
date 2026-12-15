@@ -435,26 +435,39 @@ bool BackupTitleSaveAndExtData(
         return true;
     }
 
+    if (entry.platform == PlatformKind::Slot1Cart && entry.titleId == 0) {
+        outError = "Inserted Slot-1 cart has no Title ID";
+        return false;
+    }
     if (entry.titleId == 0 || entry.platform == PlatformKind::Homebrew) {
         outError = "Title has no 3DS save archive";
         return false;
     }
 
-    std::string destDir = BuildCheckpointSaveDir(entry.titleId, entry.name, false, snap);
+    std::string taggedSnap = (entry.platform == PlatformKind::Slot1Cart && snap.find("cart") == std::string::npos)
+        ? (snap + "_cart")
+        : snap;
+    std::string destDir = BuildCheckpointSaveDir(entry.titleId, entry.name, false, taggedSnap);
     std::string partDir = destDir + ".part";
     EnsureDirRecursive(BuildCheckpointSaveDir(entry.titleId, entry.name, false, ""));
     EnsureDirRecursive(partDir);
 
-    u32 archivePathData[3] = {
-        entry.mediaType,
-        static_cast<u32>(entry.titleId & 0xFFFFFFFFULL),
-        static_cast<u32>(entry.titleId >> 32),
-    };
     FS_Archive saveArch = 0;
-    Result rc = FSUSER_OpenArchive(
-        &saveArch,
-        ARCHIVE_USER_SAVEDATA,
-        FS_Path{PATH_BINARY, sizeof(archivePathData), archivePathData});
+    Result rc = -1;
+    if (entry.platform == PlatformKind::Slot1Cart) {
+        rc = FSUSER_OpenArchive(&saveArch, ARCHIVE_GAMECARD_SAVEDATA, fsMakePath(PATH_EMPTY, ""));
+    }
+    if (R_FAILED(rc)) {
+        u32 archivePathData[3] = {
+            entry.mediaType,
+            static_cast<u32>(entry.titleId & 0xFFFFFFFFULL),
+            static_cast<u32>(entry.titleId >> 32),
+        };
+        rc = FSUSER_OpenArchive(
+            &saveArch,
+            ARCHIVE_USER_SAVEDATA,
+            FS_Path{PATH_BINARY, sizeof(archivePathData), archivePathData});
+    }
     if (R_SUCCEEDED(rc)) {
         uint32_t files = 0;
         uint64_t bytes = 0;
@@ -526,16 +539,22 @@ bool RestoreTitleSaveWithSafetyBackup(
         return CopyRawFile(preview.sourceDir + "/game.sav", savPath, outError);
     }
 
-    u32 archivePathData[3] = {
-        entry.mediaType,
-        static_cast<u32>(entry.titleId & 0xFFFFFFFFULL),
-        static_cast<u32>(entry.titleId >> 32),
-    };
     FS_Archive saveArch = 0;
-    Result rc = FSUSER_OpenArchive(
-        &saveArch,
-        ARCHIVE_USER_SAVEDATA,
-        FS_Path{PATH_BINARY, sizeof(archivePathData), archivePathData});
+    Result rc = -1;
+    if (entry.platform == PlatformKind::Slot1Cart) {
+        rc = FSUSER_OpenArchive(&saveArch, ARCHIVE_GAMECARD_SAVEDATA, fsMakePath(PATH_EMPTY, ""));
+    }
+    if (R_FAILED(rc)) {
+        u32 archivePathData[3] = {
+            entry.mediaType,
+            static_cast<u32>(entry.titleId & 0xFFFFFFFFULL),
+            static_cast<u32>(entry.titleId >> 32),
+        };
+        rc = FSUSER_OpenArchive(
+            &saveArch,
+            ARCHIVE_USER_SAVEDATA,
+            FS_Path{PATH_BINARY, sizeof(archivePathData), archivePathData});
+    }
     if (R_FAILED(rc)) {
         outError = "Failed opening target User SaveData archive";
         return false;

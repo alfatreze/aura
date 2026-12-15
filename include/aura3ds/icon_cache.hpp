@@ -31,6 +31,9 @@ public:
     /// @brief Uploads or fetches a linear 32x32 RGB565 DS/DSi icon frame (keyed by banner + frameIdx).
     bool GetOrUploadRgb565_32(uint64_t cacheKey, const uint16_t* linearPixels32, C2D_Image& outImg);
 
+    /// @brief Uploads or replaces a 128x128 RGB565 screenshot preview texture (e.g. Memories).
+    bool GetOrUploadRgb565_128(uint64_t cacheKey, const uint16_t* linearPixels, int w, int h, C2D_Image& outImg);
+
     void Clear();
 
 private:

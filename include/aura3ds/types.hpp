@@ -90,6 +90,7 @@ enum class AppView : uint8_t {
     ActivityLog,
     GameNotes,
     SystemSheet,
+    Memories,
 };
 
 struct NoteStroke {

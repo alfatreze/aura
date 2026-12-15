@@ -22,6 +22,12 @@ void AuraController::InitDefaultDemoLibrary() {
         {0ULL, 2, "Lumen Multi-Switcher", "Slot-1 Flashcart", "/LUMEN_SWITCHER.nds", "SLOT-LUMN", PlatformKind::Slot1Cart, 224ULL * 1024, 9, 95, 1, false, false, false, aura::Rgb8(184, 146, 255), {}, "", {}, aura::BacklogRibbon::None},
         {0x000400000EC10000ULL, 1, "Checkpoint Saves",      "Homebrew · 3DS", "", "CTR-P-CHKP", PlatformKind::Homebrew, 4ULL * 1024 * 1024, 6, 40, 1, false, false, false, aura::Rgb8(124, 227, 216), {}, "/3ds/Checkpoint/Checkpoint.3dsx", {}, aura::BacklogRibbon::None},
     };
+    if (_state.shelves.empty()) {
+        _state.shelves = {
+            {"cozy", "Cozy", aura::PickShelfAccent(0), {"0004000000086300", "000400000018A400", "/roms/nds/Electroplankton.nds"}},
+            {"zelda", "Zelda & Action", aura::PickShelfAccent(3), {"00040000000EC300", "000400000F701200", "00040000001BFB00"}},
+        };
+    }
     SetLibrary(std::move(demo));
 
     _state.storage.totalBytes = 128ULL * 1024 * 1024 * 1024;
@@ -62,6 +68,19 @@ void AuraController::RebuildFilter() {
         prevName = cur->name;
     }
 
+    auto containsInsensitive = [](const std::string& hay, const std::string& needle) -> bool {
+        if (needle.empty()) return true;
+        auto it = std::search(hay.begin(), hay.end(), needle.begin(), needle.end(), [](char a, char b) {
+            return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
+        });
+        return it != hay.end();
+    };
+
+    const aura::CustomShelf* activeShelf =
+        (_state.activeShelfIndex >= 0 && static_cast<size_t>(_state.activeShelfIndex) < _state.shelves.size())
+            ? &_state.shelves[static_cast<size_t>(_state.activeShelfIndex)]
+            : nullptr;
+
     _state.filteredIndices.clear();
     for (size_t i = 0; i < _state.library.size(); ++i) {
         const auto& t = _state.library[i];
@@ -85,6 +104,15 @@ void AuraController::RebuildFilter() {
             case FilterMode::Backlog:
                 match = (t.ribbon == aura::BacklogRibbon::Backlog);
                 break;
+        }
+        if (match && activeShelf) {
+            std::string key = !t.ndsPath.empty() ? t.ndsPath : aura::FormatTitleIdHex(t.titleId);
+            match = aura::ShelfContainsItem(*activeShelf, key);
+        }
+        if (match && !_state.searchQuery.empty()) {
+            match = containsInsensitive(t.name, _state.searchQuery) ||
+                    containsInsensitive(t.publisher, _state.searchQuery) ||
+                    containsInsensitive(t.productCode, _state.searchQuery);
         }
         if (match) {
             _state.filteredIndices.push_back(i);
@@ -270,6 +298,172 @@ bool AuraController::CanAccessAdminAction(std::string& outReason) const {
     }
     outReason.clear();
     return true;
+}
+
+void AuraController::CreateShelf(const std::string& name, bool addSelected) {
+    if (name.empty()) return;
+    aura::CustomShelf sh;
+    sh.id = aura::SlugifyShelfId(name);
+    sh.name = name;
+    sh.accent = aura::PickShelfAccent(_state.shelves.size());
+    if (addSelected) {
+        if (const auto* sel = SelectedTitle()) {
+            std::string key = !sel->ndsPath.empty() ? sel->ndsPath : aura::FormatTitleIdHex(sel->titleId);
+            aura::ToggleShelfItem(sh, key);
+        }
+    }
+    _state.shelves.push_back(std::move(sh));
+    _state.activeShelfIndex = static_cast<int>(_state.shelves.size()) - 1;
+    RebuildFilter();
+    ShowToast("Created shelf: " + name);
+}
+
+void AuraController::CycleActiveShelf() {
+    if (_state.shelves.empty()) {
+        _state.activeShelfIndex = -1;
+        ShowToast("No custom shelves yet");
+        return;
+    }
+    if (_state.activeShelfIndex < 0) {
+        _state.activeShelfIndex = 0;
+    } else if (static_cast<size_t>(_state.activeShelfIndex + 1) < _state.shelves.size()) {
+        _state.activeShelfIndex += 1;
+    } else {
+        _state.activeShelfIndex = -1;
+    }
+    RebuildFilter();
+    if (_state.activeShelfIndex >= 0) {
+        ShowToast("Shelf: " + _state.shelves[static_cast<size_t>(_state.activeShelfIndex)].name);
+    } else {
+        ShowToast("All Shelves");
+    }
+}
+
+bool AuraController::ToggleSelectedInActiveShelf() {
+    const TitleEntry* sel = SelectedTitle();
+    if (!sel) return false;
+    if (_state.shelves.empty()) {
+        CreateShelf("Cozy");
+    }
+    size_t idx = (_state.activeShelfIndex >= 0 && static_cast<size_t>(_state.activeShelfIndex) < _state.shelves.size())
+        ? static_cast<size_t>(_state.activeShelfIndex)
+        : 0;
+    std::string key = !sel->ndsPath.empty() ? sel->ndsPath : aura::FormatTitleIdHex(sel->titleId);
+    bool added = aura::ToggleShelfItem(_state.shelves[idx], key);
+    ShowToast((added ? "Added to " : "Removed from ") + _state.shelves[idx].name);
+    if (_state.activeShelfIndex >= 0 && !added) {
+        RebuildFilter();
+    }
+    return added;
+}
+
+std::string AuraController::SelectedShelfLabel() const {
+    if (_state.shelves.empty()) return "None";
+    size_t idx = (_state.activeShelfIndex >= 0 && static_cast<size_t>(_state.activeShelfIndex) < _state.shelves.size())
+        ? static_cast<size_t>(_state.activeShelfIndex)
+        : 0;
+    const auto& sh = _state.shelves[idx];
+    if (const auto* sel = SelectedTitle()) {
+        std::string key = !sel->ndsPath.empty() ? sel->ndsPath : aura::FormatTitleIdHex(sel->titleId);
+        return sh.name + (aura::ShelfContainsItem(sh, key) ? " [In]" : " [Add]");
+    }
+    return sh.name;
+}
+
+void AuraController::SetSearchQuery(const std::string& query) {
+    _state.searchQuery = query;
+    RebuildFilter();
+    if (_state.searchQuery.empty()) {
+        ShowToast("Cleared Search");
+    } else {
+        ShowToast("Search: " + _state.searchQuery + " (" + std::to_string(_state.filteredIndices.size()) + ")");
+    }
+}
+
+void AuraController::OnCartSlotTransition(bool prevInserted, bool nowInserted, const TitleEntry* cartEntry) {
+    _state.lastCartInserted = nowInserted;
+    if (!prevInserted && nowInserted && cartEntry) {
+        _state.cartSpotlight = *cartEntry;
+        bool updated = false;
+        for (auto& existing : _state.library) {
+            if (existing.platform == PlatformKind::Slot1Cart) {
+                existing = *cartEntry;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) {
+            _state.library.insert(_state.library.begin(), *cartEntry);
+            RebuildFilter();
+        }
+        ShowToast("Cartridge clicked in: " + cartEntry->name);
+    } else if (prevInserted && !nowInserted) {
+        _state.cartSpotlight.reset();
+        ShowToast("Cartridge ejected");
+    }
+}
+
+void AuraController::ToggleAutoDayNight() {
+    _state.settings.autoDayNight = !_state.settings.autoDayNight;
+    if (_state.settings.autoDayNight) {
+        ApplyAutoDayNightForHour(_state.clockHour);
+        ShowToast("Auto Day/Night: ON (" + _state.theme.name + ")");
+    } else {
+        ShowToast("Auto Day/Night: OFF");
+    }
+}
+
+void AuraController::CycleDayTheme() {
+    const auto& themes = aura::CanonicalThemes();
+    size_t cur = 0;
+    for (size_t i = 0; i < themes.size(); ++i) {
+        if (themes[i].id == _state.settings.dayThemeId) { cur = i; break; }
+    }
+    for (size_t step = 1; step <= themes.size(); ++step) {
+        const auto& cand = themes[(cur + step) % themes.size()];
+        if (!cand.darkTheme) {
+            _state.settings.dayThemeId = cand.id;
+            ShowToast("Day Theme: " + cand.name);
+            ApplyAutoDayNightForHour(_state.clockHour);
+            return;
+        }
+    }
+}
+
+void AuraController::CycleNightTheme() {
+    const auto& themes = aura::CanonicalThemes();
+    size_t cur = 0;
+    for (size_t i = 0; i < themes.size(); ++i) {
+        if (themes[i].id == _state.settings.nightThemeId) { cur = i; break; }
+    }
+    for (size_t step = 1; step <= themes.size(); ++step) {
+        const auto& cand = themes[(cur + step) % themes.size()];
+        if (cand.darkTheme) {
+            _state.settings.nightThemeId = cand.id;
+            ShowToast("Night Theme: " + cand.name);
+            ApplyAutoDayNightForHour(_state.clockHour);
+            return;
+        }
+    }
+}
+
+bool AuraController::ApplyAutoDayNightForHour(int hour24) {
+    if (!_state.settings.autoDayNight) return false;
+    std::string targetId = aura::ResolveDayNightThemeId(_state.settings, hour24);
+    if (targetId == _state.theme.id) return false;
+    if (auto th = aura::FindCanonicalTheme(targetId)) {
+        _state.theme = *th;
+        _state.settings.themeId = th->id;
+        _state.settings.darkModeOverride = 0;
+        return true;
+    }
+    return false;
+}
+
+void AuraController::ToggleAudioMute() {
+    _state.settings.audioMuted = !_state.settings.audioMuted;
+    _state.requestMuteToggle = true;
+    ShowToast(_state.settings.audioMuted ? "Audio Muted" : "Audio Unmuted");
 }
 
 bool AuraController::TogglePatchOrWide() {
@@ -542,6 +736,9 @@ aura::Rgb8 AuraController::EffectiveAccent() const {
 }
 
 aura::Rgb8 AuraController::EffectiveAccentInk() const {
+    if (_state.activeShelfIndex >= 0 && static_cast<size_t>(_state.activeShelfIndex) < _state.shelves.size()) {
+        return aura::ContrastAccentInk(_state.shelves[static_cast<size_t>(_state.activeShelfIndex)].accent, IsLightTheme());
+    }
     return aura::ContrastAccentInk(_state.theme.primaryColor, IsLightTheme());
 }
 

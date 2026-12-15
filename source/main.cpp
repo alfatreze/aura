@@ -1,11 +1,14 @@
+#include "aura3ds/audio_engine.hpp"
 #include "aura3ds/cia_installer.hpp"
 #include "aura3ds/launcher.hpp"
 #include "aura3ds/logger.hpp"
+#include "aura3ds/memories.hpp"
 #include "aura3ds/net_receiver.hpp"
 #include "aura3ds/qr_scanner.hpp"
 #include "aura3ds/renderer.hpp"
 #include "aura3ds/save_manager.hpp"
 #include "aura3ds/state.hpp"
+#include "aura3ds/swkbd_helper.hpp"
 #include "aura3ds/title_scanner.hpp"
 
 #include <3ds.h>
@@ -48,6 +51,20 @@ void RefreshHardwareTelemetry1Hz(aura3ds::AuraAppState& st) {
         st.sdClusterSize = sdRes.clusterSize;
         st.storage.totalBytes = static_cast<uint64_t>(sdRes.clusterSize) * static_cast<uint64_t>(sdRes.totalClusters);
         st.storage.freeBytes = static_cast<uint64_t>(sdRes.clusterSize) * static_cast<uint64_t>(sdRes.freeClusters);
+    }
+}
+
+void LoadActiveMemoryPair(aura3ds::AuraAppState& st) {
+    st.memoryTopRgb565.clear();
+    st.memoryBotRgb565.clear();
+    if (st.memories.empty()) return;
+    if (st.memoryIndex >= st.memories.size()) st.memoryIndex = 0;
+    const auto& pair = st.memories[st.memoryIndex];
+    if (!pair.topPath.empty()) {
+        aura3ds::DecodeBmp24ToRgb565(pair.topPath, 128, 76, st.memoryTopRgb565);
+    }
+    if (!pair.botPath.empty()) {
+        aura3ds::DecodeBmp24ToRgb565(pair.botPath, 128, 96, st.memoryBotRgb565);
     }
 }
 
@@ -108,8 +125,18 @@ int main(int, char**) {
     if (auto th = aura::FindCanonicalTheme(controller.State().settings.themeId)) {
         controller.State().theme = *th;
     }
+    aura3ds::LoadCustomShelves(controller.State().shelves);
     controller.LoadNotesFromSd();
     RefreshHardwareTelemetry1Hz(controller.State());
+    controller.ApplyAutoDayNightForHour(controller.State().clockHour);
+
+    // Initialize Slot-1 state so we only fire Click-In Spotlight on physical insertion transitions.
+    bool initialCart = false;
+    FSUSER_CardSlotIsInserted(&initialCart);
+    controller.State().lastCartInserted = initialCart;
+
+    aura3ds::AuraAudioEngine audio;
+    audio.Init(controller.State().settings.audioMuted, controller.State().settings.bgmEnabled);
 
     // Fast boot path via binary library + SMDH cache, falling back to full AM scan on signature mismatch.
     uint32_t bootSig = aura3ds::ComputeQuickLibrarySignature();
@@ -197,6 +224,19 @@ int main(int, char**) {
         if (telemetryAccumSec >= 1.0f) {
             telemetryAccumSec = 0.0f;
             RefreshHardwareTelemetry1Hz(controller.State());
+            controller.ApplyAutoDayNightForHour(controller.State().clockHour);
+
+            bool nowCart = false;
+            if (R_SUCCEEDED(FSUSER_CardSlotIsInserted(&nowCart)) &&
+                nowCart != controller.State().lastCartInserted) {
+                aura3ds::TitleEntry cartEntry;
+                bool okCart = nowCart && aura3ds::TryScanInsertedCart(cartEntry);
+                controller.OnCartSlotTransition(
+                    controller.State().lastCartInserted,
+                    nowCart,
+                    okCart ? &cartEntry : nullptr);
+                if (nowCart && okCart) audio.PlayGiftChime();
+            }
         }
 
         if (kDown & KEY_START) {
@@ -210,17 +250,35 @@ int main(int, char**) {
                 controller.CycleMainLayout();
             }
         }
-        if (kDown & KEY_RIGHT)  controller.MoveSelection(1);
-        if (kDown & KEY_LEFT)   controller.MoveSelection(-1);
-        if (kDown & KEY_DOWN)   controller.MoveSelection(4);
-        if (kDown & KEY_UP)     controller.MoveSelection(-4);
+        if (kDown & KEY_RIGHT)  { controller.MoveSelection(1); audio.PlayFocusTick(); }
+        if (kDown & KEY_LEFT)   { controller.MoveSelection(-1); audio.PlayFocusTick(); }
+        if (kDown & KEY_DOWN)   { controller.MoveSelection(4); audio.PlayFocusTick(); }
+        if (kDown & KEY_UP)     { controller.MoveSelection(-4); audio.PlayFocusTick(); }
         if (kDown & KEY_X) {
             controller.ToggleFavorite();
             aura3ds::SaveFavorites(controller.State().library);
+            audio.PlayFocusTick();
         }
         if (kDown & KEY_Y) {
-            if (controller.State().view == aura3ds::AppView::GameDrawer) controller.GoBack();
-            else controller.OpenView(aura3ds::AppView::GameDrawer);
+            if (controller.State().cartSpotlight.has_value()) {
+                controller.SetFilter(aura3ds::FilterMode::All);
+                controller.SetSearchQuery("");
+                for (size_t fi = 0; fi < controller.State().filteredIndices.size(); ++fi) {
+                    if (controller.State().library[controller.State().filteredIndices[fi]].platform == aura3ds::PlatformKind::Slot1Cart) {
+                        controller.SelectFilteredIndex(fi);
+                        break;
+                    }
+                }
+                controller.State().customBackupLabel = "cart1";
+                controller.State().requestCustomBackupLabel = true;
+                controller.State().cartSpotlight.reset();
+            } else if (controller.State().view == aura3ds::AppView::GameDrawer) {
+                controller.GoBack();
+                audio.PlayDrawerWhoosh();
+            } else {
+                controller.OpenView(aura3ds::AppView::GameDrawer);
+                audio.PlayDrawerWhoosh();
+            }
         }
         if (kDown & KEY_L) {
             if (controller.State().view == aura3ds::AppView::GameNotes) {
@@ -241,7 +299,9 @@ int main(int, char**) {
             }
         }
         if (kDown & KEY_B) {
-            if (controller.State().pendingPushConfirm.has_value()) {
+            if (controller.State().cartSpotlight.has_value()) {
+                controller.State().cartSpotlight.reset();
+            } else if (controller.State().pendingPushConfirm.has_value()) {
                 controller.State().requestDeclinePush = true;
             } else if (controller.State().pendingQrConfirm.has_value()) {
                 controller.State().pendingQrConfirm.reset();
@@ -253,13 +313,17 @@ int main(int, char**) {
             }
         }
         if (kDown & KEY_A) {
-            if (controller.State().pendingPushConfirm.has_value()) {
+            if (controller.State().cartSpotlight.has_value()) {
+                controller.State().pendingLaunch = *controller.State().cartSpotlight;
+                controller.State().cartSpotlight.reset();
+            } else if (controller.State().pendingPushConfirm.has_value()) {
                 controller.State().requestApprovePush = true;
             } else if (controller.State().pendingQrConfirm.has_value()) {
                 controller.State().approvedQrDownload = controller.State().pendingQrConfirm;
                 controller.State().pendingQrConfirm.reset();
             } else if (controller.State().view == aura3ds::AppView::GiftUnwrap) {
                 controller.TriggerGiftUnwrap();
+                audio.PlayGiftChime();
             } else {
                 controller.RequestLaunchSelected();
             }
@@ -471,13 +535,77 @@ int main(int, char**) {
                     : "Some pending imports remain");
         }
 
+        // Native 3DS Software Keyboard (swkbd), Audio Mute, & Rosalina Memories requests
+        if (controller.State().requestMuteToggle) {
+            controller.State().requestMuteToggle = false;
+            audio.SetMuted(controller.State().settings.audioMuted);
+        }
+        if (controller.State().requestSearchKeyboard) {
+            controller.State().requestSearchKeyboard = false;
+            std::string q;
+            if (aura3ds::PromptNativeKeyboard("Search titles, publisher, or code", controller.State().searchQuery.c_str(), 40, q)) {
+                controller.SetSearchQuery(q);
+            }
+        }
+        if (controller.State().requestNewShelfKeyboard) {
+            controller.State().requestNewShelfKeyboard = false;
+            std::string shelfName;
+            if (aura3ds::PromptNativeKeyboard("New shelf name (e.g. Cozy, Zelda)", "", 28, shelfName) && !shelfName.empty()) {
+                controller.CreateShelf(shelfName);
+                aura3ds::SaveCustomShelves(controller.State().shelves);
+            }
+        }
+        if (controller.State().requestCustomBackupLabel) {
+            controller.State().requestCustomBackupLabel = false;
+            std::string initLbl = controller.State().customBackupLabel;
+            if (initLbl.empty()) {
+                if (const auto* sel = controller.SelectedTitle()) {
+                    initLbl = "slot" + std::to_string(sel->saveSlot);
+                } else {
+                    initLbl = "slot1";
+                }
+            }
+            std::string chosen;
+            if (aura3ds::PromptNativeKeyboard("Save backup label", initLbl.c_str(), 28, chosen)) {
+                controller.State().customBackupLabel = chosen;
+                controller.State().requestBackupSave = true;
+            }
+        }
+        if (controller.State().requestOpenMemories) {
+            controller.State().requestOpenMemories = false;
+            controller.State().memories = aura3ds::ScanRosalinaScreenshots();
+            controller.State().memoryIndex = 0;
+            LoadActiveMemoryPair(controller.State());
+            controller.OpenView(aura3ds::AppView::Memories);
+        }
+        if (controller.State().requestStepMemory != 0) {
+            int delta = controller.State().requestStepMemory;
+            controller.State().requestStepMemory = 0;
+            if (!controller.State().memories.empty()) {
+                size_t n = controller.State().memories.size();
+                controller.State().memoryIndex = (controller.State().memoryIndex + n + static_cast<size_t>(delta > 0 ? 1 : (n - 1))) % n;
+                LoadActiveMemoryPair(controller.State());
+            }
+        }
+        if (controller.State().view != aura3ds::AppView::Memories &&
+            (!controller.State().memoryTopRgb565.empty() || !controller.State().memoryBotRgb565.empty())) {
+            controller.State().memoryTopRgb565.clear();
+            controller.State().memoryTopRgb565.shrink_to_fit();
+            controller.State().memoryBotRgb565.clear();
+            controller.State().memoryBotRgb565.shrink_to_fit();
+        }
+
         // Library & Drawer actions: Real Save + ExtData Backup/Restore / Read-Only Orphan Audit / Confirm Uninstall
         if (controller.State().requestBackupSave) {
             controller.State().requestBackupSave = false;
             if (const auto* sel = controller.SelectedTitle()) {
                 std::string savedDir, err;
-                std::string slotLabel = "slot" + std::to_string(sel->saveSlot);
+                std::string slotLabel = !controller.State().customBackupLabel.empty()
+                    ? controller.State().customBackupLabel
+                    : ("slot" + std::to_string(sel->saveSlot));
+                controller.State().customBackupLabel.clear();
                 if (aura3ds::BackupTitleSaveAndExtData(*sel, slotLabel, savedDir, err)) {
+                    audio.PlayGiftChime();
                     controller.ShowToast("Save + ExtData backed up!");
                 } else {
                     controller.ShowToast(err.empty() ? "Save backup failed" : err);
@@ -563,7 +691,9 @@ int main(int, char**) {
     aura3ds::SaveAuraSettings(controller.State().settings);
     aura3ds::SaveFavorites(controller.State().library);
     aura3ds::SaveBacklogRibbons(controller.State().library);
+    aura3ds::SaveCustomShelves(controller.State().shelves);
     controller.SaveNotesToSd();
+    audio.Shutdown();
     renderer.Shutdown();
 
     if (socOk) socExit();
