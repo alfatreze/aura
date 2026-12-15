@@ -1,9 +1,14 @@
+#include "aura/aura_atomic_fs.h"
+#include "aura/aura_launch_state.h"
+#include "aura/aura_resolve_save.h"
+#include "aura/profiles.hpp"
 #include "aura3ds/audio_engine.hpp"
 #include "aura3ds/backdrop_fx_loader.hpp"
 #include "aura3ds/cia_installer.hpp"
 #include "aura3ds/icon_cache.hpp"
 #include "aura3ds/logger.hpp"
 #include "aura3ds/memories.hpp"
+#include "aura3ds/profile_store.hpp"
 #include "aura3ds/push_protocol.hpp"
 #include "aura3ds/qr_scanner.hpp"
 #include "aura3ds/save_manager.hpp"
@@ -736,6 +741,191 @@ void TestBackdropFxLoaderControllerAndPushV2() {
     ++gPassed;
 }
 
+void TestMultiProfilesPinThemesSaveTransferAndSharedBadge() {
+    using namespace aura3ds;
+
+    const std::string pidStr = std::to_string(static_cast<unsigned>(getpid()));
+    const std::string sdRoot = "/tmp/aura_test_profiles_" + pidStr;
+
+    // 1. Single profile auto-skips ProfilePicker on boot
+    AuraController singleCtrl;
+    singleCtrl.InitDefaultDemoLibrary();
+    aura::ProfilesManifest missingManifest;
+    CHECK(!LoadProfilesManifest(sdRoot, missingManifest));
+    CHECK(missingManifest.profiles.size() == 1);
+    CHECK(missingManifest.profiles[0].isOwner);
+    singleCtrl.LoadProfiles(missingManifest);
+    CHECK(!singleCtrl.ApplyBootProfilePolicy());
+    CHECK(singleCtrl.State().view == AppView::HomeGrid);
+
+    // 2. Multi-profile opens ProfilePicker, validates Kid-Lock PIN, and switches theme + backdropFxId
+    AuraController ctrl;
+    ctrl.InitDefaultDemoLibrary();
+    ctrl.State().profileSdRoot = sdRoot;
+    ctrl.CreateProfile("Alice", 2, "UDLR");
+    CHECK(ctrl.State().profilesManifest.profiles.size() == 2);
+    aura::UserProfile& p2 = ctrl.State().profilesManifest.profiles[1];
+    p2.themeId = "cyber-berry";
+    p2.backdropFxId = "silk-wave";
+    const std::string p2Uid = p2.uid8;
+
+    CHECK(SaveProfilesManifest(sdRoot, ctrl.State().profilesManifest));
+    aura::ProfilesManifest reloaded;
+    CHECK(LoadProfilesManifest(sdRoot, reloaded));
+    CHECK(reloaded.profiles.size() == 2);
+    CHECK(reloaded.profiles[1].uid8 == p2Uid);
+    CHECK(reloaded.profiles[1].pinCombo == "UDLR");
+
+    ctrl.LoadProfiles(reloaded);
+    CHECK(ctrl.ApplyBootProfilePolicy());
+    CHECK(ctrl.State().view == AppView::ProfilePicker);
+
+    // VerifyKidLockPin & wrong/right PIN handling
+    CHECK(!aura::VerifyKidLockPin(reloaded.profiles[1], "AAAA"));
+    CHECK(aura::VerifyKidLockPin(reloaded.profiles[1], "udlr"));
+    CHECK(!ctrl.SwitchActiveProfile(p2Uid, "AAAA"));
+    CHECK(ctrl.ActiveProfile().uid8 == "owner001");
+    CHECK(ctrl.State().theme.id == "sakura");
+
+    // Interactive PIN prompt flow
+    CHECK(ctrl.BeginSwitchOrPinPrompt(p2Uid));
+    CHECK(ctrl.State().pinPromptOpen);
+    CHECK(!ctrl.PushPinInput('U'));
+    CHECK(!ctrl.PushPinInput('D'));
+    CHECK(!ctrl.PushPinInput('L'));
+    CHECK(ctrl.PushPinInput('R'));
+    CHECK(!ctrl.State().pinPromptOpen);
+    CHECK(ctrl.ActiveProfile().uid8 == p2Uid);
+    CHECK(ctrl.State().theme.id == "cyber-berry");
+    CHECK(ctrl.State().settings.themeId == "cyber-berry");
+    CHECK(ctrl.State().settings.backdropFxId == "silk-wave");
+    CHECK(ctrl.State().view == AppView::HomeGrid);
+
+    // Per-profile favorites isolation & Owner fallback
+    ctrl.SelectFilteredIndex(0);
+    ctrl.ToggleFavorite();
+    CHECK(SaveProfileFavorites(sdRoot, p2Uid, false, ctrl.State().library));
+    CHECK(ctrl.SwitchActiveProfile("owner001"));
+    CHECK(ctrl.State().theme.id == "sakura");
+    CHECK(ctrl.State().settings.backdropFxId == "prism-rays");
+
+    // Verify Owner favorites fallback from /_aura/favorites.txt when owner favorites.json is absent
+    std::string legacyFavPath = JoinProfileSdPath(sdRoot, "/_aura/favorites.txt");
+    EnsureDirRecursive(JoinProfileSdPath(sdRoot, "/_aura"));
+    std::remove(JoinProfileSdPath(sdRoot, aura::ProfilePaths::FavoritesPath("owner001")).c_str());
+    std::string legacyKey = aura::FormatTitleIdHex(ctrl.State().library[2].titleId) + "\n";
+    CHECK(aura_atomic_write_bytes(legacyFavPath.c_str(), legacyKey.data(), legacyKey.size()));
+    for (auto& t : ctrl.State().library) t.favorite = false;
+    CHECK(LoadProfileFavorites(sdRoot, "owner001", true, ctrl.State().library));
+    CHECK(!ctrl.State().library[0].favorite && ctrl.State().library[2].favorite);
+    std::remove(legacyFavPath.c_str());
+
+    // 3. CopyOrMoveDsSaveBetweenProfiles uses aura_resolve_effective_ds_sav_path without colliding ROM hacks
+    TitleEntry dsOrig{};
+    dsOrig.platform = PlatformKind::NdsSd;
+    dsOrig.name = "Chrono Trigger";
+    dsOrig.productCode = "NTR-YQUE";
+    dsOrig.ndsPath = "/roms/nds/Chrono Trigger.nds";
+
+    TitleEntry dsHack = dsOrig;
+    dsHack.name = "Chrono Trigger MSU1 Hack";
+    dsHack.ndsPath = "/roms/nds/Chrono Trigger MSU1.nds";
+
+    char ownerOrigSav[256]{}, p2OrigSav[256]{}, p2HackSav[256]{};
+    CHECK(aura_resolve_effective_ds_sav_path(true, "owner001", dsOrig.productCode.c_str(), dsOrig.ndsPath.c_str(), ownerOrigSav, sizeof(ownerOrigSav)));
+    CHECK(aura_resolve_effective_ds_sav_path(false, p2Uid.c_str(), dsOrig.productCode.c_str(), dsOrig.ndsPath.c_str(), p2OrigSav, sizeof(p2OrigSav)));
+    CHECK(aura_resolve_effective_ds_sav_path(false, p2Uid.c_str(), dsHack.productCode.c_str(), dsHack.ndsPath.c_str(), p2HackSav, sizeof(p2HackSav)));
+    CHECK(std::string(p2OrigSav) != std::string(p2HackSav));  // CRC-8 path suffix keeps ROM hacks collision-free!
+
+    std::string ownerFull = JoinProfileSdPath(sdRoot, ownerOrigSav);
+    std::string p2OrigFull = JoinProfileSdPath(sdRoot, p2OrigSav);
+    std::string p2HackFull = JoinProfileSdPath(sdRoot, p2HackSav);
+    EnsureDirRecursive(JoinProfileSdPath(sdRoot, "/roms/nds"));
+    EnsureDirRecursive(JoinProfileSdPath(sdRoot, aura::ProfilePaths::NdsSavesDir(p2Uid)));
+    CHECK(aura_atomic_write_bytes(ownerFull.c_str(), "ORIGSAV1", 8));
+    CHECK(aura_atomic_write_bytes(p2HackFull.c_str(), "HACKSAV2", 8));
+
+    std::string xferErr;
+    CHECK(ctrl.CopyOrMoveDsSaveBetweenProfiles(dsOrig, "owner001", p2Uid, false, xferErr));
+    CHECK(aura_fs_file_exists(ownerFull.c_str()));
+    CHECK(aura_fs_file_exists(p2OrigFull.c_str()));
+    CHECK(aura_fs_file_exists(p2HackFull.c_str()));
+
+    // Verify hack save was untouched and orig save was copied accurately
+    {
+        std::ifstream ifsHack(p2HackFull, std::ios::binary);
+        std::string hackBytes((std::istreambuf_iterator<char>(ifsHack)), std::istreambuf_iterator<char>());
+        CHECK(hackBytes == "HACKSAV2");
+        std::ifstream ifsOrig(p2OrigFull, std::ios::binary);
+        std::string origBytes((std::istreambuf_iterator<char>(ifsOrig)), std::istreambuf_iterator<char>());
+        CHECK(origBytes == "ORIGSAV1");
+    }
+
+    // Move back from p2 -> owner removes p2 .sav and updates owner .sav
+    CHECK(ctrl.CopyOrMoveDsSaveBetweenProfiles(dsOrig, p2Uid, "owner001", true, xferErr));
+    CHECK(!aura_fs_file_exists(p2OrigFull.c_str()));
+    CHECK(aura_fs_file_exists(ownerFull.c_str()));
+
+    // Launch state roundtrip with active uid8
+    AuraLaunchState lst{};
+    aura_sanitize_uid8(p2Uid.c_str(), lst.uid8);
+    aura_launch_copy_clean_str(lst.romPath, sizeof(lst.romPath), dsOrig.ndsPath.c_str());
+    aura_launch_copy_clean_str(lst.gameCode, sizeof(lst.gameCode), dsOrig.productCode.c_str());
+    aura_launch_copy_clean_str(lst.savePath, sizeof(lst.savePath), p2OrigSav);
+    aura_launch_copy_clean_str(lst.loaderId, sizeof(lst.loaderId), "nds-bootstrap");
+    lst.launchedAtUtc = 1765800000ULL;
+    EnsureDirRecursive(JoinProfileSdPath(sdRoot, "/_aura/state"));
+    std::string launchPath = JoinProfileSdPath(sdRoot, aura::ProfilePaths::LaunchStatePath());
+    CHECK(aura_save_launch_state_atomic(launchPath.c_str(), &lst));
+    AuraLaunchState consumed{};
+    CHECK(aura_load_and_consume_launch_state(launchPath.c_str(), &consumed));
+    CHECK(consumed.valid && std::string(consumed.uid8) == p2Uid);
+    CHECK(!aura_fs_file_exists(launchPath.c_str()));
+
+    // 4. IsSharedSaveNoticeRequired / IsSharedSaveTitle flags Homebrew, Cart, and NAND saves
+    TitleEntry hbTitle{};
+    hbTitle.platform = PlatformKind::Homebrew;
+    hbTitle.mediaType = 1;
+    CHECK(AuraController::IsSharedSaveTitle(hbTitle));
+
+    TitleEntry cartTitle{};
+    cartTitle.platform = PlatformKind::Slot1Cart;
+    cartTitle.mediaType = 2;
+    CHECK(AuraController::IsSharedSaveTitle(cartTitle));
+
+    TitleEntry nand3ds{};
+    nand3ds.platform = PlatformKind::Ctr3ds;
+    nand3ds.mediaType = 0;
+    CHECK(AuraController::IsSharedSaveTitle(nand3ds));
+
+    TitleEntry sd3ds{};
+    sd3ds.platform = PlatformKind::Ctr3ds;
+    sd3ds.mediaType = 1;
+    CHECK(!AuraController::IsSharedSaveTitle(sd3ds));
+    CHECK(!AuraController::IsSharedSaveTitle(dsOrig));
+
+    // Clean up temporary test files
+    std::remove(ownerFull.c_str());
+    std::remove(p2HackFull.c_str());
+    std::remove(JoinProfileSdPath(sdRoot, aura::ProfilePaths::ManifestPath()).c_str());
+    std::remove(JoinProfileSdPath(sdRoot, aura::ProfilePaths::FavoritesPath(p2Uid)).c_str());
+    std::remove(JoinProfileSdPath(sdRoot, aura::ProfilePaths::FavoritesPath("owner001")).c_str());
+    std::remove(JoinProfileSdPath(sdRoot, aura::ProfilePaths::PlaytimePath("owner001")).c_str());
+    std::remove(JoinProfileSdPath(sdRoot, aura::ProfilePaths::PlaytimePath(p2Uid)).c_str());
+    rmdir(JoinProfileSdPath(sdRoot, aura::ProfilePaths::NdsSavesDir(p2Uid)).c_str());
+    rmdir(JoinProfileSdPath(sdRoot, aura::ProfilePaths::NdsSavesDir("owner001")).c_str());
+    rmdir(JoinProfileSdPath(sdRoot, aura::ProfilePaths::ProfileDir(p2Uid)).c_str());
+    rmdir(JoinProfileSdPath(sdRoot, aura::ProfilePaths::ProfileDir("owner001")).c_str());
+    rmdir(JoinProfileSdPath(sdRoot, "/_aura/p").c_str());
+    rmdir(JoinProfileSdPath(sdRoot, "/_aura/profiles").c_str());
+    rmdir(JoinProfileSdPath(sdRoot, "/_aura/state").c_str());
+    rmdir(JoinProfileSdPath(sdRoot, "/_aura").c_str());
+    rmdir(JoinProfileSdPath(sdRoot, "/roms/nds").c_str());
+    rmdir(JoinProfileSdPath(sdRoot, "/roms").c_str());
+    rmdir(sdRoot.c_str());
+    ++gPassed;
+}
+
 }  // namespace
 
 int main() {
@@ -751,6 +941,7 @@ int main() {
     TestV03NonceGuardRibbonsGuestLockAndSaves();
     TestTactileAudioShelvesSpotlightDayNightAndMemories();
     TestBackdropFxLoaderControllerAndPushV2();
+    TestMultiProfilesPinThemesSaveTransferAndSharedBadge();
 
     std::printf("=== Aura 3DS Host Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;

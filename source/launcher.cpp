@@ -1,10 +1,14 @@
 #include "aura3ds/launcher.hpp"
 #include "aura/aura_atomic_fs.h"
+#include "aura/aura_launch_state.h"
+#include "aura/aura_resolve_save.h"
 #include "aura3ds/logger.hpp"
+#include "aura3ds/profile_store.hpp"
 #include "aura3ds/state.hpp"
 
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <sys/stat.h>
 
 #ifdef __3DS__
@@ -50,7 +54,7 @@ bool DetectLumaHbldr() {
     return false;
 }
 
-bool PrepareLaunchTitle(const TitleEntry& entry, std::string& outError) {
+bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& activeProfile, std::string& outError) {
 #ifdef __3DS__
     if (entry.platform == PlatformKind::Homebrew && !entry.homebrewPath.empty()) {
         Handle hbldr = 0;
@@ -80,18 +84,40 @@ bool PrepareLaunchTitle(const TitleEntry& entry, std::string& outError) {
     }
 
     if (entry.platform == PlatformKind::NdsSd) {
-        mkdir("sdmc:/_aura", 0777);
-        mkdir("sdmc:/_aura/saves", 0777);
+        EnsureDirRecursive("sdmc:/_aura/saves");
+        EnsureDirRecursive("sdmc:/_aura/state");
+        if (!activeProfile.isOwner) {
+            EnsureDirRecursive(JoinProfileSdPath("sdmc:", aura::ProfilePaths::NdsSavesDir(activeProfile.uid8)));
+        }
 
         // Never clobber global /_nds/nds-bootstrap.ini; atomically stage Aura's isolated ini.
-        std::string ini = AuraController::BuildNdsBootstrapIni(entry, entry.lumaPatchOrWide);
+        std::string ini = AuraController::BuildNdsBootstrapIni(
+            entry, entry.lumaPatchOrWide, activeProfile.isOwner, activeProfile.uid8);
         const char* destPath = "sdmc:/_aura/nds-bootstrap.ini";
         if (!aura_atomic_write_bytes(destPath, ini.data(), ini.size())) {
             outError = "Failed atomically writing /_aura/nds-bootstrap.ini";
             return false;
         }
 
-        AuraLog(LogLevel::Info, "Staged /_aura/nds-bootstrap.ini for " + entry.ndsPath);
+        AuraLaunchState launchState{};
+        aura_sanitize_uid8(activeProfile.uid8.c_str(), launchState.uid8);
+        aura_launch_copy_clean_str(launchState.romPath, sizeof(launchState.romPath), entry.ndsPath.c_str());
+        aura_launch_copy_clean_str(launchState.gameCode, sizeof(launchState.gameCode), entry.productCode.c_str());
+        aura_resolve_effective_ds_sav_path(
+            activeProfile.isOwner,
+            activeProfile.uid8.c_str(),
+            entry.productCode.c_str(),
+            entry.ndsPath.c_str(),
+            launchState.savePath,
+            sizeof(launchState.savePath));
+        aura_launch_copy_clean_str(launchState.loaderId, sizeof(launchState.loaderId), "nds-bootstrap");
+        launchState.launchedAtUtc = static_cast<uint64_t>(std::time(nullptr));
+        launchState.valid = true;
+        if (!aura_save_launch_state_atomic("sdmc:/_aura/state/launch.json", &launchState)) {
+            AuraLog(LogLevel::Warn, "Failed writing /_aura/state/launch.json");
+        }
+
+        AuraLog(LogLevel::Info, "Staged /_aura/nds-bootstrap.ini for " + entry.ndsPath + " (" + activeProfile.uid8 + ")");
         outError = "Saved /_aura/nds-bootstrap.ini — run AURA_TWL_BRIDGE.nds or Aura Lite";
         return false;
     }
@@ -108,6 +134,7 @@ bool PrepareLaunchTitle(const TitleEntry& entry, std::string& outError) {
     return true;
 #else
     (void)entry;
+    (void)activeProfile;
     outError = "Launch requires 3DS hardware";
     return false;
 #endif

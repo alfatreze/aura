@@ -1,13 +1,387 @@
 #include "aura3ds/state.hpp"
 #include "aura/aura_atomic_fs.h"
 #include "aura/aura_resolve_save.h"
+#include "aura3ds/profile_store.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <sstream>
 #include <sys/stat.h>
 
 namespace aura3ds {
+
+AuraController::AuraController() {
+    if (_state.profilesManifest.profiles.empty()) {
+        _state.profilesManifest.profiles.push_back(aura::DefaultOwnerProfile());
+    }
+    if (_state.profilesManifest.activeUid.empty()) {
+        _state.profilesManifest.activeUid = _state.profilesManifest.profiles[0].uid8;
+    }
+}
+
+void AuraController::LoadProfiles(const aura::ProfilesManifest& manifest) {
+    _state.profilesManifest = manifest;
+    _state.profilesManifest.schemaVersion = aura::ProfilesManifest::kSchemaVersion;
+    if (_state.profilesManifest.profiles.empty()) {
+        _state.profilesManifest.profiles.push_back(aura::DefaultOwnerProfile());
+    }
+    for (auto& p : _state.profilesManifest.profiles) {
+        aura::ClampUserProfile(p);
+    }
+
+    size_t activeIdx = 0;
+    bool found = false;
+    std::string cleanActive = aura::SanitizeProfileUid8(_state.profilesManifest.activeUid);
+    for (size_t i = 0; i < _state.profilesManifest.profiles.size(); ++i) {
+        if (_state.profilesManifest.profiles[i].uid8 == cleanActive) {
+            activeIdx = i;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        _state.profilesManifest.activeUid = _state.profilesManifest.profiles[0].uid8;
+    } else {
+        _state.profilesManifest.activeUid = cleanActive;
+    }
+    _state.profilePickerCursor = activeIdx;
+
+    const aura::UserProfile& active = ActiveProfile();
+    _state.settings.themeId = active.themeId;
+    _state.settings.backdropFxId = active.backdropFxId;
+    if (auto th = aura::FindCanonicalTheme(active.themeId)) {
+        _state.theme = *th;
+        _state.settings.darkModeOverride = 0;
+    }
+}
+
+bool AuraController::ApplyBootProfilePolicy() {
+    if (_state.profilesManifest.profiles.size() > 1 && _state.profilesManifest.showBootPicker) {
+        OpenView(AppView::ProfilePicker);
+        return true;
+    }
+    return false;
+}
+
+const aura::UserProfile& AuraController::ActiveProfile() const {
+    for (const auto& p : _state.profilesManifest.profiles) {
+        if (p.uid8 == _state.profilesManifest.activeUid) {
+            return p;
+        }
+    }
+    return _state.profilesManifest.profiles[0];
+}
+
+aura::UserProfile& AuraController::ActiveProfileMutable() {
+    if (_state.profilesManifest.profiles.empty()) {
+        _state.profilesManifest.profiles.push_back(aura::DefaultOwnerProfile());
+        _state.profilesManifest.activeUid = _state.profilesManifest.profiles[0].uid8;
+    }
+    for (auto& p : _state.profilesManifest.profiles) {
+        if (p.uid8 == _state.profilesManifest.activeUid) {
+            return p;
+        }
+    }
+    _state.profilesManifest.activeUid = _state.profilesManifest.profiles[0].uid8;
+    return _state.profilesManifest.profiles[0];
+}
+
+const aura::UserProfile* AuraController::FindProfile(const std::string& uid8) const {
+    for (const auto& p : _state.profilesManifest.profiles) {
+        if (p.uid8 == uid8) return &p;
+    }
+    std::string clean = aura::SanitizeProfileUid8(uid8);
+    for (const auto& p : _state.profilesManifest.profiles) {
+        if (p.uid8 == clean) return &p;
+    }
+    return nullptr;
+}
+
+std::string AuraController::NextProfileUid8() const {
+    if (_state.profilesManifest.profiles.size() < 2) return {};
+    const std::string& activeUid = ActiveProfile().uid8;
+    size_t idx = 0;
+    for (size_t i = 0; i < _state.profilesManifest.profiles.size(); ++i) {
+        if (_state.profilesManifest.profiles[i].uid8 == activeUid) {
+            idx = i;
+            break;
+        }
+    }
+    size_t nextIdx = (idx + 1) % _state.profilesManifest.profiles.size();
+    return _state.profilesManifest.profiles[nextIdx].uid8;
+}
+
+bool AuraController::SwitchActiveProfile(const std::string& uid8, const std::string& pinAttempt) {
+    const aura::UserProfile* targetPtr = FindProfile(uid8);
+    if (!targetPtr) {
+        ShowToast("Profile not found");
+        return false;
+    }
+    const aura::UserProfile target = *targetPtr;
+
+    if (!aura::VerifyKidLockPin(target, pinAttempt)) {
+        _state.pinEntryBuffer.clear();
+        ShowToast("Incorrect Kid-Lock PIN");
+        return false;
+    }
+
+    const aura::UserProfile oldActive = ActiveProfile();
+    const bool changingUser = (oldActive.uid8 != target.uid8);
+
+    if (changingUser && !_state.profileSdRoot.empty()) {
+        SaveProfileFavorites(_state.profileSdRoot, oldActive.uid8, oldActive.isOwner, _state.library);
+        SaveProfilePlaytime(_state.profileSdRoot, oldActive.uid8, _state.library);
+    }
+
+    _state.profilesManifest.activeUid = target.uid8;
+    for (size_t i = 0; i < _state.profilesManifest.profiles.size(); ++i) {
+        if (_state.profilesManifest.profiles[i].uid8 == target.uid8) {
+            _state.profilePickerCursor = i;
+            break;
+        }
+    }
+
+    _state.settings.themeId = target.themeId;
+    _state.settings.backdropFxId = target.backdropFxId;
+    if (auto th = aura::FindCanonicalTheme(target.themeId)) {
+        _state.theme = *th;
+        _state.settings.darkModeOverride = 0;
+    }
+
+    if (changingUser && !_state.profileSdRoot.empty()) {
+        if (!LoadProfileFavorites(_state.profileSdRoot, target.uid8, target.isOwner, _state.library)) {
+            for (auto& t : _state.library) t.favorite = false;
+        }
+        if (!LoadProfilePlaytime(_state.profileSdRoot, target.uid8, _state.library)) {
+            for (auto& t : _state.library) {
+                t.playCount = 0;
+                t.playMinutes = 0;
+            }
+        }
+        RebuildFilter();
+    }
+
+    _state.pinPromptOpen = false;
+    _state.pinSetupMode = false;
+    _state.pendingPinUid8.clear();
+    _state.pinEntryBuffer.clear();
+    _state.requestSaveProfiles = true;
+    ShowToast("Switched to " + target.displayName);
+    return true;
+}
+
+bool AuraController::BeginSwitchOrPinPrompt(const std::string& uid8) {
+    const aura::UserProfile* target = FindProfile(uid8);
+    if (!target) return false;
+    if (target->pinCombo.empty()) {
+        bool ok = SwitchActiveProfile(target->uid8);
+        if (ok && _state.view == AppView::ProfilePicker) {
+            _state.view = _state.returnView;
+        }
+        return ok;
+    }
+    _state.pendingPinUid8 = target->uid8;
+    _state.pinEntryBuffer.clear();
+    _state.pinSetupMode = false;
+    _state.pinPromptOpen = true;
+    return true;
+}
+
+bool AuraController::BeginSetPinPrompt(const std::string& uid8) {
+    const aura::UserProfile* target = FindProfile(uid8);
+    if (!target) return false;
+    _state.pendingPinUid8 = target->uid8;
+    _state.pinEntryBuffer.clear();
+    _state.pinSetupMode = true;
+    _state.pinPromptOpen = true;
+    return true;
+}
+
+bool AuraController::PushPinInput(char keyChar) {
+    if (!_state.pinPromptOpen) return false;
+    char up = static_cast<char>(std::toupper(static_cast<unsigned char>(keyChar)));
+    if (up != 'U' && up != 'D' && up != 'L' && up != 'R' &&
+        up != 'A' && up != 'B' && up != 'X' && up != 'Y') {
+        return false;
+    }
+    if (_state.pinEntryBuffer.size() >= 4) return false;
+    _state.pinEntryBuffer.push_back(up);
+    if (_state.pinEntryBuffer.size() < 4) return false;
+
+    if (_state.pinSetupMode) {
+        std::string targetUid = _state.pendingPinUid8;
+        std::string newPin = _state.pinEntryBuffer;
+        for (auto& p : _state.profilesManifest.profiles) {
+            if (p.uid8 == targetUid) {
+                p.pinCombo = newPin;
+                _state.requestSaveProfiles = true;
+                ShowToast("Set Kid-Lock PIN for " + p.displayName);
+                break;
+            }
+        }
+        CancelPinPrompt();
+        return true;
+    }
+
+    std::string targetUid = _state.pendingPinUid8;
+    std::string attempt = _state.pinEntryBuffer;
+    if (SwitchActiveProfile(targetUid, attempt)) {
+        if (_state.view == AppView::ProfilePicker) {
+            _state.view = _state.returnView;
+        }
+        return true;
+    }
+    return false;
+}
+
+void AuraController::CancelPinPrompt() {
+    _state.pinPromptOpen = false;
+    _state.pinSetupMode = false;
+    _state.pendingPinUid8.clear();
+    _state.pinEntryBuffer.clear();
+}
+
+bool AuraController::CreateProfile(
+    const std::string& displayName,
+    uint8_t avatarId,
+    const std::string& pinCombo) {
+
+    if (_state.profilesManifest.profiles.size() >= 8) {
+        ShowToast("Max 8 profiles reached");
+        return false;
+    }
+
+    std::string cleanName = displayName.empty() ? "Player" : displayName;
+    uint32_t salt = static_cast<uint32_t>(_state.profilesManifest.profiles.size() * 131u + 7u);
+    std::string uid = aura::GenerateProfileUid8(cleanName, salt);
+    while (FindProfile(uid) != nullptr) {
+        ++salt;
+        uid = aura::GenerateProfileUid8(cleanName, salt);
+    }
+
+    aura::UserProfile p;
+    p.uid8 = uid;
+    p.displayName = cleanName;
+    p.avatarId = static_cast<uint8_t>(avatarId % 12);
+    p.accentColor = aura::ProfileAvatarPresetColor(p.avatarId);
+    p.pinCombo = aura::IsValidKidLockPin(pinCombo) ? pinCombo : "";
+    p.themeId = "sakura";
+    p.backdropFxId = "prism-rays";
+    p.isOwner = false;
+    aura::ClampUserProfile(p);
+
+    _state.profilesManifest.profiles.push_back(p);
+    _state.profilePickerCursor = _state.profilesManifest.profiles.size() - 1;
+    _state.requestSaveProfiles = true;
+    ShowToast("Created profile: " + p.displayName);
+    return true;
+}
+
+bool AuraController::CopyOrMoveDsSaveBetweenProfiles(
+    const TitleEntry& title,
+    const std::string& fromUid,
+    const std::string& toUid,
+    bool moveFile,
+    std::string& outError) {
+
+    if (title.platform != PlatformKind::NdsSd || title.ndsPath.empty()) {
+        outError = "Only DS SD ROM saves can be copied/moved";
+        return false;
+    }
+    const aura::UserProfile* fromProf = FindProfile(fromUid);
+    const aura::UserProfile* toProf = FindProfile(toUid);
+    if (!fromProf || !toProf) {
+        outError = "Source or target profile not found";
+        return false;
+    }
+    if (fromProf->uid8 == toProf->uid8) {
+        outError = "Source and destination profiles are identical";
+        return false;
+    }
+    if (_state.profileSdRoot.empty()) {
+        outError = "No SD root configured for save transfer";
+        return false;
+    }
+
+    char srcRel[256]{};
+    char dstRel[256]{};
+    if (!aura_resolve_effective_ds_sav_path(
+            fromProf->isOwner,
+            fromProf->uid8.c_str(),
+            title.productCode.c_str(),
+            title.ndsPath.c_str(),
+            srcRel,
+            sizeof(srcRel))) {
+        outError = "Failed resolving source DS save path";
+        return false;
+    }
+    if (!aura_resolve_effective_ds_sav_path(
+            toProf->isOwner,
+            toProf->uid8.c_str(),
+            title.productCode.c_str(),
+            title.ndsPath.c_str(),
+            dstRel,
+            sizeof(dstRel))) {
+        outError = "Failed resolving target DS save path";
+        return false;
+    }
+
+    std::string srcFull = JoinProfileSdPath(_state.profileSdRoot, srcRel);
+    std::string dstFull = JoinProfileSdPath(_state.profileSdRoot, dstRel);
+    if (!aura_fs_file_exists(srcFull.c_str())) {
+        outError = "Source DS .sav file does not exist";
+        return false;
+    }
+
+    size_t slash = dstFull.find_last_of('/');
+    if (slash != std::string::npos) {
+        EnsureDirRecursive(dstFull.substr(0, slash));
+    }
+
+    if (!aura_atomic_copy_file(srcFull.c_str(), dstFull.c_str())) {
+        outError = "Atomic copy failed committing target .sav";
+        return false;
+    }
+
+    if (moveFile) {
+        if (std::remove(srcFull.c_str()) != 0) {
+            outError = "Copied save, but failed removing source .sav";
+            return false;
+        }
+    }
+
+    outError.clear();
+    return true;
+}
+
+bool AuraController::TransferSelectedDsSaveToNextProfile(bool moveFile) {
+    const TitleEntry* sel = SelectedTitle();
+    if (!sel) return false;
+    std::string targetUid = NextProfileUid8();
+    if (targetUid.empty()) {
+        ShowToast("Create a 2nd profile first");
+        return false;
+    }
+    const aura::UserProfile* targetProf = FindProfile(targetUid);
+    std::string err;
+    if (CopyOrMoveDsSaveBetweenProfiles(*sel, ActiveProfile().uid8, targetUid, moveFile, err)) {
+        ShowToast(std::string(moveFile ? "Moved" : "Copied") + " DS save -> " +
+                  (targetProf ? targetProf->displayName : targetUid));
+        return true;
+    }
+    ShowToast(err.empty() ? "Save transfer failed" : err);
+    return false;
+}
+
+bool AuraController::IsSharedSaveTitle(const TitleEntry& entry) {
+    return aura::IsSharedSaveNoticeRequired(
+        entry.mediaType == 0,
+        entry.platform == PlatformKind::Homebrew,
+        entry.platform == PlatformKind::Slot1Cart,
+        entry.platform == PlatformKind::Ctr3ds && entry.mediaType == 0);
+}
 
 void AuraController::InitDefaultDemoLibrary() {
     std::vector<TitleEntry> demo = {
@@ -242,6 +616,10 @@ void AuraController::CycleMainLayout() {
 void AuraController::GoBack() {
     if (_state.qrCameraActive) {
         _state.requestStopQr = true;
+        return;
+    }
+    if (_state.view == AppView::ProfilePicker && _state.pinPromptOpen) {
+        CancelPinPrompt();
         return;
     }
     if (_state.view == AppView::GameDrawer && _state.pendingRestoreConfirm.has_value()) {
@@ -505,6 +883,8 @@ void AuraController::SelectThemeByIndex(size_t idx) {
         _state.theme = themes[idx];
         _state.settings.themeId = _state.theme.id;
         _state.settings.darkModeOverride = 0;
+        ActiveProfileMutable().themeId = _state.theme.id;
+        _state.requestSaveProfiles = true;
         ShowToast("Theme: " + _state.theme.name);
     }
 }
@@ -561,6 +941,8 @@ const LoadedBackdropEffect* AuraController::ActiveBackdropEffect() const {
 bool AuraController::SelectBackdropEffectByIndex(size_t idx) {
     if (idx >= _state.backdropEffects.size()) return false;
     _state.settings.backdropFxId = _state.backdropEffects[idx].spec.id;
+    ActiveProfileMutable().backdropFxId = _state.settings.backdropFxId;
+    _state.requestSaveProfiles = true;
     ShowToast("Backdrop FX: " + _state.backdropEffects[idx].spec.name);
     return true;
 }

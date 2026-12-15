@@ -91,6 +91,7 @@ enum class AppView : uint8_t {
     GameNotes,
     SystemSheet,
     Memories,
+    ProfilePicker,
 };
 
 struct NoteStroke {

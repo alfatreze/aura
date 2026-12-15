@@ -240,7 +240,8 @@ inline void ComputeHeroCaseGeometry(
     }
     if (st.view == AppView::AuraInstaller || st.view == AppView::LibraryManager ||
         st.view == AppView::ActivityLog || st.view == AppView::GameNotes ||
-        st.view == AppView::SystemSheet || st.view == AppView::Memories) {
+        st.view == AppView::SystemSheet || st.view == AppView::Memories ||
+        st.view == AppView::ProfilePicker) {
         return;
     }
     float bob = st.settings.reducedMotion ? 0.0f : (std::sin(st.floatTimeSec * 2.2f) * 3.5f);
@@ -946,6 +947,32 @@ void DrawTopScreenForEye(
             DrawTextC2D(buf, font, 200, 212, 0.36f, ToC2D(txt), C2D_AlignCenter,
                 ("Memory " + std::to_string(st.memoryIndex + 1) + "/" + std::to_string(st.memories.size()) + " · " + pair.stem).c_str());
         }
+    } else if (st.view == AppView::ProfilePicker) {
+        DrawRoundedRect(36, 36, 328, 168, 16, cardBg);
+        DrawRoundedOutline(36, 36, 328, 168, 16, 1.4f, ToC2D(accInk));
+        DrawTextC2D(buf, font, 200, 46, 0.50f, ToC2D(txt), C2D_AlignCenter, "Who's playing?");
+        DrawTextC2D(buf, font, 200, 68, 0.34f, ToC2D(sub), C2D_AlignCenter,
+            "Isolated themes, favorites, playtime & DS saves");
+
+        if (!st.profilesManifest.profiles.empty()) {
+            size_t idx = std::min(st.profilePickerCursor, st.profilesManifest.profiles.size() - 1);
+            const auto& prof = st.profilesManifest.profiles[idx];
+            DrawRadialGlow(92, 134, 34, prof.accentColor, 95);
+            C2D_DrawCircleSolid(92, 134, 0.5f, 24, ToC2D(prof.accentColor, 255));
+            char initStr[2] = { prof.displayName.empty() ? 'P' : prof.displayName[0], '\0' };
+            DrawTextC2D(buf, font, 92, 122, 0.62f, ToC2D(aura::ContrastOnAccentFill(prof.accentColor)), C2D_AlignCenter, initStr);
+
+            std::string roleTag = prof.displayName + (prof.isOwner ? " (Owner)" : " (Player)");
+            DrawTextC2D(buf, font, 132, 108, 0.46f, ToC2D(txt), C2D_AlignLeft, roleTag.c_str());
+            std::string thName = prof.themeId;
+            if (auto th = aura::FindCanonicalTheme(prof.themeId)) thName = th->name;
+            DrawTextC2D(buf, font, 132, 130, 0.35f, ToC2D(sub), C2D_AlignLeft,
+                ("Theme: " + thName + " · FX: " + prof.backdropFxId).c_str());
+            DrawTextC2D(buf, font, 132, 150, 0.34f,
+                prof.pinCombo.empty() ? ToC2D(sub) : ToC2D(accInk),
+                C2D_AlignLeft,
+                prof.pinCombo.empty() ? "Kid-Lock PIN: Off" : "Kid-Lock PIN: Set (not security)");
+        }
     }
 
     // Floating Toast Banner
@@ -973,6 +1000,18 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
     const TitleEntry* sel = controller.SelectedTitle();
 
     const aura::Locale loc = controller.CurrentLocale();
+    auto drawTopLeftAvatarBadge = [&]() {
+        const auto& prof = controller.ActiveProfile();
+        DrawRoundedRect(8, 4, 76, 20, 10, cardBg);
+        DrawRoundedOutline(8, 4, 76, 20, 10, 1.1f, ToC2D(prof.accentColor, 195));
+        C2D_DrawCircleSolid(18, 14, 0.5f, 6.0f, ToC2D(prof.accentColor, 255));
+        std::string shortName = prof.displayName;
+        if (shortName.size() > 7) {
+            shortName.resize(6);
+            shortName.push_back('.');
+        }
+        DrawTextC2D(buf, font, 27, 7, 0.32f, ToC2D(txt), C2D_AlignLeft, shortName.c_str());
+    };
     auto drawBottomDock = [&]() {
         const char* cta = (sel && sel->giftWrapped) ? "Unwrap Gift" : aura::Tr(loc, aura::UiStr::Launch);
         DrawRoundedRect(12, 206, 134, 26, 13, ToC2D(accInk));
@@ -1008,21 +1047,22 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
         DrawRoundedRect(34, 178, 252, 24, 11, pillBg);
         DrawTextC2D(buf, font, 160, 183, 0.35f, ToC2D(sub), C2D_AlignCenter, "Dismiss (B)");
     } else if (st.view == AppView::HomeGrid) {
-        // Filter chips (All, 3DS, DS, Fav, Play, Log)
-        const char* fLabels[6] = {"All", "3DS", "DS", "Fav", "Play", "Log"};
+        drawTopLeftAvatarBadge();
+        // Filter chips (All, 3DS, DS, Fav, Ply, Log)
+        const char* fLabels[6] = {"All", "3DS", "DS", "Fav", "Ply", "Log"};
         for (int i = 0; i < 6; ++i) {
             bool active = (static_cast<int>(st.filter) == i);
-            float fx = 8.0f + i * 31.0f;
-            DrawRoundedRect(fx, 6, 29, 20, 10, active ? ToC2D(accInk, 60) : pillBg);
-            DrawTextC2D(buf, font, fx + 14.5f, 9, 0.34f, active ? ToC2D(accInk) : ToC2D(sub), C2D_AlignCenter, fLabels[i]);
+            float fx = 88.0f + i * 23.0f;
+            DrawRoundedRect(fx, 4, 21, 20, 9, active ? ToC2D(accInk, 60) : pillBg);
+            DrawTextC2D(buf, font, fx + 10.5f, 8, 0.28f, active ? ToC2D(accInk) : ToC2D(sub), C2D_AlignCenter, fLabels[i]);
         }
         // Right borderless shortcuts: Install | Tools | Studio
-        DrawRoundedRect(198, 6, 36, 20, 10, pillBg);
-        DrawTextC2D(buf, font, 216, 9, 0.36f, ToC2D(txt), C2D_AlignCenter, "CIA");
-        DrawRoundedRect(238, 6, 34, 20, 10, pillBg);
-        DrawTextC2D(buf, font, 255, 9, 0.36f, ToC2D(txt), C2D_AlignCenter, "Hub");
-        DrawRoundedRect(276, 6, 34, 20, 10, pillBg);
-        DrawTextC2D(buf, font, 293, 9, 0.36f, ToC2D(txt), C2D_AlignCenter, "UI");
+        DrawRoundedRect(229, 4, 26, 20, 9, pillBg);
+        DrawTextC2D(buf, font, 242, 8, 0.31f, ToC2D(txt), C2D_AlignCenter, "CIA");
+        DrawRoundedRect(258, 4, 26, 20, 9, pillBg);
+        DrawTextC2D(buf, font, 271, 8, 0.31f, ToC2D(txt), C2D_AlignCenter, "Hub");
+        DrawRoundedRect(287, 4, 26, 20, 9, pillBg);
+        DrawTextC2D(buf, font, 300, 8, 0.31f, ToC2D(txt), C2D_AlignCenter, "UI");
 
         // 4x3 borderless icon grid
         float scrollY = st.scroller.Offset();
@@ -1069,8 +1109,9 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
         }
         drawBottomDock();
     } else if (st.view == AppView::CoverFlow) {
-        DrawRoundedRect(14, 10, 292, 22, 11, pillBg);
-        DrawTextC2D(buf, font, 160, 14, 0.40f, ToC2D(sub), C2D_AlignCenter, "Use D-Pad / Touch Prev & Next · SELECT Layout");
+        drawTopLeftAvatarBadge();
+        DrawRoundedRect(90, 4, 222, 20, 10, pillBg);
+        DrawTextC2D(buf, font, 201, 7, 0.33f, ToC2D(sub), C2D_AlignCenter, "D-Pad / Touch · SELECT Layout");
         DrawRoundedRect(20, 74, 280, 96, 14, cardBg);
         DrawRoundedOutline(20, 74, 280, 96, 14, 1.0f, cardBorder);
         if (sel) {
@@ -1082,24 +1123,32 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
         DrawTextC2D(buf, font, 236, 130, 0.44f, ToC2D(txt), C2D_AlignCenter, "Next >");
         drawBottomDock();
     } else if (st.view == AppView::BannerList) {
+        drawTopLeftAvatarBadge();
+        DrawRoundedRect(90, 4, 222, 20, 10, pillBg);
+        DrawTextC2D(buf, font, 201, 7, 0.33f, ToC2D(sub), C2D_AlignCenter, "Tap badge to switch profile");
         size_t start = (st.selectedFilteredIdx / 4) * 4;
         for (size_t r = 0; r < 4 && (start + r) < st.filteredIndices.size(); ++r) {
             size_t fi = start + r;
             const auto& item = st.library[st.filteredIndices[fi]];
             bool focused = (fi == st.selectedFilteredIdx);
-            float ry = 10.0f + r * 47.0f;
-            DrawRoundedRect(12, ry, 296, 42, 11, focused ? ToC2D(accInk, 48) : cardBg);
-            if (focused) DrawRoundedOutline(12, ry, 296, 42, 11, 1.5f, ToC2D(accInk));
-            DrawIconTileContent(item, 18, ry + 5, 32, iconCache, buf, font, st.floatTimeSec);
-            DrawTextC2D(buf, font, 58, ry + 6, 0.44f, ToC2D(txt), C2D_AlignLeft, item.name.c_str());
-            DrawTextC2D(buf, font, 58, ry + 24, 0.36f, ToC2D(sub), C2D_AlignLeft, item.publisher.c_str());
-            DrawTextC2D(buf, font, 296, ry + 14, 0.36f, ToC2D(accInk), C2D_AlignRight, PlatformLabel(item.platform));
+            float ry = 30.0f + r * 43.0f;
+            DrawRoundedRect(12, ry, 296, 39, 11, focused ? ToC2D(accInk, 48) : cardBg);
+            if (focused) DrawRoundedOutline(12, ry, 296, 39, 11, 1.5f, ToC2D(accInk));
+            DrawIconTileContent(item, 18, ry + 3.5f, 32, iconCache, buf, font, st.floatTimeSec);
+            DrawTextC2D(buf, font, 58, ry + 4, 0.42f, ToC2D(txt), C2D_AlignLeft, item.name.c_str());
+            DrawTextC2D(buf, font, 58, ry + 21, 0.34f, ToC2D(sub), C2D_AlignLeft, item.publisher.c_str());
+            DrawTextC2D(buf, font, 296, ry + 12, 0.34f, ToC2D(accInk), C2D_AlignRight, PlatformLabel(item.platform));
         }
         drawBottomDock();
     } else if (st.view == AppView::GameDrawer && sel) {
         DrawRoundedRect(38, 10, 272, 220, 14, cardBg);
         DrawRoundedOutline(38, 10, 272, 220, 14, 1.0f, cardBorder);
-        DrawTextC2D(buf, font, 52, 20, 0.48f, ToC2D(txt), C2D_AlignLeft, sel->name.c_str());
+        DrawTextC2D(buf, font, 52, 20, 0.44f, ToC2D(txt), C2D_AlignLeft, sel->name.c_str());
+        if (AuraController::IsSharedSaveTitle(*sel)) {
+            DrawRoundedRect(206, 18, 72, 16, 8, pillBg);
+            DrawRoundedOutline(206, 18, 72, 16, 8, 1.0f, cardBorder);
+            DrawTextC2D(buf, font, 242, 20, 0.29f, ToC2D(sub), C2D_AlignCenter, "Shared Save");
+        }
         DrawTextC2D(buf, font, 296, 20, 0.40f, ToC2D(sub), C2D_AlignRight, "B");
 
         if (st.pendingRestoreConfirm.has_value()) {
@@ -1148,19 +1197,43 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
                 }
             }
         } else {
-            DrawTextC2D(buf, font, 52, 50, 0.40f, ToC2D(accInk), C2D_AlignLeft, "< Back to Options");
-            std::string tidHex = aura::FormatTitleIdHex(sel->titleId);
-            DrawTextC2D(buf, font, 52, 80, 0.36f, ToC2D(sub), C2D_AlignLeft, ("Title ID: " + tidHex).c_str());
-            DrawTextC2D(buf, font, 52, 100, 0.36f, ToC2D(sub), C2D_AlignLeft, ("Code: " + sel->productCode + " · Slot " + std::to_string(sel->saveSlot)).c_str());
-            DrawTextC2D(buf, font, 52, 120, 0.36f, ToC2D(sub), C2D_AlignLeft, ("Size: " + AuraController::FormatBytesHuman(sel->sizeBytes)).c_str());
-            DrawRoundedRect(52, 142, 114, 24, 10, ToC2D(accInk));
-            DrawTextC2D(buf, font, 109, 146, 0.35f, ToC2D(onAcc), C2D_AlignCenter, "Backup Save");
-            DrawRoundedRect(178, 142, 114, 24, 10, pillBg);
-            DrawTextC2D(buf, font, 235, 146, 0.35f, ToC2D(txt), C2D_AlignCenter, "Restore Save...");
-            u32 delCol = st.requestUninstallConfirm ? C2D_Color32(235, 48, 72, 245) : C2D_Color32(215, 72, 96, 215);
-            DrawRoundedRect(52, 174, 240, 24, 10, delCol);
-            DrawTextC2D(buf, font, 172, 178, 0.35f, C2D_Color32(255, 255, 255, 255), C2D_AlignCenter,
-                st.requestUninstallConfirm ? "Confirm Uninstall Title" : "Uninstall Title");
+            bool canTransferDsSave = (sel->platform == PlatformKind::NdsSd && st.profilesManifest.profiles.size() >= 2);
+            if (canTransferDsSave) {
+                DrawTextC2D(buf, font, 52, 44, 0.38f, ToC2D(accInk), C2D_AlignLeft, "< Back to Options");
+                std::string tidHex = aura::FormatTitleIdHex(sel->titleId);
+                DrawTextC2D(buf, font, 52, 64, 0.33f, ToC2D(sub), C2D_AlignLeft, ("Title ID: " + tidHex).c_str());
+                DrawTextC2D(buf, font, 52, 80, 0.33f, ToC2D(sub), C2D_AlignLeft, ("Code: " + sel->productCode + " · Slot " + std::to_string(sel->saveSlot)).c_str());
+                DrawTextC2D(buf, font, 52, 96, 0.33f, ToC2D(sub), C2D_AlignLeft, ("Size: " + AuraController::FormatBytesHuman(sel->sizeBytes)).c_str());
+
+                DrawRoundedRect(52, 116, 114, 22, 9, ToC2D(accInk));
+                DrawTextC2D(buf, font, 109, 120, 0.33f, ToC2D(onAcc), C2D_AlignCenter, "Backup Save");
+                DrawRoundedRect(178, 116, 114, 22, 9, pillBg);
+                DrawTextC2D(buf, font, 235, 120, 0.33f, ToC2D(txt), C2D_AlignCenter, "Restore Save...");
+
+                DrawRoundedRect(52, 142, 240, 22, 9, ToC2D(accInk, 48));
+                DrawTextC2D(buf, font, 172, 146, 0.34f, ToC2D(accInk), C2D_AlignCenter, "Copy Save -> Next Profile");
+                DrawRoundedRect(52, 168, 240, 22, 9, pillBg);
+                DrawTextC2D(buf, font, 172, 172, 0.34f, ToC2D(txt), C2D_AlignCenter, "Move Save -> Next Profile");
+
+                u32 delCol = st.requestUninstallConfirm ? C2D_Color32(235, 48, 72, 245) : C2D_Color32(215, 72, 96, 215);
+                DrawRoundedRect(52, 194, 240, 22, 9, delCol);
+                DrawTextC2D(buf, font, 172, 198, 0.33f, C2D_Color32(255, 255, 255, 255), C2D_AlignCenter,
+                    st.requestUninstallConfirm ? "Confirm Uninstall Title" : "Uninstall Title");
+            } else {
+                DrawTextC2D(buf, font, 52, 50, 0.40f, ToC2D(accInk), C2D_AlignLeft, "< Back to Options");
+                std::string tidHex = aura::FormatTitleIdHex(sel->titleId);
+                DrawTextC2D(buf, font, 52, 80, 0.36f, ToC2D(sub), C2D_AlignLeft, ("Title ID: " + tidHex).c_str());
+                DrawTextC2D(buf, font, 52, 100, 0.36f, ToC2D(sub), C2D_AlignLeft, ("Code: " + sel->productCode + " · Slot " + std::to_string(sel->saveSlot)).c_str());
+                DrawTextC2D(buf, font, 52, 120, 0.36f, ToC2D(sub), C2D_AlignLeft, ("Size: " + AuraController::FormatBytesHuman(sel->sizeBytes)).c_str());
+                DrawRoundedRect(52, 142, 114, 24, 10, ToC2D(accInk));
+                DrawTextC2D(buf, font, 109, 146, 0.35f, ToC2D(onAcc), C2D_AlignCenter, "Backup Save");
+                DrawRoundedRect(178, 142, 114, 24, 10, pillBg);
+                DrawTextC2D(buf, font, 235, 146, 0.35f, ToC2D(txt), C2D_AlignCenter, "Restore Save...");
+                u32 delCol = st.requestUninstallConfirm ? C2D_Color32(235, 48, 72, 245) : C2D_Color32(215, 72, 96, 215);
+                DrawRoundedRect(52, 174, 240, 24, 10, delCol);
+                DrawTextC2D(buf, font, 172, 178, 0.35f, C2D_Color32(255, 255, 255, 255), C2D_AlignCenter,
+                    st.requestUninstallConfirm ? "Confirm Uninstall Title" : "Uninstall Title");
+            }
         }
     } else if (st.view == AppView::AuraInstaller) {
         const char* tabs[3] = {"SD .cia", "QR & URL", "Mac Push"};
@@ -1525,6 +1598,89 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             st.settings.kioskMode ? "Unlock Guest" : "Guest Lock");
         DrawRoundedRect(242, 178, 66, 24, 12, pillBg);
         DrawTextC2D(buf, font, 275, 182, 0.34f, ToC2D(txt), C2D_AlignCenter, aura::Tr(loc, aura::UiStr::Done));
+    } else if (st.view == AppView::ProfilePicker) {
+        DrawTextC2D(buf, font, 14, 7, 0.44f, ToC2D(txt), C2D_AlignLeft, "Who's playing?");
+        DrawRoundedRect(256, 5, 54, 20, 10, pillBg);
+        DrawTextC2D(buf, font, 283, 8, 0.34f, ToC2D(sub), C2D_AlignCenter, aura::Tr(loc, aura::UiStr::Back));
+
+        const auto& profs = st.profilesManifest.profiles;
+        for (size_t i = 0; i < std::min<size_t>(profs.size(), 8); ++i) {
+            const auto& p = profs[i];
+            size_t col = i % 2;
+            size_t row = i / 2;
+            float px = 10.0f + static_cast<float>(col) * 152.0f;
+            float py = 32.0f + static_cast<float>(row) * 40.0f;
+            bool selected = (i == st.profilePickerCursor);
+            bool active = (p.uid8 == st.profilesManifest.activeUid);
+
+            DrawRoundedRect(px, py, 148, 36, 10, selected ? ToC2D(p.accentColor, 48) : cardBg);
+            DrawRoundedOutline(px, py, 148, 36, 10, selected ? 1.8f : 1.0f,
+                selected ? ToC2D(p.accentColor, 240) : cardBorder);
+
+            C2D_DrawCircleSolid(px + 18, py + 18, 0.5f, 10.5f, ToC2D(p.accentColor, 255));
+            char initCh[2] = { p.displayName.empty() ? 'P' : p.displayName[0], '\0' };
+            DrawTextC2D(buf, font, px + 18, py + 11, 0.38f,
+                ToC2D(aura::ContrastOnAccentFill(p.accentColor)), C2D_AlignCenter, initCh);
+
+            std::string pName = p.displayName;
+            if (pName.size() > 11) {
+                pName.resize(10);
+                pName.push_back('.');
+            }
+            DrawTextC2D(buf, font, px + 34, py + 5, 0.35f, ToC2D(txt), C2D_AlignLeft, pName.c_str());
+
+            std::string meta = p.isOwner ? "Owner" : "Player";
+            if (active) meta += " · Active";
+            if (!p.pinCombo.empty()) meta += " · PIN";
+            DrawTextC2D(buf, font, px + 34, py + 20, 0.27f, active ? ToC2D(accInk) : ToC2D(sub), C2D_AlignLeft, meta.c_str());
+        }
+
+        // Bottom actions: Create Profile | Set/Clr PIN | Boot Picker toggle
+        bool canCreate = (profs.size() < 8);
+        DrawRoundedRect(10, 202, 122, 28, 12, canCreate ? ToC2D(accInk) : pillBg);
+        DrawTextC2D(buf, font, 71, 209, 0.35f, canCreate ? ToC2D(onAcc) : ToC2D(sub), C2D_AlignCenter, "Create Profile");
+
+        bool hasPin = !profs.empty() &&
+            !profs[std::min(st.profilePickerCursor, profs.size() - 1)].pinCombo.empty();
+        DrawRoundedRect(138, 202, 78, 28, 12, pillBg);
+        DrawTextC2D(buf, font, 177, 209, 0.34f, ToC2D(txt), C2D_AlignCenter, hasPin ? "Clear PIN" : "Set PIN");
+
+        DrawRoundedRect(222, 202, 88, 28, 12, st.profilesManifest.showBootPicker ? ToC2D(accInk, 48) : pillBg);
+        DrawTextC2D(buf, font, 266, 209, 0.33f,
+            st.profilesManifest.showBootPicker ? ToC2D(accInk) : ToC2D(sub),
+            C2D_AlignCenter,
+            st.profilesManifest.showBootPicker ? "Boot: ON" : "Boot: OFF");
+
+        if (st.pinPromptOpen) {
+            C2D_DrawRectSolid(0, 0, 0.5f, 320, 240, C2D_Color32(8, 6, 16, 170));
+            DrawRoundedRect(22, 26, 276, 186, 14, cardBg);
+            DrawRoundedOutline(22, 26, 276, 186, 14, 1.6f, ToC2D(accInk));
+            DrawTextC2D(buf, font, 160, 34, 0.44f, ToC2D(txt), C2D_AlignCenter,
+                st.pinSetupMode ? "Set Kid-Lock PIN" : "Enter Kid-Lock PIN");
+            DrawTextC2D(buf, font, 160, 56, 0.33f, ToC2D(accInk), C2D_AlignCenter, "Kid-Lock PIN (not security)");
+
+            for (size_t k = 0; k < 4; ++k) {
+                float bx = 86.0f + static_cast<float>(k) * 38.0f;
+                bool filled = k < st.pinEntryBuffer.size();
+                DrawRoundedRect(bx, 78, 32, 32, 8, filled ? ToC2D(accInk, 60) : pillBg);
+                DrawRoundedOutline(bx, 78, 32, 32, 8, 1.2f, filled ? ToC2D(accInk) : cardBorder);
+                const char* slotStr = filled ? "*" : "_";
+                DrawTextC2D(buf, font, bx + 16, 84, 0.46f, ToC2D(txt), C2D_AlignCenter, slotStr);
+            }
+
+            DrawTextC2D(buf, font, 160, 114, 0.30f, ToC2D(sub), C2D_AlignCenter, "Press D-Pad / ABXY (4 buttons)");
+            const char* pinKeys[8] = {"U", "D", "L", "R", "A", "B", "X", "Y"};
+            for (int k = 0; k < 8; ++k) {
+                float kx = 34.0f + static_cast<float>(k) * 32.0f;
+                DrawRoundedRect(kx, 134, 28, 26, 7, pillBg);
+                DrawTextC2D(buf, font, kx + 14, 140, 0.36f, ToC2D(txt), C2D_AlignCenter, pinKeys[k]);
+            }
+
+            DrawRoundedRect(38, 170, 112, 28, 11, pillBg);
+            DrawTextC2D(buf, font, 94, 177, 0.36f, ToC2D(txt), C2D_AlignCenter, "Clear");
+            DrawRoundedRect(170, 170, 112, 28, 11, pillBg);
+            DrawTextC2D(buf, font, 226, 177, 0.36f, ToC2D(sub), C2D_AlignCenter, "Cancel");
+        }
     }
 }
 #endif
@@ -1633,8 +1789,12 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
         return;
     }
 
-    // Bottom Dock hitboxes (Home / CoverFlow / BannerList)
+    // Bottom Dock & Top-Left Avatar Badge hitboxes (Home / CoverFlow / BannerList)
     if (st.view == AppView::HomeGrid || st.view == AppView::CoverFlow || st.view == AppView::BannerList) {
+        if (tx >= 6 && tx <= 86 && ty <= 28) {
+            controller.OpenView(AppView::ProfilePicker);
+            return;
+        }
         if (ty >= 204 && ty <= 236) {
             if (tx >= 10 && tx <= 148) {
                 controller.RequestLaunchSelected();
@@ -1658,15 +1818,15 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
 
     if (st.view == AppView::HomeGrid) {
         if (ty <= 28) {
-            if (tx >= 8 && tx < 38) { controller.SetFilter(FilterMode::All); return; }
-            if (tx >= 39 && tx < 69) { controller.SetFilter(FilterMode::Only3ds); return; }
-            if (tx >= 70 && tx < 100) { controller.SetFilter(FilterMode::OnlyDs); return; }
-            if (tx >= 101 && tx < 131) { controller.SetFilter(FilterMode::Favorites); return; }
-            if (tx >= 132 && tx < 162) { controller.SetFilter(FilterMode::Playing); return; }
-            if (tx >= 163 && tx < 194) { controller.SetFilter(FilterMode::Backlog); return; }
-            if (tx >= 198 && tx <= 234) { controller.OpenView(AppView::AuraInstaller); return; }
-            if (tx >= 238 && tx <= 272) { controller.OpenView(AppView::ToolsHub); return; }
-            if (tx >= 276 && tx <= 312) { controller.OpenView(AppView::DisplayStudio); return; }
+            if (tx >= 88 && tx < 110) { controller.SetFilter(FilterMode::All); return; }
+            if (tx >= 111 && tx < 133) { controller.SetFilter(FilterMode::Only3ds); return; }
+            if (tx >= 134 && tx < 156) { controller.SetFilter(FilterMode::OnlyDs); return; }
+            if (tx >= 157 && tx < 179) { controller.SetFilter(FilterMode::Favorites); return; }
+            if (tx >= 180 && tx < 202) { controller.SetFilter(FilterMode::Playing); return; }
+            if (tx >= 203 && tx < 226) { controller.SetFilter(FilterMode::Backlog); return; }
+            if (tx >= 229 && tx <= 256) { controller.OpenView(AppView::AuraInstaller); return; }
+            if (tx >= 258 && tx <= 285) { controller.OpenView(AppView::ToolsHub); return; }
+            if (tx >= 287 && tx <= 315) { controller.OpenView(AppView::DisplayStudio); return; }
         }
 
         // 4x3 Icon Grid
@@ -1695,8 +1855,8 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
     } else if (st.view == AppView::BannerList) {
         size_t start = (st.selectedFilteredIdx / 4) * 4;
         for (size_t r = 0; r < 4 && (start + r) < st.filteredIndices.size(); ++r) {
-            float ry = 10.0f + r * 47.0f;
-            if (tx >= 12 && tx <= 308 && ty >= ry && ty <= ry + 42) {
+            float ry = 30.0f + r * 43.0f;
+            if (tx >= 12 && tx <= 308 && ty >= ry && ty <= ry + 39) {
                 if ((start + r) == st.selectedFilteredIdx) controller.RequestLaunchSelected();
                 else controller.SelectFilteredIndex(start + r);
                 return;
@@ -1731,36 +1891,80 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
                 if (ty >= 186 && ty <= 212) { controller.ToggleDrawerDetails(); return; }
             }
         } else {
-            if (ty >= 44 && ty <= 70) { controller.ToggleDrawerDetails(); return; }
-            if (ty >= 140 && ty <= 168) {
-                if (tx >= 52 && tx <= 166) {
-                    controller.State().requestCustomBackupLabel = true;
+            const TitleEntry* sel = controller.SelectedTitle();
+            bool canTransferDsSave = (sel && sel->platform == PlatformKind::NdsSd &&
+                                      st.profilesManifest.profiles.size() >= 2);
+            if (ty >= 40 && ty <= 64) { controller.ToggleDrawerDetails(); return; }
+            if (canTransferDsSave) {
+                if (ty >= 114 && ty <= 139) {
+                    if (tx >= 52 && tx <= 166) {
+                        controller.State().requestCustomBackupLabel = true;
+                        return;
+                    }
+                    if (tx >= 178 && tx <= 292) {
+                        std::string lockReason;
+                        if (!controller.CanAccessAdminAction(lockReason)) {
+                            controller.ShowToast(lockReason);
+                        } else {
+                            controller.State().requestPrepareRestore = true;
+                        }
+                        return;
+                    }
+                }
+                if (ty >= 140 && ty <= 165 && tx >= 52 && tx <= 292) {
+                    controller.TransferSelectedDsSaveToNextProfile(false);
                     return;
                 }
-                if (tx >= 178 && tx <= 292) {
+                if (ty >= 166 && ty <= 191 && tx >= 52 && tx <= 292) {
+                    controller.TransferSelectedDsSaveToNextProfile(true);
+                    return;
+                }
+                if (ty >= 192 && ty <= 218 && tx >= 52 && tx <= 292) {
                     std::string lockReason;
                     if (!controller.CanAccessAdminAction(lockReason)) {
                         controller.ShowToast(lockReason);
+                        return;
+                    }
+                    if (!controller.State().requestUninstallConfirm) {
+                        controller.State().requestUninstallConfirm = true;
+                        controller.ShowToast("Tap Confirm Uninstall to delete");
                     } else {
-                        controller.State().requestPrepareRestore = true;
+                        controller.State().requestUninstallConfirm = false;
+                        controller.State().requestUninstallSelected = true;
                     }
                     return;
                 }
-            }
-            if (ty >= 172 && ty <= 202 && tx >= 52 && tx <= 292) {
-                std::string lockReason;
-                if (!controller.CanAccessAdminAction(lockReason)) {
-                    controller.ShowToast(lockReason);
+            } else {
+                if (ty >= 140 && ty <= 168) {
+                    if (tx >= 52 && tx <= 166) {
+                        controller.State().requestCustomBackupLabel = true;
+                        return;
+                    }
+                    if (tx >= 178 && tx <= 292) {
+                        std::string lockReason;
+                        if (!controller.CanAccessAdminAction(lockReason)) {
+                            controller.ShowToast(lockReason);
+                        } else {
+                            controller.State().requestPrepareRestore = true;
+                        }
+                        return;
+                    }
+                }
+                if (ty >= 172 && ty <= 202 && tx >= 52 && tx <= 292) {
+                    std::string lockReason;
+                    if (!controller.CanAccessAdminAction(lockReason)) {
+                        controller.ShowToast(lockReason);
+                        return;
+                    }
+                    if (!controller.State().requestUninstallConfirm) {
+                        controller.State().requestUninstallConfirm = true;
+                        controller.ShowToast("Tap Confirm Uninstall to delete");
+                    } else {
+                        controller.State().requestUninstallConfirm = false;
+                        controller.State().requestUninstallSelected = true;
+                    }
                     return;
                 }
-                if (!controller.State().requestUninstallConfirm) {
-                    controller.State().requestUninstallConfirm = true;
-                    controller.ShowToast("Tap Confirm Uninstall to delete");
-                } else {
-                    controller.State().requestUninstallConfirm = false;
-                    controller.State().requestUninstallSelected = true;
-                }
-                return;
             }
         }
     } else if (st.view == AppView::AuraInstaller) {
@@ -1940,6 +2144,68 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
             if (tx >= 12 && tx <= 128) { controller.State().requestReloadLibrary = true; return; }
             if (tx >= 134 && tx <= 236) { controller.ToggleGuestLock(); return; }
             if (tx >= 242) { controller.GoBack(); return; }
+        }
+    } else if (st.view == AppView::ProfilePicker) {
+        if (st.pinPromptOpen) {
+            if (ty >= 132 && ty <= 162) {
+                static constexpr char kPinChars[8] = {'U', 'D', 'L', 'R', 'A', 'B', 'X', 'Y'};
+                for (int k = 0; k < 8; ++k) {
+                    float kx = 34.0f + static_cast<float>(k) * 32.0f;
+                    if (tx >= kx && tx <= kx + 28.0f) {
+                        controller.PushPinInput(kPinChars[k]);
+                        return;
+                    }
+                }
+            }
+            if (ty >= 168 && ty <= 200) {
+                if (tx >= 36 && tx <= 152) {
+                    controller.State().pinEntryBuffer.clear();
+                    return;
+                }
+                if (tx >= 168 && tx <= 284) {
+                    controller.CancelPinPrompt();
+                    return;
+                }
+            }
+            return;
+        }
+        if (tx >= 252 && ty <= 30) { controller.GoBack(); return; }
+        const auto& profs = st.profilesManifest.profiles;
+        for (size_t i = 0; i < std::min<size_t>(profs.size(), 8); ++i) {
+            size_t col = i % 2;
+            size_t row = i / 2;
+            float px = 10.0f + static_cast<float>(col) * 152.0f;
+            float py = 32.0f + static_cast<float>(row) * 40.0f;
+            if (tx >= px && tx <= px + 148.0f && ty >= py && ty <= py + 36.0f) {
+                controller.State().profilePickerCursor = i;
+                controller.BeginSwitchOrPinPrompt(profs[i].uid8);
+                return;
+            }
+        }
+        if (ty >= 198 && ty <= 234) {
+            if (tx >= 10 && tx <= 132) {
+                controller.State().requestCreateProfileKeyboard = true;
+                return;
+            }
+            if (tx >= 138 && tx <= 216 && !profs.empty()) {
+                size_t idx = std::min(st.profilePickerCursor, profs.size() - 1);
+                if (!profs[idx].pinCombo.empty()) {
+                    controller.State().profilesManifest.profiles[idx].pinCombo.clear();
+                    controller.State().requestSaveProfiles = true;
+                    controller.ShowToast("Cleared Kid-Lock PIN");
+                } else {
+                    controller.BeginSetPinPrompt(profs[idx].uid8);
+                }
+                return;
+            }
+            if (tx >= 222 && tx <= 312) {
+                controller.State().profilesManifest.showBootPicker = !st.profilesManifest.showBootPicker;
+                controller.State().requestSaveProfiles = true;
+                controller.ShowToast(controller.State().profilesManifest.showBootPicker
+                    ? "Boot Profile Picker: ON"
+                    : "Boot Profile Picker: OFF");
+                return;
+            }
         }
     }
 }

@@ -5,6 +5,7 @@
 #include "aura3ds/logger.hpp"
 #include "aura3ds/memories.hpp"
 #include "aura3ds/net_receiver.hpp"
+#include "aura3ds/profile_store.hpp"
 #include "aura3ds/qr_scanner.hpp"
 #include "aura3ds/renderer.hpp"
 #include "aura3ds/save_manager.hpp"
@@ -139,6 +140,15 @@ int main(int, char**) {
     if (auto th = aura::FindCanonicalTheme(controller.State().settings.themeId)) {
         controller.State().theme = *th;
     }
+
+    aura::ProfilesManifest bootProfiles;
+    bool hasProfilesFile = aura3ds::LoadProfilesManifest("sdmc:", bootProfiles);
+    if (!hasProfilesFile && !bootProfiles.profiles.empty()) {
+        bootProfiles.profiles[0].themeId = controller.State().settings.themeId;
+        bootProfiles.profiles[0].backdropFxId = controller.State().settings.backdropFxId;
+    }
+    controller.LoadProfiles(bootProfiles);
+
     aura3ds::LoadCustomShelves(controller.State().shelves);
     controller.LoadNotesFromSd();
     RefreshHardwareTelemetry1Hz(controller.State());
@@ -184,6 +194,15 @@ int main(int, char**) {
     controller.State().pendingRecoveryTitles = aura3ds::CheckPendingCiaRecovery();
     if (!controller.State().pendingRecoveryTitles.empty()) {
         controller.ShowToast("Interrupted CIA import detected (open Installer to clear)", 180);
+    }
+
+    // Apply per-profile favorites & playtime, then auto-open ProfilePicker only when 2+ profiles exist.
+    {
+        const auto& activeProf = controller.ActiveProfile();
+        aura3ds::LoadProfileFavorites("sdmc:", activeProf.uid8, activeProf.isOwner, controller.State().library);
+        aura3ds::LoadProfilePlaytime("sdmc:", activeProf.uid8, controller.State().library);
+        controller.RebuildFilter();
+        controller.ApplyBootProfilePolicy();
     }
 
     // Push v2 receiver stays OFF by default until the user opens the Receive sheet.
@@ -253,6 +272,55 @@ int main(int, char**) {
             }
         }
 
+        if (controller.State().view == aura3ds::AppView::ProfilePicker) {
+            if (controller.State().pinPromptOpen) {
+                if (kDown & KEY_UP)    { controller.PushPinInput('U'); audio.PlayFocusTick(); }
+                if (kDown & KEY_DOWN)  { controller.PushPinInput('D'); audio.PlayFocusTick(); }
+                if (kDown & KEY_LEFT)  { controller.PushPinInput('L'); audio.PlayFocusTick(); }
+                if (kDown & KEY_RIGHT) { controller.PushPinInput('R'); audio.PlayFocusTick(); }
+                if (kDown & KEY_A)     { controller.PushPinInput('A'); audio.PlayFocusTick(); }
+                if (kDown & KEY_B)     { controller.PushPinInput('B'); audio.PlayFocusTick(); }
+                if (kDown & KEY_X)     { controller.PushPinInput('X'); audio.PlayFocusTick(); }
+                if (kDown & KEY_Y)     { controller.PushPinInput('Y'); audio.PlayFocusTick(); }
+                if ((kDown & KEY_L) && !controller.State().pinEntryBuffer.empty()) {
+                    controller.State().pinEntryBuffer.pop_back();
+                    audio.PlayFocusTick();
+                }
+                if (kDown & (KEY_SELECT | KEY_START)) {
+                    controller.CancelPinPrompt();
+                }
+            } else {
+                const size_t profCount = controller.State().profilesManifest.profiles.size();
+                if (profCount > 0) {
+                    if (kDown & (KEY_RIGHT | KEY_DOWN)) {
+                        controller.State().profilePickerCursor = (controller.State().profilePickerCursor + 1) % profCount;
+                        audio.PlayFocusTick();
+                    }
+                    if (kDown & (KEY_LEFT | KEY_UP)) {
+                        controller.State().profilePickerCursor = (controller.State().profilePickerCursor + profCount - 1) % profCount;
+                        audio.PlayFocusTick();
+                    }
+                    if (kDown & KEY_A) {
+                        size_t idx = std::min(controller.State().profilePickerCursor, profCount - 1);
+                        controller.BeginSwitchOrPinPrompt(controller.State().profilesManifest.profiles[idx].uid8);
+                        audio.PlayFocusTick();
+                    }
+                }
+                if (kDown & KEY_X) {
+                    controller.State().requestCreateProfileKeyboard = true;
+                }
+                if (kDown & KEY_Y) {
+                    controller.State().profilesManifest.showBootPicker = !controller.State().profilesManifest.showBootPicker;
+                    controller.State().requestSaveProfiles = true;
+                    controller.ShowToast(controller.State().profilesManifest.showBootPicker
+                        ? "Boot Profile Picker: ON"
+                        : "Boot Profile Picker: OFF");
+                }
+                if (kDown & KEY_B) {
+                    controller.GoBack();
+                }
+            }
+        } else {
         if (kDown & KEY_START) {
             if (controller.State().view == aura3ds::AppView::DisplayStudio) controller.GoBack();
             else controller.OpenView(aura3ds::AppView::DisplayStudio);
@@ -270,7 +338,11 @@ int main(int, char**) {
         if (kDown & KEY_UP)     { controller.MoveSelection(-4); audio.PlayFocusTick(); }
         if (kDown & KEY_X) {
             controller.ToggleFavorite();
-            aura3ds::SaveFavorites(controller.State().library);
+            aura3ds::SaveProfileFavorites(
+                "sdmc:",
+                controller.ActiveProfile().uid8,
+                controller.ActiveProfile().isOwner,
+                controller.State().library);
             audio.PlayFocusTick();
         }
         if (kDown & KEY_Y) {
@@ -341,6 +413,7 @@ int main(int, char**) {
             } else {
                 controller.RequestLaunchSelected();
             }
+        }
         }
 
         // Touch drag / tap / Game Notes stylus drawing handling
@@ -560,7 +633,23 @@ int main(int, char**) {
                     : "Some pending imports remain");
         }
 
-        // Native 3DS Software Keyboard (swkbd), Audio Mute, & Rosalina Memories requests
+        // Profile picker, native 3DS Software Keyboard (swkbd), Audio Mute, & Rosalina Memories requests
+        if (controller.State().requestOpenProfilePicker) {
+            controller.State().requestOpenProfilePicker = false;
+            controller.OpenView(aura3ds::AppView::ProfilePicker);
+        }
+        if (controller.State().requestCreateProfileKeyboard) {
+            controller.State().requestCreateProfileKeyboard = false;
+            std::string profName;
+            if (aura3ds::PromptNativeKeyboard("New profile name", "", 20, profName) && !profName.empty()) {
+                uint8_t avId = static_cast<uint8_t>(controller.State().profilesManifest.profiles.size() % 12);
+                controller.CreateProfile(profName, avId, "");
+            }
+        }
+        if (controller.State().requestSaveProfiles) {
+            controller.State().requestSaveProfiles = false;
+            aura3ds::SaveProfilesManifest("sdmc:", controller.State().profilesManifest);
+        }
         if (controller.State().requestMuteToggle) {
             controller.State().requestMuteToggle = false;
             audio.SetMuted(controller.State().settings.audioMuted);
@@ -698,7 +787,7 @@ int main(int, char**) {
                 aura3ds::TitleEntry target = *controller.State().pendingLaunch;
                 controller.State().pendingLaunch.reset();
                 std::string err;
-                if (aura3ds::PrepareLaunchTitle(target, err)) {
+                if (aura3ds::PrepareLaunchTitle(target, controller.ActiveProfile(), err)) {
                     controller.State().shouldExit = true;
                 } else {
                     controller.ShowToast(err.empty() ? "Unable to launch title" : err);
@@ -714,7 +803,13 @@ int main(int, char**) {
     qrScanner.Stop();
     pushServer.Stop();
     aura3ds::SaveAuraSettings(controller.State().settings);
-    aura3ds::SaveFavorites(controller.State().library);
+    aura3ds::SaveProfilesManifest("sdmc:", controller.State().profilesManifest);
+    aura3ds::SaveProfileFavorites(
+        "sdmc:",
+        controller.ActiveProfile().uid8,
+        controller.ActiveProfile().isOwner,
+        controller.State().library);
+    aura3ds::SaveProfilePlaytime("sdmc:", controller.ActiveProfile().uid8, controller.State().library);
     aura3ds::SaveBacklogRibbons(controller.State().library);
     aura3ds::SaveCustomShelves(controller.State().shelves);
     controller.SaveNotesToSd();

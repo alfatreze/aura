@@ -4,6 +4,7 @@
 #include "aura/i18n.hpp"
 #include "aura/metadata.hpp"
 #include "aura/physics.hpp"
+#include "aura/profiles.hpp"
 #include "aura/shelves.hpp"
 #include "aura/theme.hpp"
 #include "aura3ds/backdrop_fx_loader.hpp"
@@ -123,13 +124,59 @@ struct AuraAppState {
     float tiltY = 0.0f;
     std::string localIp = "192.168.1.42";
     int macPushPort = 5000;
+
+    // Multi-Profile ("Who's playing?") & Kid-Lock PIN state
+    aura::ProfilesManifest profilesManifest = []() {
+        aura::ProfilesManifest m;
+        m.profiles.push_back(aura::DefaultOwnerProfile());
+        return m;
+    }();
+    size_t profilePickerCursor = 0;
+    std::string pendingPinUid8;
+    std::string pinEntryBuffer;
+    bool pinPromptOpen = false;
+    bool pinSetupMode = false;
+    bool requestOpenProfilePicker = false;
+    bool requestSaveProfiles = false;
+    bool requestCreateProfileKeyboard = false;
+    std::string profileSaveTransferTargetUid;
+#ifdef __3DS__
+    std::string profileSdRoot = "sdmc:";
+#else
+    std::string profileSdRoot;
+#endif
 };
 
 /// @brief Pure platform-independent controller driving all views, filters, settings, and launch state.
 class AuraController {
 public:
+    AuraController();
     AuraAppState& State() { return _state; }
     const AuraAppState& State() const { return _state; }
+
+    void LoadProfiles(const aura::ProfilesManifest& manifest);
+    bool ApplyBootProfilePolicy();
+    const aura::UserProfile& ActiveProfile() const;
+    aura::UserProfile& ActiveProfileMutable();
+    const aura::UserProfile* FindProfile(const std::string& uid8) const;
+    std::string NextProfileUid8() const;
+    bool SwitchActiveProfile(const std::string& uid8, const std::string& pinAttempt = "");
+    bool BeginSwitchOrPinPrompt(const std::string& uid8);
+    bool BeginSetPinPrompt(const std::string& uid8);
+    bool PushPinInput(char keyChar);
+    void CancelPinPrompt();
+    bool CreateProfile(
+        const std::string& displayName,
+        uint8_t avatarId,
+        const std::string& pinCombo = "");
+    bool CopyOrMoveDsSaveBetweenProfiles(
+        const TitleEntry& title,
+        const std::string& fromUid,
+        const std::string& toUid,
+        bool moveFile,
+        std::string& outError);
+    bool TransferSelectedDsSaveToNextProfile(bool moveFile);
+    static bool IsSharedSaveTitle(const TitleEntry& entry);
 
     void InitDefaultDemoLibrary();
     void SetLibrary(std::vector<TitleEntry> entries);
