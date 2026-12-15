@@ -1,0 +1,113 @@
+#pragma once
+
+#include "aura/color.hpp"
+
+#include <cstdint>
+#include <string>
+
+namespace aura3ds {
+
+enum class PlatformKind : uint8_t {
+    Ctr3ds = 0,
+    NdsSd = 1,
+    VirtualConsole = 2,
+    Slot1Cart = 3,
+    Homebrew = 4,
+};
+
+inline const char* PlatformLabel(PlatformKind kind) {
+    switch (kind) {
+        case PlatformKind::Ctr3ds:         return "3DS";
+        case PlatformKind::NdsSd:          return "DS";
+        case PlatformKind::VirtualConsole: return "VC";
+        case PlatformKind::Slot1Cart:      return "CART";
+        case PlatformKind::Homebrew:       return "3DSX";
+        default:                           return "APP";
+    }
+}
+
+struct TitleEntry {
+    uint64_t titleId = 0;
+    uint8_t mediaType = 1;  // 0=NAND, 1=SD, 2=GAME_CARD
+    std::string name;
+    std::string publisher;
+    std::string ndsPath;
+    std::string productCode;
+    PlatformKind platform = PlatformKind::Ctr3ds;
+    uint64_t sizeBytes = 0;
+    uint32_t playCount = 0;
+    uint32_t playMinutes = 0;
+    uint8_t saveSlot = 1;
+    bool favorite = false;
+    bool lumaPatchOrWide = false;
+    bool giftWrapped = false;
+    aura::Rgb8 coverAccent{255, 141, 184};
+};
+
+struct CiaFileEntry {
+    std::string path;
+    std::string filename;
+    std::string displayName;
+    uint64_t sizeBytes = 0;
+};
+
+enum class AppView : uint8_t {
+    HomeGrid = 0,
+    CoverFlow,
+    BannerList,
+    GameDrawer,
+    AuraInstaller,
+    LibraryManager,
+    GiftUnwrap,
+    ToolsHub,
+    DisplayStudio,
+};
+
+enum class FilterMode : uint8_t {
+    All = 0,
+    Only3ds,
+    OnlyDs,
+    Favorites,
+};
+
+enum class InstallerTab : uint8_t {
+    SdCia = 0,
+    QrUrl,
+    MacPush,
+};
+
+enum class LibraryTab : uint8_t {
+    Titles = 0,
+    Saves,
+    Tickets,
+    Storage,
+};
+
+enum class StudioTab : uint8_t {
+    Themes = 0,
+    Motion3D,
+};
+
+struct InstallProgress {
+    bool active = false;
+    bool done = false;
+    bool failed = false;
+    uint8_t percent = 0;
+    uint64_t bytesDone = 0;
+    uint64_t bytesTotal = 0;
+    double speedMBs = 0.0;
+    std::string title;
+    std::string statusLine;
+};
+
+struct StorageSummary {
+    uint64_t totalBytes = 0;
+    uint64_t freeBytes = 0;
+    uint64_t ctr3dsBytes = 0;
+    uint64_t ndsBytes = 0;
+    uint64_t savesBytes = 0;
+    uint32_t installedCount = 0;
+    uint32_t ticketCount = 0;
+};
+
+}  // namespace aura3ds

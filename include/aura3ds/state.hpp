@@ -1,0 +1,117 @@
+#pragma once
+
+#include "aura/gift_unwrap.hpp"
+#include "aura/metadata.hpp"
+#include "aura/physics.hpp"
+#include "aura/theme.hpp"
+#include "aura3ds/types.hpp"
+
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace aura3ds {
+
+struct AuraAppState {
+    aura::AuraSettings settings;
+    aura::AuraTheme theme = aura::CanonicalThemes()[0];
+    aura::InertialScroller scroller;
+    aura::GiftUnwrapSequence giftSeq;
+
+    std::vector<TitleEntry> library;
+    std::vector<size_t> filteredIndices;
+    size_t selectedFilteredIdx = 0;
+
+    AppView view = AppView::HomeGrid;
+    AppView returnView = AppView::HomeGrid;
+    FilterMode filter = FilterMode::All;
+    bool drawerDetailsOpen = false;
+    InstallerTab installerTab = InstallerTab::SdCia;
+    LibraryTab libraryTab = LibraryTab::Titles;
+    StudioTab studioTab = StudioTab::Themes;
+    bool showTechIds = false;
+
+    std::vector<CiaFileEntry> ciaFiles;
+    size_t selectedCiaIdx = 0;
+    InstallProgress installProgress;
+    bool deleteCiaAfterInstall = false;
+    std::string pendingCiaInstallPath;
+    std::string pendingDownloadUrl;
+
+    StorageSummary storage;
+    std::string toastText;
+    int toastFrames = 0;
+    bool shouldExit = false;
+    std::optional<TitleEntry> pendingLaunch;
+
+    // Live hardware telemetry & animation phase
+    float slider3d = 0.8f;
+    uint8_t batteryLevel = 4;
+    bool wifiConnected = true;
+    int clockHour = 12;
+    int clockMin = 0;
+    float floatTimeSec = 0.0f;
+    float tiltX = 0.0f;
+    float tiltY = 0.0f;
+    std::string localIp = "192.168.1.42";
+    int macPushPort = 5000;
+};
+
+/// @brief Pure platform-independent controller driving all views, filters, settings, and launch state.
+class AuraController {
+public:
+    AuraAppState& State() { return _state; }
+    const AuraAppState& State() const { return _state; }
+
+    void InitDefaultDemoLibrary();
+    void SetLibrary(std::vector<TitleEntry> entries);
+    void SetCiaFiles(std::vector<CiaFileEntry> files);
+    void RebuildFilter();
+
+    const TitleEntry* SelectedTitle() const;
+    TitleEntry* SelectedTitleMutable();
+
+    void SetFilter(FilterMode mode);
+    void CycleFilter();
+    void MoveSelection(int delta);
+    void SelectFilteredIndex(size_t idx);
+
+    void OpenView(AppView v);
+    void CycleMainLayout();
+    void GoBack();
+
+    bool ToggleFavorite();
+    uint8_t CycleSaveSlot();
+    bool TogglePatchOrWide();
+    void ToggleDrawerDetails();
+
+    void TriggerGiftUnwrap();
+    void SelectThemeByIndex(size_t idx);
+    void CycleTheme();
+    void ToggleDarkMode();
+    void StepDepth3D(int deltaPct);
+    const TitleEntry* SurpriseMe(uint32_t seedOverride = 0);
+
+    bool RequestLaunchSelected();
+    void RequestInstallSelectedCia(bool deleteAfter);
+    void ShowToast(const std::string& msg, int frames = 110);
+    void UpdateFrame(float dtSec);
+
+    aura::Rgb8 EffectiveAccent() const;
+    aura::Rgb8 EffectiveAccentInk() const;
+    bool IsLightTheme() const;
+
+    static std::string BuildNdsBootstrapIni(const TitleEntry& entry, bool widescreen);
+    static std::string FormatBytesHuman(uint64_t bytes);
+    static std::string FormatPlayHours(uint32_t minutes);
+
+private:
+    AuraAppState _state;
+    uint32_t _rngState = 0x5A3F19C1u;
+
+    void ClampSelection();
+    void SyncScrollerBounds();
+};
+
+}  // namespace aura3ds

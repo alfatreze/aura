@@ -1,0 +1,392 @@
+#include "aura3ds/state.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <sstream>
+
+namespace aura3ds {
+
+void AuraController::InitDefaultDemoLibrary() {
+    std::vector<TitleEntry> demo = {
+        {0x00040000000EC300ULL, 1, "A Link Between Worlds", "Nintendo · 3DS", "", "CTR-P-BZLE", PlatformKind::Ctr3ds, 684ULL * 1024 * 1024, 31, 1450, 1, true,  true,  false, aura::Rgb8(255, 197, 107)},
+        {0x0004000000086300ULL, 1, "Animal Crossing: NL",   "Nintendo · 3DS", "", "CTR-P-EGDE", PlatformKind::Ctr3ds, 812ULL * 1024 * 1024, 94, 4120, 1, true,  false, false, aura::Rgb8(110, 227, 174)},
+        {0x0004000000030800ULL, 1, "Mario Kart 7",          "Nintendo · 3DS", "", "CTR-P-AMKE", PlatformKind::Ctr3ds, 640ULL * 1024 * 1024, 27, 1145, 1, false, true,  false, aura::Rgb8(255, 123, 142)},
+        {0x00040000000A0500ULL, 1, "Fire Emblem Awakening", "Intelligent Sys · 3DS", "", "CTR-P-AFEE", PlatformKind::Ctr3ds, 1140ULL * 1024 * 1024, 22, 2475, 2, true, true, false, aura::Rgb8(108, 184, 255)},
+        {0ULL, 1, "Electroplankton", "Nintendo · nds-bootstrap", "/roms/nds/Electroplankton.nds", "NTR-AENE", PlatformKind::NdsSd, 16ULL * 1024 * 1024, 18, 390, 1, false, true, false, aura::Rgb8(99, 220, 232)},
+        {0ULL, 1, "Chrono Trigger DS", "Square Enix · nds-bootstrap", "/roms/nds/Chrono Trigger.nds", "NTR-YQUE", PlatformKind::NdsSd, 128ULL * 1024 * 1024, 11, 860, 1, false, false, false, aura::Rgb8(255, 142, 184)},
+        {0x000400000F701200ULL, 1, "The Minish Cap",        "Capcom · GBA VC", "", "CTR-P-AGBE", PlatformKind::VirtualConsole, 16ULL * 1024 * 1024, 8, 585, 1, false, false, false, aura::Rgb8(155, 229, 100)},
+        {0x00040000001BFB00ULL, 1, "Metroid: Samus Returns","MercurySteam · 3DS", "", "CTR-P-A9AE", PlatformKind::Ctr3ds, 710ULL * 1024 * 1024, 0, 0, 1, false, false, true, aura::Rgb8(255, 165, 99)},
+        {0x0004000000030100ULL, 1, "Kid Icarus: Uprising",  "Project Sora · 3DS", "", "CTR-P-AKDE", PlatformKind::Ctr3ds, 1580ULL * 1024 * 1024, 15, 770, 1, false, false, false, aura::Rgb8(184, 146, 255)},
+        {0x000400000018A400ULL, 1, "Rhythm Heaven Megamix", "Nintendo · 3DS", "", "CTR-P-BRHE", PlatformKind::Ctr3ds, 390ULL * 1024 * 1024, 14, 490, 1, true, false, false, aura::Rgb8(255, 158, 138)},
+        {0ULL, 2, "Lumen Multi-Switcher", "Slot-1 Flashcart", "/LUMEN_SWITCHER.nds", "SLOT-LUMN", PlatformKind::Slot1Cart, 224ULL * 1024, 9, 95, 1, false, false, false, aura::Rgb8(184, 146, 255)},
+        {0x000400000EC10000ULL, 1, "Checkpoint Saves",      "Homebrew · 3DS", "", "CTR-P-CHKP", PlatformKind::Homebrew, 4ULL * 1024 * 1024, 6, 40, 1, false, false, false, aura::Rgb8(124, 227, 216)},
+    };
+    SetLibrary(std::move(demo));
+
+    _state.storage.totalBytes = 128ULL * 1024 * 1024 * 1024;
+    _state.storage.freeBytes = 48ULL * 1024 * 1024 * 1024;
+    _state.storage.ctr3dsBytes = 54ULL * 1024 * 1024 * 1024;
+    _state.storage.ndsBytes = 18ULL * 1024 * 1024 * 1024;
+    _state.storage.savesBytes = 8ULL * 1024 * 1024 * 1024;
+    _state.storage.installedCount = static_cast<uint32_t>(_state.library.size());
+    _state.storage.ticketCount = 14;
+
+    if (_state.ciaFiles.empty()) {
+        _state.ciaFiles = {
+            {"sdmc:/cias/Metroid_Samus_Returns.cia", "Metroid_Samus_Returns.cia", "Metroid: Samus Returns", 710ULL * 1024 * 1024},
+            {"sdmc:/cias/Kirby_Planet_Robobot.cia",  "Kirby_Planet_Robobot.cia",  "Kirby: Planet Robobot",  654ULL * 1024 * 1024},
+            {"sdmc:/cias/Lumen_Slot1_Forwarder.cia", "Lumen_Slot1_Forwarder.cia", "Lumen Forwarder",        2457600ULL},
+        };
+    }
+}
+
+void AuraController::SetLibrary(std::vector<TitleEntry> entries) {
+    _state.library = std::move(entries);
+    _state.storage.installedCount = static_cast<uint32_t>(_state.library.size());
+    RebuildFilter();
+}
+
+void AuraController::SetCiaFiles(std::vector<CiaFileEntry> files) {
+    _state.ciaFiles = std::move(files);
+    if (_state.selectedCiaIdx >= _state.ciaFiles.size()) {
+        _state.selectedCiaIdx = _state.ciaFiles.empty() ? 0 : (_state.ciaFiles.size() - 1);
+    }
+}
+
+void AuraController::RebuildFilter() {
+    uint64_t prevId = 0;
+    std::string prevName;
+    if (const auto* cur = SelectedTitle()) {
+        prevId = cur->titleId;
+        prevName = cur->name;
+    }
+
+    _state.filteredIndices.clear();
+    for (size_t i = 0; i < _state.library.size(); ++i) {
+        const auto& t = _state.library[i];
+        bool match = false;
+        switch (_state.filter) {
+            case FilterMode::All:
+                match = true;
+                break;
+            case FilterMode::Only3ds:
+                match = (t.platform == PlatformKind::Ctr3ds || t.platform == PlatformKind::VirtualConsole || t.platform == PlatformKind::Homebrew);
+                break;
+            case FilterMode::OnlyDs:
+                match = (t.platform == PlatformKind::NdsSd || t.platform == PlatformKind::Slot1Cart);
+                break;
+            case FilterMode::Favorites:
+                match = t.favorite;
+                break;
+        }
+        if (match) {
+            _state.filteredIndices.push_back(i);
+        }
+    }
+
+    _state.selectedFilteredIdx = 0;
+    if (!prevName.empty()) {
+        for (size_t j = 0; j < _state.filteredIndices.size(); ++j) {
+            const auto& cand = _state.library[_state.filteredIndices[j]];
+            if (cand.titleId == prevId && cand.name == prevName) {
+                _state.selectedFilteredIdx = j;
+                break;
+            }
+        }
+    }
+    ClampSelection();
+    SyncScrollerBounds();
+}
+
+const TitleEntry* AuraController::SelectedTitle() const {
+    if (_state.filteredIndices.empty() || _state.selectedFilteredIdx >= _state.filteredIndices.size()) {
+        return nullptr;
+    }
+    return &_state.library[_state.filteredIndices[_state.selectedFilteredIdx]];
+}
+
+TitleEntry* AuraController::SelectedTitleMutable() {
+    if (_state.filteredIndices.empty() || _state.selectedFilteredIdx >= _state.filteredIndices.size()) {
+        return nullptr;
+    }
+    return &_state.library[_state.filteredIndices[_state.selectedFilteredIdx]];
+}
+
+void AuraController::SetFilter(FilterMode mode) {
+    _state.filter = mode;
+    RebuildFilter();
+}
+
+void AuraController::CycleFilter() {
+    int next = (static_cast<int>(_state.filter) + 1) % 4;
+    SetFilter(static_cast<FilterMode>(next));
+}
+
+void AuraController::ClampSelection() {
+    if (_state.filteredIndices.empty()) {
+        _state.selectedFilteredIdx = 0;
+    } else if (_state.selectedFilteredIdx >= _state.filteredIndices.size()) {
+        _state.selectedFilteredIdx = _state.filteredIndices.size() - 1;
+    }
+}
+
+void AuraController::SyncScrollerBounds() {
+    size_t n = _state.filteredIndices.size();
+    if (n <= 8) {
+        _state.scroller.SetBounds(0.0f, 0.0f);
+        return;
+    }
+    size_t rows = (n + 3) / 4;
+    float maxY = static_cast<float>((rows > 2 ? rows - 2 : 0) * 58);
+    _state.scroller.SetBounds(0.0f, maxY);
+}
+
+void AuraController::MoveSelection(int delta) {
+    if (_state.filteredIndices.empty()) return;
+    int n = static_cast<int>(_state.filteredIndices.size());
+    int next = (static_cast<int>(_state.selectedFilteredIdx) + delta) % n;
+    if (next < 0) next += n;
+    _state.selectedFilteredIdx = static_cast<size_t>(next);
+
+    // Ensure selected row stays visible inside scroller.
+    size_t row = _state.selectedFilteredIdx / 4;
+    float rowY = static_cast<float>(row * 58);
+    if (rowY < _state.scroller.Offset()) {
+        _state.scroller.JumpTo(rowY);
+    } else if (rowY > _state.scroller.Offset() + 58.0f) {
+        _state.scroller.JumpTo(rowY - 58.0f);
+    }
+}
+
+void AuraController::SelectFilteredIndex(size_t idx) {
+    if (idx < _state.filteredIndices.size()) {
+        _state.selectedFilteredIdx = idx;
+    }
+}
+
+void AuraController::OpenView(AppView v) {
+    if (_state.view == AppView::HomeGrid || _state.view == AppView::CoverFlow || _state.view == AppView::BannerList) {
+        _state.returnView = _state.view;
+    }
+    _state.view = v;
+    _state.drawerDetailsOpen = false;
+    if (v == AppView::GiftUnwrap) {
+        _state.giftSeq.Reset();
+    }
+}
+
+void AuraController::CycleMainLayout() {
+    if (_state.view == AppView::HomeGrid) {
+        OpenView(AppView::CoverFlow);
+        ShowToast("Layout: CoverFlow");
+    } else if (_state.view == AppView::CoverFlow) {
+        OpenView(AppView::BannerList);
+        ShowToast("Layout: Banner List");
+    } else {
+        OpenView(AppView::HomeGrid);
+        ShowToast("Layout: Unified Grid");
+    }
+}
+
+void AuraController::GoBack() {
+    if (_state.view == AppView::GameDrawer && _state.drawerDetailsOpen) {
+        _state.drawerDetailsOpen = false;
+        return;
+    }
+    if (_state.view != AppView::HomeGrid && _state.view != AppView::CoverFlow && _state.view != AppView::BannerList) {
+        _state.view = _state.returnView;
+    } else if (_state.filter != FilterMode::All) {
+        SetFilter(FilterMode::All);
+    }
+}
+
+bool AuraController::ToggleFavorite() {
+    TitleEntry* t = SelectedTitleMutable();
+    if (!t) return false;
+    t->favorite = !t->favorite;
+    ShowToast(t->favorite ? ("Pinned " + t->name + " to Favorites") : ("Removed Favorite"));
+    if (_state.filter == FilterMode::Favorites && !t->favorite) {
+        RebuildFilter();
+    }
+    return t->favorite;
+}
+
+uint8_t AuraController::CycleSaveSlot() {
+    TitleEntry* t = SelectedTitleMutable();
+    if (!t) return 1;
+    t->saveSlot = static_cast<uint8_t>((t->saveSlot % 4) + 1);
+    ShowToast("Active Save Slot " + std::to_string(t->saveSlot));
+    return t->saveSlot;
+}
+
+bool AuraController::TogglePatchOrWide() {
+    TitleEntry* t = SelectedTitleMutable();
+    if (!t) return false;
+    t->lumaPatchOrWide = !t->lumaPatchOrWide;
+    bool isDs = (t->platform == PlatformKind::NdsSd || t->platform == PlatformKind::Slot1Cart);
+    ShowToast((isDs ? "nds-bootstrap Widescreen: " : "Luma Game Patch: ") + std::string(t->lumaPatchOrWide ? "On" : "Off"));
+    return t->lumaPatchOrWide;
+}
+
+void AuraController::ToggleDrawerDetails() {
+    _state.drawerDetailsOpen = !_state.drawerDetailsOpen;
+}
+
+void AuraController::TriggerGiftUnwrap() {
+    if (_state.giftSeq.Beat() == aura::GiftBeat::Done) {
+        _state.giftSeq.Reset();
+        return;
+    }
+    if (_state.giftSeq.Beat() == aura::GiftBeat::Idle) {
+        _state.giftSeq.Start();
+        if (TitleEntry* t = SelectedTitleMutable()) {
+            t->giftWrapped = false;
+        }
+    }
+}
+
+void AuraController::SelectThemeByIndex(size_t idx) {
+    const auto& themes = aura::CanonicalThemes();
+    if (idx < themes.size()) {
+        _state.theme = themes[idx];
+        _state.settings.themeId = _state.theme.id;
+        _state.settings.darkModeOverride = 0;
+        ShowToast("Theme: " + _state.theme.name);
+    }
+}
+
+void AuraController::CycleTheme() {
+    const auto& themes = aura::CanonicalThemes();
+    size_t cur = 0;
+    for (size_t i = 0; i < themes.size(); ++i) {
+        if (themes[i].id == _state.theme.id) {
+            cur = i;
+            break;
+        }
+    }
+    SelectThemeByIndex((cur + 1) % themes.size());
+}
+
+void AuraController::ToggleDarkMode() {
+    bool curLight = IsLightTheme();
+    _state.settings.darkModeOverride = curLight ? 1 : 2;
+    ShowToast(IsLightTheme() ? "Mode: Light" : "Mode: Dark");
+}
+
+void AuraController::StepDepth3D(int deltaPct) {
+    int next = static_cast<int>(_state.settings.depth3dPercent) + deltaPct;
+    _state.settings.depth3dPercent = static_cast<uint8_t>(std::clamp(next, 0, 100));
+    ShowToast("3D Depth: " + std::to_string(_state.settings.depth3dPercent) + "%");
+}
+
+const TitleEntry* AuraController::SurpriseMe(uint32_t seedOverride) {
+    if (_state.filteredIndices.empty()) return nullptr;
+    if (seedOverride != 0) _rngState = seedOverride;
+    _rngState = _rngState * 1664525u + 1013904223u;
+    size_t pick = static_cast<size_t>(_rngState) % _state.filteredIndices.size();
+    _state.selectedFilteredIdx = pick;
+    const TitleEntry* t = SelectedTitle();
+    if (t) {
+        ShowToast("Surprise pick: " + t->name);
+    }
+    return t;
+}
+
+bool AuraController::RequestLaunchSelected() {
+    TitleEntry* t = SelectedTitleMutable();
+    if (!t) return false;
+    if (t->giftWrapped && _state.view != AppView::GiftUnwrap) {
+        OpenView(AppView::GiftUnwrap);
+        TriggerGiftUnwrap();
+        return false;
+    }
+    t->playCount += 1;
+    _state.pendingLaunch = *t;
+    ShowToast("Launching " + t->name + "...");
+    return true;
+}
+
+void AuraController::RequestInstallSelectedCia(bool deleteAfter) {
+    if (_state.ciaFiles.empty() || _state.selectedCiaIdx >= _state.ciaFiles.size()) {
+        ShowToast("No .cia file selected");
+        return;
+    }
+    _state.deleteCiaAfterInstall = deleteAfter;
+    _state.pendingCiaInstallPath = _state.ciaFiles[_state.selectedCiaIdx].path;
+}
+
+void AuraController::ShowToast(const std::string& msg, int frames) {
+    _state.toastText = msg;
+    _state.toastFrames = frames;
+}
+
+void AuraController::UpdateFrame(float dtSec) {
+    _state.floatTimeSec += dtSec;
+    _state.scroller.UpdateFrame();
+    _state.giftSeq.Advance(dtSec);
+    if (_state.toastFrames > 0) {
+        --_state.toastFrames;
+        if (_state.toastFrames == 0) {
+            _state.toastText.clear();
+        }
+    }
+}
+
+bool AuraController::IsLightTheme() const {
+    if (_state.settings.darkModeOverride == 1) return false;
+    if (_state.settings.darkModeOverride == 2) return true;
+    return !_state.theme.darkTheme;
+}
+
+aura::Rgb8 AuraController::EffectiveAccent() const {
+    if (const auto* sel = SelectedTitle()) {
+        return sel->coverAccent;
+    }
+    return _state.theme.primaryColor;
+}
+
+aura::Rgb8 AuraController::EffectiveAccentInk() const {
+    return aura::ContrastAccentInk(_state.theme.primaryColor, IsLightTheme());
+}
+
+std::string AuraController::BuildNdsBootstrapIni(const TitleEntry& entry, bool widescreen) {
+    std::string cleanName = entry.name;
+    for (char& c : cleanName) {
+        if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?') c = '_';
+    }
+    std::ostringstream oss;
+    oss << "[NDS-BOOTSTRAP]\n"
+        << "NDS_PATH = " << entry.ndsPath << "\n"
+        << "SAVE_PATH = /_aura/saves/" << cleanName << ".slot" << static_cast<int>(entry.saveSlot) << ".sav\n"
+        << "LANGUAGE = -1\n"
+        << "DSI_MODE = 0\n"
+        << "BOOST_CPU = 1\n"
+        << "BOOST_VRAM = 1\n"
+        << "WIDESCREEN = " << (widescreen ? 1 : 0) << "\n";
+    return oss.str();
+}
+
+std::string AuraController::FormatBytesHuman(uint64_t bytes) {
+    char buf[32];
+    if (bytes >= 1024ULL * 1024ULL * 1024ULL) {
+        double gb = static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0);
+        std::snprintf(buf, sizeof(buf), "%.2f GB", gb);
+    } else if (bytes >= 1024ULL * 1024ULL) {
+        double mb = static_cast<double>(bytes) / (1024.0 * 1024.0);
+        std::snprintf(buf, sizeof(buf), "%.0f MB", mb);
+    } else {
+        double kb = static_cast<double>(bytes) / 1024.0;
+        std::snprintf(buf, sizeof(buf), "%.0f KB", kb);
+    }
+    return std::string(buf);
+}
+
+std::string AuraController::FormatPlayHours(uint32_t minutes) {
+    char buf[32];
+    uint32_t h = minutes / 60;
+    uint32_t m = minutes % 60;
+    std::snprintf(buf, sizeof(buf), "%uh %02um", static_cast<unsigned>(h), static_cast<unsigned>(m));
+    return std::string(buf);
+}
+
+}  // namespace aura3ds

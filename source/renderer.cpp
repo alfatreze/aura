@@ -1,0 +1,831 @@
+#include "aura3ds/renderer.hpp"
+#include "aura/color.hpp"
+#include "aura/metadata.hpp"
+#include "aura/physics.hpp"
+#include "aura/theme.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
+#ifdef __3DS__
+#include <3ds.h>
+#include <citro2d.h>
+#endif
+
+namespace aura3ds {
+namespace {
+
+#ifdef __3DS__
+inline u32 ToC2D(aura::Rgb8 c, u8 alpha = 255) {
+    return C2D_Color32(c.r, c.g, c.b, alpha);
+}
+
+inline void DrawRoundedRect(float x, float y, float w, float h, float r, u32 clr) {
+    r = std::min(r, std::min(w, h) * 0.5f);
+    if (r <= 0.5f) {
+        C2D_DrawRectSolid(x, y, 0.5f, w, h, clr);
+        return;
+    }
+    C2D_DrawRectSolid(x + r, y, 0.5f, w - 2.0f * r, h, clr);
+    C2D_DrawRectSolid(x, y + r, 0.5f, r, h - 2.0f * r, clr);
+    C2D_DrawRectSolid(x + w - r, y + r, 0.5f, r, h - 2.0f * r, clr);
+    C2D_DrawCircleSolid(x + r, y + r, 0.5f, r, clr);
+    C2D_DrawCircleSolid(x + w - r, y + r, 0.5f, r, clr);
+    C2D_DrawCircleSolid(x + r, y + h - r, 0.5f, r, clr);
+    C2D_DrawCircleSolid(x + w - r, y + h - r, 0.5f, r, clr);
+}
+
+inline void DrawRoundedOutline(float x, float y, float w, float h, float r, float thickness, u32 clr) {
+    C2D_DrawRectSolid(x + r, y, 0.5f, w - 2.0f * r, thickness, clr);
+    C2D_DrawRectSolid(x + r, y + h - thickness, 0.5f, w - 2.0f * r, thickness, clr);
+    C2D_DrawRectSolid(x, y + r, 0.5f, thickness, h - 2.0f * r, clr);
+    C2D_DrawRectSolid(x + w - thickness, y + r, 0.5f, thickness, h - 2.0f * r, clr);
+}
+
+inline void DrawRadialGlow(float cx, float cy, float maxRadius, aura::Rgb8 col, u8 maxAlpha) {
+    for (int ring = 5; ring >= 1; --ring) {
+        float frac = static_cast<float>(ring) / 5.0f;
+        float rad = maxRadius * frac;
+        u8 a = static_cast<u8>((static_cast<float>(maxAlpha) * (1.0f - frac * 0.72f)) / 2.2f);
+        C2D_DrawCircleSolid(cx, cy, 0.5f, rad, ToC2D(col, a));
+    }
+}
+
+void DrawTextC2D(C2D_TextBuf buf, C2D_Font font, float x, float y, float scale, u32 color, u32 alignFlags, const char* str) {
+    if (!str || str[0] == '\0') return;
+    C2D_Text txt{};
+    C2D_TextBufClear(buf);
+    C2D_TextFontParse(&txt, font, buf, str);
+    C2D_TextOptimize(&txt);
+    C2D_DrawText(&txt, C2D_WithColor | alignFlags, x, y, 0.5f, scale, scale, color);
+}
+
+void DrawHeartGlyph(float cx, float cy, float r, u32 clr) {
+    C2D_DrawCircleSolid(cx - r * 0.42f, cy - r * 0.15f, 0.5f, r * 0.55f, clr);
+    C2D_DrawCircleSolid(cx + r * 0.42f, cy - r * 0.15f, 0.5f, r * 0.55f, clr);
+    C2D_DrawTriangle(
+        cx - r * 0.92f, cy, clr,
+        cx + r * 0.92f, cy, clr,
+        cx, cy + r * 1.05f, clr,
+        0.5f);
+}
+
+void DrawIconTileContent(const TitleEntry& item, float x, float y, float sz, C2D_TextBuf buf, C2D_Font font) {
+    aura::Rgb8 topC = aura::MixColor(item.coverAccent, aura::Rgb8(255, 255, 255), 0.12f);
+    aura::Rgb8 botC = aura::MixColor(item.coverAccent, aura::Rgb8(24, 16, 38), 0.58f);
+    DrawRoundedRect(x, y, sz, sz, sz * 0.24f, ToC2D(botC, 255));
+    C2D_DrawRectangle(x + 2, y + 2, 0.5f, sz - 4, sz * 0.45f,
+        ToC2D(topC, 220), ToC2D(topC, 220), ToC2D(botC, 90), ToC2D(botC, 90));
+
+    // Inner clean monogram / platform glyph
+    char mono[3] = {
+        item.name.empty() ? 'A' : item.name[0],
+        '\0',
+        '\0',
+    };
+    float fontSc = sz / 56.0f;
+    DrawTextC2D(buf, font, x + sz * 0.5f, y + sz * 0.25f, fontSc, C2D_Color32(255, 255, 255, 245), C2D_AlignCenter, mono);
+}
+
+/// @brief Renders the cover-tinted 3D beveled Glass Prism Case with moving specular edge highlights.
+void DrawGlassPrismCase(
+    const TitleEntry& item,
+    float cx, float cy,
+    float caseW, float caseH,
+    bool isLightTheme,
+    float floatTimeSec,
+    float tiltX, float tiltY,
+    bool drawCaustic,
+    C2D_TextBuf buf, C2D_Font font) {
+
+    const aura::GlassPrismPalette prism = aura::DeriveGlassPrismPalette(item.coverAccent, isLightTheme);
+    const aura::GlassEdgeHighlight edge = aura::SolveGlassEdgeHighlight(floatTimeSec, tiltX, tiltY);
+
+    const float pad = 5.0f;
+    const float depth = 5.5f;
+    const float gw = caseW + pad * 2.0f;
+    const float gh = caseH + pad * 2.0f;
+    const float gx = cx - gw * 0.5f;
+    const float gy = cy - gh * 0.5f;
+
+    // 1. Dual-layer cover-tinted caustic glow + contact shadow beneath floating prism
+    if (drawCaustic) {
+        DrawRadialGlow(cx, cy + gh * 0.5f + 12.0f, caseW * 0.62f, prism.causticPool, prism.causticAlpha);
+        C2D_DrawEllipseSolid(cx - caseW * 0.36f, cy + gh * 0.5f + 9.0f, 0.5f, caseW * 0.72f, 5.5f, C2D_Color32(0, 0, 0, 105));
+    }
+
+    // 2. Extruded glass thickness slabs (right + bottom) taking on cover hue
+    DrawRoundedRect(gx + depth, gy + depth, gw, gh, 9.0f, ToC2D(prism.bevelEdgeTint, 128));
+    DrawRoundedRect(gx + depth * 0.5f, gy + depth * 0.5f, gw, gh, 9.0f, ToC2D(prism.baseTint, 110));
+
+    // 3. Outer translucent glass shell + soft internal glow rim
+    DrawRoundedRect(gx, gy, gw, gh, 9.0f, ToC2D(prism.baseTint, prism.bodyAlpha));
+    DrawRoundedOutline(gx, gy, gw, gh, 9.0f, 1.5f, ToC2D(prism.specularRim, static_cast<u8>(145 + edge.specularAlpha01 * 90)));
+
+    // 4. Moving edge specular highlights synced with pointer tilt & float wave
+    float topStreakX = std::clamp(gx + gw * 0.35f + edge.topRimOffsetPx, gx + 8.0f, gx + gw - 30.0f);
+    C2D_DrawRectSolid(topStreakX, gy, 0.5f, 24.0f, 2.0f, C2D_Color32(255, 255, 255, 225));
+    float sideStreakY = std::clamp(gy + gh * 0.35f + edge.sideRimOffsetPx, gy + 8.0f, gy + gh - 26.0f);
+    C2D_DrawRectSolid(gx + gw - 2.0f, sideStreakY, 0.5f, 2.0f, 20.0f, ToC2D(prism.specularRim, 215));
+
+    // 5. Inner game jewel case with authentic 3DS/DS/VC spine
+    float ix = gx + pad;
+    float iy = gy + pad;
+    aura::Rgb8 cTop = aura::MixColor(item.coverAccent, aura::Rgb8(255, 255, 255), 0.16f);
+    aura::Rgb8 cBot = aura::MixColor(item.coverAccent, aura::Rgb8(20, 14, 34), 0.62f);
+    C2D_DrawRectangle(ix, iy, 0.5f, caseW, caseH,
+        ToC2D(cTop, 255), ToC2D(cTop, 255), ToC2D(cBot, 255), ToC2D(cBot, 255));
+
+    bool is3ds = (item.platform == PlatformKind::Ctr3ds);
+    float spineW = is3ds ? 9.0f : 7.0f;
+    u32 spineCol = is3ds ? C2D_Color32(250, 250, 254, 255)
+                         : (item.platform == PlatformKind::VirtualConsole ? C2D_Color32(36, 30, 52, 255) : C2D_Color32(236, 232, 244, 255));
+    float spineX = is3ds ? (ix + caseW - spineW) : ix;
+    C2D_DrawRectSolid(spineX, iy, 0.5f, spineW, caseH, spineCol);
+
+    // Center monogram emblem inside jewel case
+    float artCx = is3ds ? (ix + (caseW - spineW) * 0.5f) : (ix + spineW + (caseW - spineW) * 0.5f);
+    float artSz = std::min(caseW, caseH) * 0.52f;
+    DrawIconTileContent(item, artCx - artSz * 0.5f, cy - artSz * 0.5f, artSz, buf, font);
+
+    // Sweeping specular sheen across inner acrylic face
+    float sheenX = ix + std::fmod(floatTimeSec * 28.0f, caseW + 30.0f) - 18.0f;
+    if (sheenX >= ix && sheenX + 10.0f <= ix + caseW) {
+        C2D_DrawRectSolid(sheenX, iy, 0.5f, 8.0f, caseH, C2D_Color32(255, 255, 255, 38));
+    }
+}
+
+void DrawTopScreenForEye(
+    const AuraController& controller,
+    float eyeSign,  // -1.0 left eye, +1.0 right eye, 0.0 2D
+    C2D_TextBuf buf, C2D_Font font) {
+
+    const auto& st = controller.State();
+    bool light = controller.IsLightTheme();
+    const aura::Rgb8 bg0 = st.theme.BackgroundTop();
+    const aura::Rgb8 bg1 = st.theme.BackgroundBottom();
+    const aura::Rgb8 txt = st.theme.TextPrimary();
+    const aura::Rgb8 sub = st.theme.TextSecondary();
+    const aura::Rgb8 accInk = controller.EffectiveAccentInk();
+    const aura::Rgb8 coverGlow = controller.EffectiveAccent();
+    const u32 cardBg = light ? C2D_Color32(255, 255, 255, 218) : C2D_Color32(36, 27, 56, 198);
+    const u32 cardBorder = light ? C2D_Color32(120, 72, 102, 54) : C2D_Color32(255, 255, 255, 42);
+    const u32 pillBg = light ? C2D_Color32(110, 62, 92, 28) : C2D_Color32(255, 255, 255, 28);
+
+    const float slider01 = static_cast<float>(st.settings.depth3dPercent) / 100.0f * st.slider3d;
+    const aura::Parallax3DState px = aura::SolveParallax3D(slider01, st.tiltX + eyeSign * 0.45f, st.tiltY);
+
+    // Z-Plane 0: Vertical gradient backdrop + radial adaptive glow
+    C2D_DrawRectangle(0, 0, 0.5f, 400, 240, ToC2D(bg0), ToC2D(bg0), ToC2D(bg1), ToC2D(bg1));
+    DrawRadialGlow(200.0f + px.bgShiftX, 102.0f + px.bgShiftY, 136.0f, coverGlow, light ? 80 : 112);
+
+    // Z-Plane 1: Floating sakura petals & starlight glints
+    if (st.settings.petalDensity > 0) {
+        aura::Rgb8 petalCol = light ? aura::Rgb8(224, 82, 136) : aura::Rgb8(255, 155, 194);
+        int pCount = (st.settings.petalDensity == 3) ? 8 : ((st.settings.petalDensity == 2) ? 5 : 3);
+        for (int i = 0; i < pCount; ++i) {
+            float y = std::fmod(st.floatTimeSec * (24.0f + i * 5.0f) + i * 47.0f, 248.0f) - 4.0f;
+            float x = std::fmod(36.0f + i * 53.0f + std::sin(st.floatTimeSec + i) * 14.0f, 384.0f);
+            C2D_DrawEllipseSolid(x + px.petalShiftX, y + px.petalShiftY, 0.5f, 6.0f, 3.5f, ToC2D(petalCol, 155));
+        }
+    }
+
+    // Status bar (y=0..24)
+    char headerTitle[48];
+    std::snprintf(headerTitle, sizeof(headerTitle), "Aura · %zu Titles", st.library.size());
+    C2D_DrawCircleSolid(16, 12, 0.5f, 4.5f, ToC2D(accInk, 245));
+    DrawTextC2D(buf, font, 26, 4, 0.44f, ToC2D(txt), C2D_AlignLeft, headerTitle);
+
+    bool is3dActive = (slider01 > 0.05f);
+    DrawRoundedRect(306, 4, 24, 14, 4, is3dActive ? ToC2D(accInk, 48) : pillBg);
+    DrawTextC2D(buf, font, 318, 4, 0.36f, is3dActive ? ToC2D(accInk) : ToC2D(sub), C2D_AlignCenter, is3dActive ? "3D" : "2D");
+
+    char clockStr[16];
+    std::snprintf(clockStr, sizeof(clockStr), "%02d:%02d", st.clockHour, st.clockMin);
+    DrawTextC2D(buf, font, 368, 4, 0.40f, ToC2D(sub), C2D_AlignRight, clockStr);
+
+    // 4-bar emerald battery icon
+    C2D_DrawRectSolid(374, 6, 0.5f, 18, 10, ToC2D(sub, 160));
+    C2D_DrawRectSolid(375, 7, 0.5f, 16, 8, ToC2D(bg0, 255));
+    u32 batCol = light ? C2D_Color32(21, 122, 79, 255) : C2D_Color32(110, 227, 174, 255);
+    for (int b = 0; b < std::min<int>(4, st.batteryLevel); ++b) {
+        C2D_DrawRectSolid(376.5f + b * 3.5f, 8.0f, 0.5f, 2.5f, 6.0f, batCol);
+    }
+
+    // Z-Plane 2: View-specific 400x240 stage
+    const TitleEntry* sel = controller.SelectedTitle();
+
+    if (st.view == AppView::CoverFlow && !st.filteredIndices.empty()) {
+        int n = static_cast<int>(st.filteredIndices.size());
+        int cur = static_cast<int>(st.selectedFilteredIdx);
+        for (int pass = 2; pass >= 0; --pass) {
+            for (int sign = -1; sign <= 1; sign += 2) {
+                int off = (pass == 0) ? 0 : sign * pass;
+                if (pass == 0 && sign == 1) continue;
+                int idx = (cur + off + n * 4) % n;
+                const auto& g = st.library[st.filteredIndices[idx]];
+                float w = (pass == 0) ? 88.0f : ((pass == 1) ? 66.0f : 48.0f);
+                float h = (pass == 0) ? 78.0f : ((pass == 1) ? 58.0f : 44.0f);
+                float cx = 200.0f + off * 78.0f + (pass == 0 ? px.heroShiftX : px.petalShiftX);
+                float cy = 92.0f + (pass == 0 ? px.heroShiftY + std::sin(st.floatTimeSec * 2.2f) * 3.0f : 4.0f);
+                DrawGlassPrismCase(g, cx, cy, w, h, light, st.floatTimeSec, st.tiltX, st.tiltY, pass == 0, buf, font);
+            }
+        }
+        if (sel) {
+            DrawTextC2D(buf, font, 200, 172, 0.52f, ToC2D(txt), C2D_AlignCenter, sel->name.c_str());
+            std::string subLine = sel->publisher + " · " + AuraController::FormatPlayHours(sel->playMinutes);
+            DrawTextC2D(buf, font, 200, 194, 0.40f, ToC2D(sub), C2D_AlignCenter, subLine.c_str());
+        }
+    } else if (st.view == AppView::AuraInstaller) {
+        if (st.installProgress.active || st.installProgress.done || st.installProgress.failed) {
+            DrawRoundedRect(36, 56, 328, 128, 16, cardBg);
+            DrawRoundedOutline(36, 56, 328, 128, 16, 1.0f, cardBorder);
+            DrawRadialGlow(92, 120, 42, st.theme.primaryColor, 95);
+            C2D_DrawCircleSolid(92, 120, 0.5f, 32, pillBg);
+            C2D_DrawCircleSolid(92, 120, 0.5f, 24, ToC2D(bg0, 240));
+            char pctStr[16];
+            std::snprintf(pctStr, sizeof(pctStr), "%u%%", static_cast<unsigned>(st.installProgress.percent));
+            DrawTextC2D(buf, font, 92, 110, 0.52f, ToC2D(txt), C2D_AlignCenter, pctStr);
+            DrawTextC2D(buf, font, 142, 74, 0.42f, ToC2D(accInk), C2D_AlignLeft, st.installProgress.statusLine.c_str());
+            DrawTextC2D(buf, font, 142, 98, 0.48f, ToC2D(txt), C2D_AlignLeft, st.installProgress.title.c_str());
+            DrawRoundedRect(142, 134, 200, 10, 5, pillBg);
+            float fillW = std::max(10.0f, 200.0f * (static_cast<float>(st.installProgress.percent) / 100.0f));
+            DrawRoundedRect(142, 134, fillW, 10, 5, ToC2D(accInk));
+        } else {
+            DrawRoundedRect(46, 54, 308, 134, 16, cardBg);
+            DrawRoundedOutline(46, 54, 308, 134, 16, 1.0f, cardBorder);
+            const char* modeTitle = (st.installerTab == InstallerTab::SdCia)
+                ? "Aura Installer (.cia)"
+                : (st.installerTab == InstallerTab::QrUrl ? "Camera QR & URL Install" : "Aura Lens Wi-Fi Bridge");
+            DrawTextC2D(buf, font, 200, 74, 0.54f, ToC2D(txt), C2D_AlignCenter, modeTitle);
+            std::string line2 = (st.installerTab == InstallerTab::MacPush)
+                ? ("Listening on " + st.localIp + ":" + std::to_string(st.macPushPort) + " (aura-lens push)")
+                : "Icon-driven FBI replacement with auto cleanup & Gift Unwrap.";
+            DrawTextC2D(buf, font, 200, 108, 0.40f, ToC2D(sub), C2D_AlignCenter, line2.c_str());
+        }
+    } else if (st.view == AppView::LibraryManager) {
+        DrawRoundedRect(32, 48, 336, 76, 14, cardBg);
+        DrawRoundedOutline(32, 48, 336, 76, 14, 1.0f, cardBorder);
+        std::string capStr = "Free " + AuraController::FormatBytesHuman(st.storage.freeBytes) +
+                             " / " + AuraController::FormatBytesHuman(st.storage.totalBytes);
+        DrawTextC2D(buf, font, 46, 58, 0.44f, ToC2D(txt), C2D_AlignLeft, "SD Storage Breakdown");
+        DrawTextC2D(buf, font, 354, 58, 0.40f, ToC2D(accInk), C2D_AlignRight, capStr.c_str());
+        DrawRoundedRect(46, 86, 308, 12, 6, pillBg);
+        DrawRoundedRect(46, 86, 130, 12, 6, C2D_Color32(255, 142, 184, 240));
+        C2D_DrawRectSolid(178, 86, 0.5f, 52, 12, C2D_Color32(108, 184, 255, 240));
+        C2D_DrawRectSolid(232, 86, 0.5f, 22, 12, C2D_Color32(110, 227, 174, 240));
+
+        // 3 quick stat cards
+        struct StatCard { const char* label; std::string val; };
+        StatCard cards[3] = {
+            {"Titles", std::to_string(st.storage.installedCount)},
+            {"Tickets", std::to_string(st.storage.ticketCount)},
+            {"3DS Data", AuraController::FormatBytesHuman(st.storage.ctr3dsBytes)},
+        };
+        for (int i = 0; i < 3; ++i) {
+            float cx = 32.0f + i * 116.0f;
+            DrawRoundedRect(cx, 138, 104, 58, 12, cardBg);
+            DrawTextC2D(buf, font, cx + 52, 148, 0.52f, ToC2D(accInk), C2D_AlignCenter, cards[i].val.c_str());
+            DrawTextC2D(buf, font, cx + 52, 172, 0.38f, ToC2D(sub), C2D_AlignCenter, cards[i].label);
+        }
+    } else if (st.view == AppView::GiftUnwrap && sel) {
+        aura::GiftFrameState gf = st.giftSeq.Evaluate();
+        if (gf.shockwaveAlpha01 > 0.02f) {
+            DrawRadialGlow(200.0f + px.heroShiftX, 102.0f + px.heroShiftY, 54.0f * gf.shockwaveScale, accInk, static_cast<u8>(gf.shockwaveAlpha01 * 180));
+        }
+        if (gf.beat == aura::GiftBeat::Reveal || gf.beat == aura::GiftBeat::Done) {
+            auto parts = aura::GiftUnwrapSequence::BurstParticles(sel->coverAccent);
+            if (gf.beat == aura::GiftBeat::Reveal) {
+                for (const auto& pt : parts) {
+                    C2D_DrawCircleSolid(200.0f + pt.vx * 0.7f, 102.0f + pt.vy * 0.7f, 0.5f, 4.0f, ToC2D(pt.color, 210));
+                }
+            }
+            float sc = std::clamp(gf.revealScale, 0.25f, 1.2f);
+            DrawGlassPrismCase(*sel, 200.0f + px.heroShiftX, 94.0f + px.heroShiftY, 86.0f * sc, 76.0f * sc, light, st.floatTimeSec, st.tiltX, st.tiltY, true, buf, font);
+            DrawTextC2D(buf, font, 200, 170, 0.54f, ToC2D(txt), C2D_AlignCenter, sel->name.c_str());
+            DrawTextC2D(buf, font, 200, 194, 0.42f, ToC2D(accInk), C2D_AlignCenter, "Unwrapped & ready to play!");
+        } else {
+            float gw = 68.0f * gf.scaleX;
+            float gh = 64.0f * gf.scaleY;
+            DrawRoundedRect(200.0f - gw * 0.5f + px.heroShiftX, 94.0f - gh * 0.5f + px.heroShiftY, gw, gh, 12, C2D_Color32(255, 224, 240, 255));
+            C2D_DrawRectSolid(200.0f - 5.0f + px.heroShiftX, 94.0f - gh * 0.5f + px.heroShiftY, 0.5f, 10, gh, C2D_Color32(255, 111, 168, 255));
+            C2D_DrawRectSolid(200.0f - gw * 0.5f + px.heroShiftX, 94.0f - 4.0f + px.heroShiftY, 0.5f, gw, 8, C2D_Color32(255, 111, 168, 255));
+            DrawTextC2D(buf, font, 200, 168, 0.52f, ToC2D(txt), C2D_AlignCenter, "A New Gift Awaits!");
+            DrawTextC2D(buf, font, 200, 192, 0.40f, ToC2D(sub), C2D_AlignCenter, "Tap below to unwrap with Aura particles");
+        }
+    } else if (sel) {
+        // Default Hero Stage: Floating Glass Prism Case + Frosted Widescreen Metadata Card
+        float bob = std::sin(st.floatTimeSec * 2.2f) * 3.5f;
+        DrawGlassPrismCase(*sel, 200.0f + px.heroShiftX, 74.0f + bob + px.heroShiftY, 84.0f, 74.0f, light, st.floatTimeSec, st.tiltX, st.tiltY, true, buf, font);
+
+        DrawRoundedRect(24, 146, 352, 74, 14, cardBg);
+        DrawRoundedOutline(24, 146, 352, 74, 14, 1.0f, cardBorder);
+        DrawIconTileContent(*sel, 36, 160, 46, buf, font);
+
+        DrawTextC2D(buf, font, 94, 154, 0.50f, ToC2D(txt), C2D_AlignLeft, sel->name.c_str());
+        DrawRoundedRect(326, 154, 38, 16, 8, ToC2D(accInk, 45));
+        DrawTextC2D(buf, font, 345, 154, 0.36f, ToC2D(accInk), C2D_AlignCenter, PlatformLabel(sel->platform));
+
+        std::string linePub = sel->publisher + " · " + AuraController::FormatBytesHuman(sel->sizeBytes);
+        DrawTextC2D(buf, font, 94, 176, 0.38f, ToC2D(sub), C2D_AlignLeft, linePub.c_str());
+
+        char stats[96];
+        std::snprintf(stats, sizeof(stats), "%u× played · %s · Slot %u",
+            static_cast<unsigned>(sel->playCount),
+            AuraController::FormatPlayHours(sel->playMinutes).c_str(),
+            static_cast<unsigned>(sel->saveSlot));
+        DrawRoundedRect(94, 196, 178, 16, 8, pillBg);
+        DrawTextC2D(buf, font, 102, 196, 0.35f, ToC2D(sub), C2D_AlignLeft, stats);
+        if (sel->favorite) {
+            DrawHeartGlyph(314, 162, 5.5f, ToC2D(accInk));
+        }
+    }
+
+    // Floating Toast Banner
+    if (!st.toastText.empty()) {
+        DrawRoundedRect(46, 212, 308, 22, 11, light ? C2D_Color32(255, 250, 254, 245) : C2D_Color32(22, 16, 36, 240));
+        DrawRoundedOutline(46, 212, 308, 22, 11, 1.2f, ToC2D(accInk));
+        DrawTextC2D(buf, font, 200, 215, 0.40f, ToC2D(txt), C2D_AlignCenter, st.toastText.c_str());
+    }
+}
+
+void DrawBottomScreen(const AuraController& controller, C2D_TextBuf buf, C2D_Font font) {
+    const auto& st = controller.State();
+    bool light = controller.IsLightTheme();
+    const aura::Rgb8 bg0 = st.theme.BackgroundTop();
+    const aura::Rgb8 bg1 = st.theme.BackgroundBottom();
+    const aura::Rgb8 txt = st.theme.TextPrimary();
+    const aura::Rgb8 sub = st.theme.TextSecondary();
+    const aura::Rgb8 accInk = controller.EffectiveAccentInk();
+    const aura::Rgb8 onAcc = aura::ContrastOnAccentFill(accInk);
+    const u32 cardBg = light ? C2D_Color32(255, 255, 255, 224) : C2D_Color32(36, 27, 56, 215);
+    const u32 cardBorder = light ? C2D_Color32(120, 72, 102, 56) : C2D_Color32(255, 255, 255, 42);
+    const u32 pillBg = light ? C2D_Color32(110, 62, 92, 28) : C2D_Color32(255, 255, 255, 28);
+
+    C2D_DrawRectangle(0, 0, 0.5f, 320, 240, ToC2D(bg0), ToC2D(bg0), ToC2D(bg1), ToC2D(bg1));
+    const TitleEntry* sel = controller.SelectedTitle();
+
+    auto drawBottomDock = [&]() {
+        const char* cta = (sel && sel->giftWrapped) ? "Unwrap Gift" : "Launch";
+        DrawRoundedRect(12, 206, 202, 26, 13, ToC2D(accInk));
+        DrawTextC2D(buf, font, 113, 211, 0.44f, ToC2D(onAcc), C2D_AlignCenter, cta);
+
+        DrawRoundedRect(222, 206, 86, 26, 13, cardBg);
+        DrawRoundedOutline(222, 206, 86, 26, 13, 1.0f, cardBorder);
+        DrawTextC2D(buf, font, 265, 211, 0.42f, ToC2D(txt), C2D_AlignCenter, "Options · Y");
+    };
+
+    if (st.view == AppView::HomeGrid) {
+        // Filter chips (All, 3DS, DS, Favs)
+        const char* fLabels[4] = {"All", "3DS", "DS", "Fav"};
+        for (int i = 0; i < 4; ++i) {
+            bool active = (static_cast<int>(st.filter) == i);
+            float fx = 12.0f + i * 42.0f;
+            DrawRoundedRect(fx, 6, 38, 20, 10, active ? ToC2D(accInk, 60) : pillBg);
+            DrawTextC2D(buf, font, fx + 19, 9, 0.38f, active ? ToC2D(accInk) : ToC2D(sub), C2D_AlignCenter, fLabels[i]);
+        }
+        // Right borderless shortcuts: Install | Tools | Studio
+        DrawRoundedRect(198, 6, 36, 20, 10, pillBg);
+        DrawTextC2D(buf, font, 216, 9, 0.36f, ToC2D(txt), C2D_AlignCenter, "CIA");
+        DrawRoundedRect(238, 6, 34, 20, 10, pillBg);
+        DrawTextC2D(buf, font, 255, 9, 0.36f, ToC2D(txt), C2D_AlignCenter, "Hub");
+        DrawRoundedRect(276, 6, 34, 20, 10, pillBg);
+        DrawTextC2D(buf, font, 293, 9, 0.36f, ToC2D(txt), C2D_AlignCenter, "UI");
+
+        // 4x3 borderless icon grid
+        float scrollY = st.scroller.Offset();
+        for (size_t fi = 0; fi < st.filteredIndices.size(); ++fi) {
+            size_t col = fi % 4;
+            size_t row = fi / 4;
+            float ix = 22.0f + col * 72.0f;
+            float iy = 36.0f + static_cast<float>(row) * 56.0f - scrollY;
+            if (iy < 26.0f || iy > 198.0f) continue;
+
+            const auto& item = st.library[st.filteredIndices[fi]];
+            bool focused = (fi == st.selectedFilteredIdx);
+            if (focused) {
+                iy -= 2.0f;
+                DrawRadialGlow(ix + 23.0f, iy + 23.0f, 30.0f, accInk, 95);
+                DrawRoundedRect(ix - 3, iy - 3, 52, 52, 13, ToC2D(accInk));
+            }
+            if (item.giftWrapped) {
+                DrawRoundedRect(ix, iy, 46, 46, 11, C2D_Color32(60, 32, 56, 255));
+                C2D_DrawRectSolid(ix + 19, iy, 0.5f, 8, 46, C2D_Color32(255, 111, 168, 255));
+                C2D_DrawRectSolid(ix, iy + 19, 0.5f, 46, 8, C2D_Color32(255, 111, 168, 255));
+            } else {
+                DrawIconTileContent(item, ix, iy, 46, buf, font);
+            }
+            if (item.favorite) {
+                C2D_DrawCircleSolid(ix + 39, iy + 39, 0.5f, 6.5f, ToC2D(bg1, 245));
+                DrawHeartGlyph(ix + 39, iy + 39, 4.2f, ToC2D(accInk));
+            }
+        }
+        drawBottomDock();
+    } else if (st.view == AppView::CoverFlow) {
+        DrawRoundedRect(14, 10, 292, 22, 11, pillBg);
+        DrawTextC2D(buf, font, 160, 14, 0.40f, ToC2D(sub), C2D_AlignCenter, "Use D-Pad / Touch Prev & Next · SELECT Layout");
+        DrawRoundedRect(20, 74, 280, 96, 14, cardBg);
+        DrawRoundedOutline(20, 74, 280, 96, 14, 1.0f, cardBorder);
+        if (sel) {
+            DrawTextC2D(buf, font, 160, 88, 0.48f, ToC2D(txt), C2D_AlignCenter, sel->name.c_str());
+        }
+        DrawRoundedRect(36, 124, 96, 28, 14, pillBg);
+        DrawTextC2D(buf, font, 84, 130, 0.44f, ToC2D(txt), C2D_AlignCenter, "< Prev");
+        DrawRoundedRect(188, 124, 96, 28, 14, pillBg);
+        DrawTextC2D(buf, font, 236, 130, 0.44f, ToC2D(txt), C2D_AlignCenter, "Next >");
+        drawBottomDock();
+    } else if (st.view == AppView::BannerList) {
+        size_t start = (st.selectedFilteredIdx / 4) * 4;
+        for (size_t r = 0; r < 4 && (start + r) < st.filteredIndices.size(); ++r) {
+            size_t fi = start + r;
+            const auto& item = st.library[st.filteredIndices[fi]];
+            bool focused = (fi == st.selectedFilteredIdx);
+            float ry = 10.0f + r * 47.0f;
+            DrawRoundedRect(12, ry, 296, 42, 11, focused ? ToC2D(accInk, 48) : cardBg);
+            if (focused) DrawRoundedOutline(12, ry, 296, 42, 11, 1.5f, ToC2D(accInk));
+            DrawIconTileContent(item, 18, ry + 5, 32, buf, font);
+            DrawTextC2D(buf, font, 58, ry + 6, 0.44f, ToC2D(txt), C2D_AlignLeft, item.name.c_str());
+            DrawTextC2D(buf, font, 58, ry + 24, 0.36f, ToC2D(sub), C2D_AlignLeft, item.publisher.c_str());
+            DrawTextC2D(buf, font, 296, ry + 14, 0.36f, ToC2D(accInk), C2D_AlignRight, PlatformLabel(item.platform));
+        }
+        drawBottomDock();
+    } else if (st.view == AppView::GameDrawer && sel) {
+        DrawRoundedRect(38, 10, 272, 220, 14, cardBg);
+        DrawRoundedOutline(38, 10, 272, 220, 14, 1.0f, cardBorder);
+        DrawTextC2D(buf, font, 52, 20, 0.48f, ToC2D(txt), C2D_AlignLeft, sel->name.c_str());
+        DrawTextC2D(buf, font, 296, 20, 0.40f, ToC2D(sub), C2D_AlignRight, "B");
+
+        if (!st.drawerDetailsOpen) {
+            DrawRoundedRect(50, 50, 248, 28, 12, ToC2D(accInk));
+            DrawTextC2D(buf, font, 174, 56, 0.44f, ToC2D(onAcc), C2D_AlignCenter, "Launch Title (A)");
+
+            const char* rows[4] = {
+                sel->favorite ? "Favorite: Pinned (X)" : "Favorite: Off (X)",
+                nullptr,
+                (sel->platform == PlatformKind::NdsSd)
+                    ? (sel->lumaPatchOrWide ? "nds-bootstrap Wide: On" : "nds-bootstrap Wide: Off")
+                    : (sel->lumaPatchOrWide ? "Luma Game Patch: On" : "Luma Game Patch: Off"),
+                "(i) Technical IDs & Data >",
+            };
+            char slotLine[48];
+            std::snprintf(slotLine, sizeof(slotLine), "Save Backup Slot: Slot %u", static_cast<unsigned>(sel->saveSlot));
+            rows[1] = slotLine;
+
+            for (int r = 0; r < 4; ++r) {
+                float ry = 86.0f + r * 34.0f;
+                DrawRoundedRect(50, ry, 248, 28, 10, pillBg);
+                DrawTextC2D(buf, font, 62, ry + 6, 0.40f, (r == 3 ? ToC2D(accInk) : ToC2D(txt)), C2D_AlignLeft, rows[r]);
+            }
+        } else {
+            DrawTextC2D(buf, font, 52, 50, 0.40f, ToC2D(accInk), C2D_AlignLeft, "< Back to Options");
+            std::string tidHex = aura::FormatTitleIdHex(sel->titleId);
+            DrawTextC2D(buf, font, 52, 82, 0.38f, ToC2D(sub), C2D_AlignLeft, ("Title ID: " + tidHex).c_str());
+            DrawTextC2D(buf, font, 52, 104, 0.38f, ToC2D(sub), C2D_AlignLeft, ("Code: " + sel->productCode).c_str());
+            DrawTextC2D(buf, font, 52, 126, 0.38f, ToC2D(sub), C2D_AlignLeft, ("Size: " + AuraController::FormatBytesHuman(sel->sizeBytes)).c_str());
+            DrawRoundedRect(52, 166, 114, 28, 11, pillBg);
+            DrawTextC2D(buf, font, 109, 173, 0.38f, ToC2D(txt), C2D_AlignCenter, "Backup Save");
+            DrawRoundedRect(178, 166, 114, 28, 11, C2D_Color32(215, 72, 96, 215));
+            DrawTextC2D(buf, font, 235, 173, 0.38f, C2D_Color32(255, 255, 255, 255), C2D_AlignCenter, "Uninstall");
+        }
+    } else if (st.view == AppView::AuraInstaller) {
+        const char* tabs[3] = {"SD .cia", "QR & URL", "Mac Push"};
+        for (int i = 0; i < 3; ++i) {
+            bool on = static_cast<int>(st.installerTab) == i;
+            DrawRoundedRect(12.0f + i * 80.0f, 8, 74, 22, 11, on ? ToC2D(accInk) : pillBg);
+            DrawTextC2D(buf, font, 49.0f + i * 80.0f, 12, 0.38f, on ? ToC2D(onAcc) : ToC2D(sub), C2D_AlignCenter, tabs[i]);
+        }
+        DrawRoundedRect(262, 8, 46, 22, 11, pillBg);
+        DrawTextC2D(buf, font, 285, 12, 0.38f, ToC2D(txt), C2D_AlignCenter, "Done");
+
+        if (st.installerTab == InstallerTab::SdCia) {
+            if (st.ciaFiles.empty()) {
+                DrawRoundedRect(16, 46, 288, 150, 12, cardBg);
+                DrawTextC2D(buf, font, 160, 110, 0.42f, ToC2D(sub), C2D_AlignCenter, "No .cia files in sdmc:/cias/");
+            } else {
+                for (size_t i = 0; i < std::min<size_t>(3, st.ciaFiles.size()); ++i) {
+                    const auto& cf = st.ciaFiles[i];
+                    float ry = 42.0f + i * 54.0f;
+                    DrawRoundedRect(12, ry, 296, 48, 11, cardBg);
+                    DrawRoundedOutline(12, ry, 296, 48, 11, 1.0f, cardBorder);
+                    DrawTextC2D(buf, font, 22, ry + 7, 0.42f, ToC2D(txt), C2D_AlignLeft, cf.displayName.c_str());
+                    DrawTextC2D(buf, font, 22, ry + 26, 0.36f, ToC2D(sub), C2D_AlignLeft, AuraController::FormatBytesHuman(cf.sizeBytes).c_str());
+                    DrawRoundedRect(184, ry + 11, 56, 24, 12, ToC2D(accInk));
+                    DrawTextC2D(buf, font, 212, ry + 15, 0.36f, ToC2D(onAcc), C2D_AlignCenter, "Install");
+                    DrawRoundedRect(246, ry + 11, 54, 24, 12, pillBg);
+                    DrawTextC2D(buf, font, 273, ry + 15, 0.36f, ToC2D(txt), C2D_AlignCenter, "+Del");
+                }
+            }
+        } else if (st.installerTab == InstallerTab::QrUrl) {
+            DrawRoundedRect(16, 46, 288, 140, 14, cardBg);
+            DrawTextC2D(buf, font, 160, 68, 0.44f, ToC2D(txt), C2D_AlignCenter, "QR Camera & Direct URL");
+            DrawTextC2D(buf, font, 160, 96, 0.38f, ToC2D(sub), C2D_AlignCenter, "Uses outer 3DS cameras + mbedtls");
+            DrawRoundedRect(56, 134, 208, 30, 15, ToC2D(accInk));
+            DrawTextC2D(buf, font, 160, 141, 0.42f, ToC2D(onAcc), C2D_AlignCenter, "Start QR Camera");
+        } else {
+            DrawRoundedRect(16, 46, 288, 140, 14, cardBg);
+            DrawTextC2D(buf, font, 160, 66, 0.44f, ToC2D(txt), C2D_AlignCenter, "Aura Lens Wireless Bridge");
+            std::string cmd = "aura-lens push " + st.localIp + ":" + std::to_string(st.macPushPort);
+            DrawTextC2D(buf, font, 160, 98, 0.40f, ToC2D(accInk), C2D_AlignCenter, cmd.c_str());
+            DrawTextC2D(buf, font, 160, 128, 0.36f, ToC2D(sub), C2D_AlignCenter, "Keep screen open to receive .cia packs");
+        }
+    } else if (st.view == AppView::LibraryManager) {
+        const char* tabs[4] = {"Titles", "Saves", "Tickets", "Space"};
+        for (int i = 0; i < 4; ++i) {
+            bool on = static_cast<int>(st.libraryTab) == i;
+            DrawRoundedRect(10.0f + i * 58.0f, 8, 54, 22, 11, on ? ToC2D(accInk) : pillBg);
+            DrawTextC2D(buf, font, 37.0f + i * 58.0f, 12, 0.36f, on ? ToC2D(onAcc) : ToC2D(sub), C2D_AlignCenter, tabs[i]);
+        }
+        DrawRoundedRect(250, 8, 58, 22, 11, st.showTechIds ? ToC2D(accInk, 55) : pillBg);
+        DrawTextC2D(buf, font, 279, 12, 0.36f, st.showTechIds ? ToC2D(accInk) : ToC2D(txt), C2D_AlignCenter, "(i) IDs");
+
+        for (size_t i = 0; i < std::min<size_t>(3, st.library.size()); ++i) {
+            const auto& r = st.library[i];
+            float ry = 42.0f + i * 50.0f;
+            DrawRoundedRect(12, ry, 296, 44, 11, cardBg);
+            DrawTextC2D(buf, font, 22, ry + 6, 0.42f, ToC2D(txt), C2D_AlignLeft, r.name.c_str());
+            std::string subL = st.showTechIds
+                ? (aura::FormatTitleIdHex(r.titleId) + " · " + r.productCode)
+                : (std::string(PlatformLabel(r.platform)) + " · " + AuraController::FormatBytesHuman(r.sizeBytes));
+            DrawTextC2D(buf, font, 22, ry + 24, 0.36f, ToC2D(sub), C2D_AlignLeft, subL.c_str());
+        }
+        DrawRoundedRect(12, 206, 296, 24, 12, pillBg);
+        DrawTextC2D(buf, font, 160, 210, 0.40f, ToC2D(txt), C2D_AlignCenter, "Clean Unused Tickets · Back (B)");
+    } else if (st.view == AppView::GiftUnwrap) {
+        bool unwrapped = (st.giftSeq.Beat() == aura::GiftBeat::Done);
+        DrawRoundedRect(50, 92, 220, 44, 22, ToC2D(accInk));
+        DrawTextC2D(buf, font, 160, 105, 0.50f, ToC2D(onAcc), C2D_AlignCenter, unwrapped ? "Wrap Again" : "Tap to Unwrap Gift");
+        DrawRoundedRect(80, 196, 160, 26, 13, pillBg);
+        DrawTextC2D(buf, font, 160, 202, 0.40f, ToC2D(txt), C2D_AlignCenter, "Return to Home (B)");
+    } else if (st.view == AppView::ToolsHub) {
+        DrawTextC2D(buf, font, 16, 12, 0.48f, ToC2D(txt), C2D_AlignLeft, "Utilities Hub");
+        DrawRoundedRect(256, 10, 52, 20, 10, pillBg);
+        DrawTextC2D(buf, font, 282, 13, 0.38f, ToC2D(sub), C2D_AlignCenter, "Close");
+
+        struct HubTile { const char* title; aura::Rgb8 col; };
+        static constexpr HubTile kTiles[6] = {
+            {"Installer",    aura::Rgb8(255, 142, 184)},
+            {"Library Data", aura::Rgb8(108, 184, 255)},
+            {"CoverFlow",    aura::Rgb8(110, 227, 174)},
+            {"Gift Unwrap",  aura::Rgb8(255, 197, 107)},
+            {"Surprise Me",  aura::Rgb8(184, 146, 255)},
+            {"Display UI",   aura::Rgb8(255, 158, 138)},
+        };
+        for (int i = 0; i < 6; ++i) {
+            int col = i % 3;
+            int row = i / 3;
+            float cx = 62.0f + col * 98.0f;
+            float cy = 74.0f + row * 72.0f;
+            C2D_DrawCircleSolid(cx, cy, 0.5f, 18.0f, ToC2D(kTiles[i].col, 64));
+            C2D_DrawCircleSolid(cx, cy, 0.5f, 10.0f, ToC2D(kTiles[i].col, 240));
+            DrawTextC2D(buf, font, cx, cy + 22, 0.38f, ToC2D(txt), C2D_AlignCenter, kTiles[i].title);
+        }
+    } else if (st.view == AppView::DisplayStudio) {
+        DrawRoundedRect(12, 8, 92, 22, 11, st.studioTab == StudioTab::Themes ? ToC2D(accInk) : pillBg);
+        DrawTextC2D(buf, font, 58, 12, 0.38f, st.studioTab == StudioTab::Themes ? ToC2D(onAcc) : ToC2D(sub), C2D_AlignCenter, "Themes (10)");
+        DrawRoundedRect(110, 8, 92, 22, 11, st.studioTab == StudioTab::Motion3D ? ToC2D(accInk) : pillBg);
+        DrawTextC2D(buf, font, 156, 12, 0.38f, st.studioTab == StudioTab::Motion3D ? ToC2D(onAcc) : ToC2D(sub), C2D_AlignCenter, "3D & Luma");
+        DrawRoundedRect(258, 8, 50, 22, 11, pillBg);
+        DrawTextC2D(buf, font, 283, 12, 0.38f, ToC2D(txt), C2D_AlignCenter, "Done");
+
+        if (st.studioTab == StudioTab::Themes) {
+            const auto& themes = aura::CanonicalThemes();
+            for (size_t i = 0; i < 4 && i < themes.size(); ++i) {
+                const auto& th = themes[i];
+                bool active = (th.id == st.theme.id);
+                float ry = 40.0f + i * 44.0f;
+                DrawRoundedRect(12, ry, 296, 38, 10, active ? ToC2D(accInk, 48) : cardBg);
+                if (active) DrawRoundedOutline(12, ry, 296, 38, 10, 1.5f, ToC2D(accInk));
+                DrawRoundedRect(20, ry + 7, 28, 24, 6, ToC2D(th.BackgroundTop(), 255));
+                C2D_DrawCircleSolid(38, ry + 19, 0.5f, 5.5f, ToC2D(th.primaryColor, 255));
+                DrawTextC2D(buf, font, 56, ry + 10, 0.42f, ToC2D(txt), C2D_AlignLeft, th.name.c_str());
+            }
+        } else {
+            DrawRoundedRect(16, 46, 288, 34, 12, cardBg);
+            DrawTextC2D(buf, font, 28, 54, 0.42f, ToC2D(txt), C2D_AlignLeft, "Toggle Light / Dark Mode");
+            DrawRoundedRect(16, 88, 288, 34, 12, cardBg);
+            char dStr[48];
+            std::snprintf(dStr, sizeof(dStr), "3D Depth Scale: %u%% (Tap to step)", static_cast<unsigned>(st.settings.depth3dPercent));
+            DrawTextC2D(buf, font, 28, 96, 0.42f, ToC2D(txt), C2D_AlignLeft, dStr);
+            DrawRoundedRect(16, 130, 288, 34, 12, cardBg);
+            DrawTextC2D(buf, font, 28, 138, 0.42f, ToC2D(txt), C2D_AlignLeft, "Glass Prism Hero: Active");
+        }
+    }
+}
+#endif
+
+}  // namespace
+
+AuraRenderer::~AuraRenderer() {
+    Shutdown();
+}
+
+bool AuraRenderer::Init() {
+#ifdef __3DS__
+    if (_topLeft) return true;
+    C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
+    C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
+    C2D_Prepare();
+
+    _topLeft = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
+    _topRight = C2D_CreateScreenTarget(GFX_TOP, GFX_RIGHT);
+    _botTarget = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
+    _textBuf = C2D_TextBufNew(1024);
+    _sysFont = C2D_FontLoadSystem(CFG_REGION_USA);
+    return _topLeft && _topRight && _botTarget && _textBuf;
+#else
+    return true;
+#endif
+}
+
+void AuraRenderer::Shutdown() {
+#ifdef __3DS__
+    if (!_topLeft) return;
+    if (_sysFont) {
+        C2D_FontFree(static_cast<C2D_Font>(_sysFont));
+        _sysFont = nullptr;
+    }
+    if (_textBuf) {
+        C2D_TextBufDelete(static_cast<C2D_TextBuf>(_textBuf));
+        _textBuf = nullptr;
+    }
+    _topLeft = nullptr;
+    _topRight = nullptr;
+    _botTarget = nullptr;
+    C2D_Fini();
+    C3D_Fini();
+#endif
+}
+
+void AuraRenderer::RenderFrame(const AuraController& controller) {
+#ifdef __3DS__
+    C2D_TextBuf buf = static_cast<C2D_TextBuf>(_textBuf);
+    C2D_Font font = static_cast<C2D_Font>(_sysFont);
+
+    C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+
+    C2D_TargetClear(static_cast<C3D_RenderTarget*>(_topLeft), C2D_Color32(16, 12, 24, 255));
+    C2D_SceneBegin(static_cast<C3D_RenderTarget*>(_topLeft));
+    DrawTopScreenForEye(controller, controller.State().slider3d > 0.05f ? -1.0f : 0.0f, buf, font);
+
+    if (controller.State().slider3d > 0.05f) {
+        C2D_TargetClear(static_cast<C3D_RenderTarget*>(_topRight), C2D_Color32(16, 12, 24, 255));
+        C2D_SceneBegin(static_cast<C3D_RenderTarget*>(_topRight));
+        DrawTopScreenForEye(controller, 1.0f, buf, font);
+    }
+
+    C2D_TargetClear(static_cast<C3D_RenderTarget*>(_botTarget), C2D_Color32(16, 12, 24, 255));
+    C2D_SceneBegin(static_cast<C3D_RenderTarget*>(_botTarget));
+    DrawBottomScreen(controller, buf, font);
+
+    C3D_FrameEnd(0);
+#else
+    (void)controller;
+#endif
+}
+
+void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint16_t ty) {
+    const auto& st = controller.State();
+
+    // Bottom Dock hitboxes (Home / CoverFlow / BannerList)
+    if (st.view == AppView::HomeGrid || st.view == AppView::CoverFlow || st.view == AppView::BannerList) {
+        if (ty >= 204 && ty <= 236) {
+            if (tx >= 10 && tx <= 216) {
+                controller.RequestLaunchSelected();
+                return;
+            }
+            if (tx >= 220 && tx <= 310) {
+                controller.OpenView(AppView::GameDrawer);
+                return;
+            }
+        }
+    }
+
+    if (st.view == AppView::HomeGrid) {
+        if (ty <= 28) {
+            if (tx >= 12 && tx < 50) { controller.SetFilter(FilterMode::All); return; }
+            if (tx >= 54 && tx < 92) { controller.SetFilter(FilterMode::Only3ds); return; }
+            if (tx >= 96 && tx < 134) { controller.SetFilter(FilterMode::OnlyDs); return; }
+            if (tx >= 138 && tx < 176) { controller.SetFilter(FilterMode::Favorites); return; }
+            if (tx >= 198 && tx <= 234) { controller.OpenView(AppView::AuraInstaller); return; }
+            if (tx >= 238 && tx <= 272) { controller.OpenView(AppView::ToolsHub); return; }
+            if (tx >= 276 && tx <= 312) { controller.OpenView(AppView::DisplayStudio); return; }
+        }
+
+        // 4x3 Icon Grid
+        if (ty >= 34 && ty <= 198) {
+            float scrollY = st.scroller.Offset();
+            for (size_t fi = 0; fi < st.filteredIndices.size(); ++fi) {
+                size_t col = fi % 4;
+                size_t row = fi / 4;
+                float ix = 22.0f + col * 72.0f;
+                float iy = 36.0f + static_cast<float>(row) * 56.0f - scrollY;
+                if (tx >= ix && tx <= ix + 48 && ty >= iy && ty <= iy + 48) {
+                    if (fi == st.selectedFilteredIdx) {
+                        controller.RequestLaunchSelected();
+                    } else {
+                        controller.SelectFilteredIndex(fi);
+                    }
+                    return;
+                }
+            }
+        }
+    } else if (st.view == AppView::CoverFlow) {
+        if (ty >= 120 && ty <= 156) {
+            if (tx >= 34 && tx <= 136) { controller.MoveSelection(-1); return; }
+            if (tx >= 186 && tx <= 286) { controller.MoveSelection(1); return; }
+        }
+    } else if (st.view == AppView::BannerList) {
+        size_t start = (st.selectedFilteredIdx / 4) * 4;
+        for (size_t r = 0; r < 4 && (start + r) < st.filteredIndices.size(); ++r) {
+            float ry = 10.0f + r * 47.0f;
+            if (tx >= 12 && tx <= 308 && ty >= ry && ty <= ry + 42) {
+                if ((start + r) == st.selectedFilteredIdx) controller.RequestLaunchSelected();
+                else controller.SelectFilteredIndex(start + r);
+                return;
+            }
+        }
+    } else if (st.view == AppView::GameDrawer) {
+        if (tx >= 268 && ty <= 44) { controller.GoBack(); return; }
+        if (!st.drawerDetailsOpen) {
+            if (tx >= 50 && tx <= 298) {
+                if (ty >= 50 && ty <= 78) { controller.RequestLaunchSelected(); return; }
+                if (ty >= 86 && ty <= 114) { controller.ToggleFavorite(); return; }
+                if (ty >= 120 && ty <= 148) { controller.CycleSaveSlot(); return; }
+                if (ty >= 154 && ty <= 182) { controller.TogglePatchOrWide(); return; }
+                if (ty >= 188 && ty <= 216) { controller.ToggleDrawerDetails(); return; }
+            }
+        } else {
+            if (ty >= 44 && ty <= 70) { controller.ToggleDrawerDetails(); return; }
+            if (ty >= 166 && ty <= 194) {
+                if (tx >= 52 && tx <= 166) controller.ShowToast("Saved metadata backup to /_aura/saves/");
+                else if (tx >= 178 && tx <= 292) controller.ShowToast("Open Library Manager for clean uninstall");
+            }
+        }
+    } else if (st.view == AppView::AuraInstaller) {
+        if (ty <= 34) {
+            if (tx >= 12 && tx < 86) { controller.State().installerTab = InstallerTab::SdCia; return; }
+            if (tx >= 92 && tx < 166) { controller.State().installerTab = InstallerTab::QrUrl; return; }
+            if (tx >= 172 && tx < 246) { controller.State().installerTab = InstallerTab::MacPush; return; }
+            if (tx >= 260) { controller.GoBack(); return; }
+        }
+        if (st.installerTab == InstallerTab::SdCia) {
+            for (size_t i = 0; i < std::min<size_t>(3, st.ciaFiles.size()); ++i) {
+                float ry = 42.0f + i * 54.0f;
+                if (ty >= ry + 10 && ty <= ry + 38) {
+                    controller.State().selectedCiaIdx = i;
+                    if (tx >= 184 && tx <= 240) { controller.RequestInstallSelectedCia(false); return; }
+                    if (tx >= 246 && tx <= 300) { controller.RequestInstallSelectedCia(true); return; }
+                }
+            }
+        }
+    } else if (st.view == AppView::LibraryManager) {
+        if (ty <= 34) {
+            if (tx >= 10 && tx < 64) { controller.State().libraryTab = LibraryTab::Titles; return; }
+            if (tx >= 68 && tx < 122) { controller.State().libraryTab = LibraryTab::Saves; return; }
+            if (tx >= 126 && tx < 180) { controller.State().libraryTab = LibraryTab::Tickets; return; }
+            if (tx >= 184 && tx < 238) { controller.State().libraryTab = LibraryTab::Storage; return; }
+            if (tx >= 248) { controller.State().showTechIds = !st.showTechIds; return; }
+        }
+        if (ty >= 204) { controller.GoBack(); return; }
+    } else if (st.view == AppView::GiftUnwrap) {
+        if (ty >= 88 && ty <= 140 && tx >= 48 && tx <= 272) { controller.TriggerGiftUnwrap(); return; }
+        if (ty >= 194) { controller.GoBack(); return; }
+    } else if (st.view == AppView::ToolsHub) {
+        if (tx >= 252 && ty <= 34) { controller.GoBack(); return; }
+        for (int i = 0; i < 6; ++i) {
+            int col = i % 3;
+            int row = i / 3;
+            float cx = 62.0f + col * 98.0f;
+            float cy = 74.0f + row * 72.0f;
+            if (std::fabs(tx - cx) <= 36.0f && std::fabs(ty - cy) <= 32.0f) {
+                switch (i) {
+                    case 0: controller.OpenView(AppView::AuraInstaller); break;
+                    case 1: controller.OpenView(AppView::LibraryManager); break;
+                    case 2: controller.OpenView(AppView::CoverFlow); break;
+                    case 3: controller.OpenView(AppView::GiftUnwrap); break;
+                    case 4: controller.SurpriseMe(); break;
+                    case 5: controller.OpenView(AppView::DisplayStudio); break;
+                }
+                return;
+            }
+        }
+    } else if (st.view == AppView::DisplayStudio) {
+        if (ty <= 34) {
+            if (tx >= 12 && tx <= 104) { controller.State().studioTab = StudioTab::Themes; return; }
+            if (tx >= 110 && tx <= 202) { controller.State().studioTab = StudioTab::Motion3D; return; }
+            if (tx >= 256) { controller.GoBack(); return; }
+        }
+        if (st.studioTab == StudioTab::Themes) {
+            for (size_t i = 0; i < 4; ++i) {
+                float ry = 40.0f + i * 44.0f;
+                if (ty >= ry && ty <= ry + 38) { controller.SelectThemeByIndex(i); return; }
+            }
+        } else {
+            if (ty >= 46 && ty <= 80) { controller.ToggleDarkMode(); return; }
+            if (ty >= 88 && ty <= 122) { controller.StepDepth3D(20); return; }
+        }
+    }
+}
+
+}  // namespace aura3ds

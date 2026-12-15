@@ -1,0 +1,16 @@
+CXX ?= clang++
+CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude -I../aura-core/include
+
+.PHONY: all test clean
+
+all: test
+
+tests/build/aura_3ds_tests: tests/aura_3ds_host_tests.cpp source/state.cpp include/aura3ds/*.hpp
+	@mkdir -p tests/build
+	$(CXX) $(CXXFLAGS) source/state.cpp tests/aura_3ds_host_tests.cpp -o $@
+
+test: tests/build/aura_3ds_tests
+	./tests/build/aura_3ds_tests
+
+clean:
+	rm -rf tests/build

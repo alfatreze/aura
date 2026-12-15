@@ -1,0 +1,33 @@
+#pragma once
+
+#include "aura3ds/state.hpp"
+
+#include <cstdint>
+
+namespace aura3ds {
+
+class AuraRenderer {
+public:
+    AuraRenderer() = default;
+    ~AuraRenderer();
+
+    bool Init();
+    void Shutdown();
+
+    /// @brief Renders Top (left + optional stereoscopic right) and Bottom screens.
+    void RenderFrame(const AuraController& controller);
+
+    /// @brief Handles stylus tap/release on the 320x240 bottom screen with pixel-exact layout hitboxes.
+    void HandleBottomTap(AuraController& controller, uint16_t tx, uint16_t ty);
+
+private:
+#ifdef __3DS__
+    void* _topLeft = nullptr;
+    void* _topRight = nullptr;
+    void* _botTarget = nullptr;
+    void* _textBuf = nullptr;
+    void* _sysFont = nullptr;
+#endif
+};
+
+}  // namespace aura3ds
