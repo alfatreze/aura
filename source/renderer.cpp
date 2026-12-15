@@ -538,6 +538,14 @@ void DrawTopScreenForEye(
         if (sel->favorite) {
             DrawHeartGlyph(314, 162, 5.5f, ToC2D(accInk));
         }
+        if (sel->ribbon != aura::BacklogRibbon::None) {
+            DrawRoundedRect(278, 196, 86, 16, 8, ToC2D(accInk, 48));
+            DrawTextC2D(buf, font, 321, 196, 0.34f, ToC2D(accInk), C2D_AlignCenter, aura::BacklogRibbonLabel(sel->ribbon));
+        }
+        if (st.settings.kioskMode) {
+            DrawRoundedRect(24, 28, 78, 15, 7, C2D_Color32(235, 168, 52, 225));
+            DrawTextC2D(buf, font, 63, 28, 0.31f, C2D_Color32(28, 18, 8, 255), C2D_AlignCenter, "GUEST LOCK");
+        }
     }
 
     // Floating Toast Banner
@@ -576,13 +584,13 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
     };
 
     if (st.view == AppView::HomeGrid) {
-        // Filter chips (All, 3DS, DS, Favs)
-        const char* fLabels[4] = {"All", "3DS", "DS", "Fav"};
-        for (int i = 0; i < 4; ++i) {
+        // Filter chips (All, 3DS, DS, Fav, Play, Log)
+        const char* fLabels[6] = {"All", "3DS", "DS", "Fav", "Play", "Log"};
+        for (int i = 0; i < 6; ++i) {
             bool active = (static_cast<int>(st.filter) == i);
-            float fx = 12.0f + i * 42.0f;
-            DrawRoundedRect(fx, 6, 38, 20, 10, active ? ToC2D(accInk, 60) : pillBg);
-            DrawTextC2D(buf, font, fx + 19, 9, 0.38f, active ? ToC2D(accInk) : ToC2D(sub), C2D_AlignCenter, fLabels[i]);
+            float fx = 8.0f + i * 31.0f;
+            DrawRoundedRect(fx, 6, 29, 20, 10, active ? ToC2D(accInk, 60) : pillBg);
+            DrawTextC2D(buf, font, fx + 14.5f, 9, 0.34f, active ? ToC2D(accInk) : ToC2D(sub), C2D_AlignCenter, fLabels[i]);
         }
         // Right borderless shortcuts: Install | Tools | Studio
         DrawRoundedRect(198, 6, 36, 20, 10, pillBg);
@@ -618,6 +626,21 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             if (item.favorite) {
                 C2D_DrawCircleSolid(ix + 39, iy + 39, 0.5f, 6.5f, ToC2D(bg1, 245));
                 DrawHeartGlyph(ix + 39, iy + 39, 4.2f, ToC2D(accInk));
+            }
+            if (item.ribbon != aura::BacklogRibbon::None) {
+                u32 ribCol = (item.ribbon == aura::BacklogRibbon::Playing)
+                    ? C2D_Color32(110, 227, 174, 245)
+                    : (item.ribbon == aura::BacklogRibbon::Completed100
+                           ? C2D_Color32(255, 204, 88, 245)
+                           : (item.ribbon == aura::BacklogRibbon::Beaten
+                                  ? C2D_Color32(108, 184, 255, 245)
+                                  : C2D_Color32(255, 142, 184, 245)));
+                DrawRoundedRect(ix + 2, iy + 2, 16, 10, 4, ribCol);
+                const char* tag = (item.ribbon == aura::BacklogRibbon::Completed100)
+                    ? "100"
+                    : (item.ribbon == aura::BacklogRibbon::Playing ? "PLY"
+                       : (item.ribbon == aura::BacklogRibbon::Beaten ? "WIN" : "LOG"));
+                DrawTextC2D(buf, font, ix + 10, iy + 2, 0.25f, C2D_Color32(20, 16, 28, 255), C2D_AlignCenter, tag);
             }
         }
         drawBottomDock();
@@ -655,7 +678,21 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
         DrawTextC2D(buf, font, 52, 20, 0.48f, ToC2D(txt), C2D_AlignLeft, sel->name.c_str());
         DrawTextC2D(buf, font, 296, 20, 0.40f, ToC2D(sub), C2D_AlignRight, "B");
 
-        if (!st.drawerDetailsOpen) {
+        if (st.pendingRestoreConfirm.has_value()) {
+            const auto& rp = *st.pendingRestoreConfirm;
+            DrawRoundedRect(46, 50, 236, 168, 12, cardBg);
+            DrawRoundedOutline(46, 50, 236, 168, 12, 1.4f, ToC2D(accInk));
+            DrawTextC2D(buf, font, 164, 58, 0.42f, ToC2D(txt), C2D_AlignCenter, "Confirm Save Restore");
+            std::string l1 = rp.titleName + " (" + std::to_string(rp.fileCount) + " file(s))";
+            std::string l2 = "Size: " + AuraController::FormatBytesHuman(rp.totalBytes);
+            DrawTextC2D(buf, font, 58, 86, 0.36f, ToC2D(txt), C2D_AlignLeft, l1.c_str());
+            DrawTextC2D(buf, font, 58, 106, 0.35f, ToC2D(sub), C2D_AlignLeft, l2.c_str());
+            DrawTextC2D(buf, font, 58, 128, 0.33f, ToC2D(accInk), C2D_AlignLeft, "Auto-backups current save first");
+            DrawRoundedRect(58, 174, 100, 28, 11, ToC2D(accInk));
+            DrawTextC2D(buf, font, 108, 181, 0.38f, ToC2D(onAcc), C2D_AlignCenter, "Restore");
+            DrawRoundedRect(170, 174, 100, 28, 11, pillBg);
+            DrawTextC2D(buf, font, 220, 181, 0.38f, ToC2D(txt), C2D_AlignCenter, "Cancel");
+        } else if (!st.drawerDetailsOpen) {
             DrawRoundedRect(50, 50, 248, 28, 12, ToC2D(accInk));
             DrawTextC2D(buf, font, 174, 56, 0.44f, ToC2D(onAcc), C2D_AlignCenter, "Launch Title (A)");
 
@@ -665,11 +702,11 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
                 (sel->platform == PlatformKind::NdsSd)
                     ? (sel->lumaPatchOrWide ? "nds-bootstrap Wide: On" : "nds-bootstrap Wide: Off")
                     : (sel->lumaPatchOrWide ? "Luma Game Patch: On" : "Luma Game Patch: Off"),
-                "(i) Technical IDs & Data >",
+                "(i) Saves, IDs & Uninstall >",
             };
-            char slotLine[48];
-            std::snprintf(slotLine, sizeof(slotLine), "Save Backup Slot: Slot %u", static_cast<unsigned>(sel->saveSlot));
-            rows[1] = slotLine;
+            char ribLine[48];
+            std::snprintf(ribLine, sizeof(ribLine), "Ribbon: %s (Tap to cycle)", aura::BacklogRibbonLabel(sel->ribbon));
+            rows[1] = ribLine;
 
             for (int r = 0; r < 4; ++r) {
                 float ry = 86.0f + r * 34.0f;
@@ -679,15 +716,17 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
         } else {
             DrawTextC2D(buf, font, 52, 50, 0.40f, ToC2D(accInk), C2D_AlignLeft, "< Back to Options");
             std::string tidHex = aura::FormatTitleIdHex(sel->titleId);
-            DrawTextC2D(buf, font, 52, 82, 0.38f, ToC2D(sub), C2D_AlignLeft, ("Title ID: " + tidHex).c_str());
-            DrawTextC2D(buf, font, 52, 104, 0.38f, ToC2D(sub), C2D_AlignLeft, ("Code: " + sel->productCode).c_str());
-            DrawTextC2D(buf, font, 52, 126, 0.38f, ToC2D(sub), C2D_AlignLeft, ("Size: " + AuraController::FormatBytesHuman(sel->sizeBytes)).c_str());
-            DrawRoundedRect(52, 166, 114, 28, 11, pillBg);
-            DrawTextC2D(buf, font, 109, 173, 0.36f, ToC2D(txt), C2D_AlignCenter, "Save Note (v0.3)");
+            DrawTextC2D(buf, font, 52, 80, 0.36f, ToC2D(sub), C2D_AlignLeft, ("Title ID: " + tidHex).c_str());
+            DrawTextC2D(buf, font, 52, 100, 0.36f, ToC2D(sub), C2D_AlignLeft, ("Code: " + sel->productCode + " · Slot " + std::to_string(sel->saveSlot)).c_str());
+            DrawTextC2D(buf, font, 52, 120, 0.36f, ToC2D(sub), C2D_AlignLeft, ("Size: " + AuraController::FormatBytesHuman(sel->sizeBytes)).c_str());
+            DrawRoundedRect(52, 142, 114, 24, 10, ToC2D(accInk));
+            DrawTextC2D(buf, font, 109, 146, 0.35f, ToC2D(onAcc), C2D_AlignCenter, "Backup Save");
+            DrawRoundedRect(178, 142, 114, 24, 10, pillBg);
+            DrawTextC2D(buf, font, 235, 146, 0.35f, ToC2D(txt), C2D_AlignCenter, "Restore Save...");
             u32 delCol = st.requestUninstallConfirm ? C2D_Color32(235, 48, 72, 245) : C2D_Color32(215, 72, 96, 215);
-            DrawRoundedRect(178, 166, 114, 28, 11, delCol);
-            DrawTextC2D(buf, font, 235, 173, 0.36f, C2D_Color32(255, 255, 255, 255), C2D_AlignCenter,
-                st.requestUninstallConfirm ? "Confirm Delete" : "Uninstall");
+            DrawRoundedRect(52, 174, 240, 24, 10, delCol);
+            DrawTextC2D(buf, font, 172, 178, 0.35f, C2D_Color32(255, 255, 255, 255), C2D_AlignCenter,
+                st.requestUninstallConfirm ? "Confirm Uninstall Title" : "Uninstall Title");
         }
     } else if (st.view == AppView::AuraInstaller) {
         const char* tabs[3] = {"SD .cia", "QR & URL", "Mac Push"};
@@ -983,10 +1022,13 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
                 DrawTextC2D(buf, font, 22, ly, 0.31f, ToC2D(txt), C2D_AlignLeft, logs[i].c_str());
             }
         }
-        DrawRoundedRect(12, 178, 184, 24, 12, ToC2D(accInk));
-        DrawTextC2D(buf, font, 104, 182, 0.36f, ToC2D(onAcc), C2D_AlignCenter, "Rebuild Library Index");
-        DrawRoundedRect(204, 178, 104, 24, 12, pillBg);
-        DrawTextC2D(buf, font, 256, 182, 0.36f, ToC2D(txt), C2D_AlignCenter, aura::Tr(loc, aura::UiStr::Done));
+        DrawRoundedRect(12, 178, 116, 24, 12, ToC2D(accInk));
+        DrawTextC2D(buf, font, 70, 182, 0.34f, ToC2D(onAcc), C2D_AlignCenter, "Rebuild Index");
+        DrawRoundedRect(134, 178, 102, 24, 12, st.settings.kioskMode ? C2D_Color32(235, 168, 52, 225) : pillBg);
+        DrawTextC2D(buf, font, 185, 182, 0.34f, st.settings.kioskMode ? C2D_Color32(28, 18, 8, 255) : ToC2D(txt), C2D_AlignCenter,
+            st.settings.kioskMode ? "Unlock Guest" : "Guest Lock");
+        DrawRoundedRect(242, 178, 66, 24, 12, pillBg);
+        DrawTextC2D(buf, font, 275, 182, 0.34f, ToC2D(txt), C2D_AlignCenter, aura::Tr(loc, aura::UiStr::Done));
     }
 }
 #endif
@@ -1083,10 +1125,12 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
 
     if (st.view == AppView::HomeGrid) {
         if (ty <= 28) {
-            if (tx >= 12 && tx < 50) { controller.SetFilter(FilterMode::All); return; }
-            if (tx >= 54 && tx < 92) { controller.SetFilter(FilterMode::Only3ds); return; }
-            if (tx >= 96 && tx < 134) { controller.SetFilter(FilterMode::OnlyDs); return; }
-            if (tx >= 138 && tx < 176) { controller.SetFilter(FilterMode::Favorites); return; }
+            if (tx >= 8 && tx < 38) { controller.SetFilter(FilterMode::All); return; }
+            if (tx >= 39 && tx < 69) { controller.SetFilter(FilterMode::Only3ds); return; }
+            if (tx >= 70 && tx < 100) { controller.SetFilter(FilterMode::OnlyDs); return; }
+            if (tx >= 101 && tx < 131) { controller.SetFilter(FilterMode::Favorites); return; }
+            if (tx >= 132 && tx < 162) { controller.SetFilter(FilterMode::Playing); return; }
+            if (tx >= 163 && tx < 194) { controller.SetFilter(FilterMode::Backlog); return; }
             if (tx >= 198 && tx <= 234) { controller.OpenView(AppView::AuraInstaller); return; }
             if (tx >= 238 && tx <= 272) { controller.OpenView(AppView::ToolsHub); return; }
             if (tx >= 276 && tx <= 312) { controller.OpenView(AppView::DisplayStudio); return; }
@@ -1127,31 +1171,58 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
         }
     } else if (st.view == AppView::GameDrawer) {
         if (tx >= 268 && ty <= 44) { controller.GoBack(); return; }
+        if (st.pendingRestoreConfirm.has_value()) {
+            if (ty >= 170 && ty <= 206) {
+                if (tx >= 56 && tx <= 160) {
+                    controller.State().requestConfirmRestore = true;
+                    return;
+                }
+                if (tx >= 168 && tx <= 272) {
+                    controller.State().pendingRestoreConfirm.reset();
+                    return;
+                }
+            }
+            return;
+        }
         if (!st.drawerDetailsOpen) {
             if (tx >= 50 && tx <= 298) {
                 if (ty >= 50 && ty <= 78) { controller.RequestLaunchSelected(); return; }
                 if (ty >= 86 && ty <= 114) { controller.ToggleFavorite(); return; }
-                if (ty >= 120 && ty <= 148) { controller.CycleSaveSlot(); return; }
+                if (ty >= 120 && ty <= 148) { controller.CycleRibbon(); return; }
                 if (ty >= 154 && ty <= 182) { controller.TogglePatchOrWide(); return; }
                 if (ty >= 188 && ty <= 216) { controller.ToggleDrawerDetails(); return; }
             }
         } else {
             if (ty >= 44 && ty <= 70) { controller.ToggleDrawerDetails(); return; }
-            if (ty >= 166 && ty <= 194) {
+            if (ty >= 140 && ty <= 168) {
                 if (tx >= 52 && tx <= 166) {
-                    controller.State().requestSaveNoteMarker = true;
+                    controller.State().requestBackupSave = true;
                     return;
                 }
                 if (tx >= 178 && tx <= 292) {
-                    if (!controller.State().requestUninstallConfirm) {
-                        controller.State().requestUninstallConfirm = true;
-                        controller.ShowToast("Tap Confirm Delete to uninstall");
+                    std::string lockReason;
+                    if (!controller.CanAccessAdminAction(lockReason)) {
+                        controller.ShowToast(lockReason);
                     } else {
-                        controller.State().requestUninstallConfirm = false;
-                        controller.State().requestUninstallSelected = true;
+                        controller.State().requestPrepareRestore = true;
                     }
                     return;
                 }
+            }
+            if (ty >= 172 && ty <= 202 && tx >= 52 && tx <= 292) {
+                std::string lockReason;
+                if (!controller.CanAccessAdminAction(lockReason)) {
+                    controller.ShowToast(lockReason);
+                    return;
+                }
+                if (!controller.State().requestUninstallConfirm) {
+                    controller.State().requestUninstallConfirm = true;
+                    controller.ShowToast("Tap Confirm Uninstall to delete");
+                } else {
+                    controller.State().requestUninstallConfirm = false;
+                    controller.State().requestUninstallSelected = true;
+                }
+                return;
             }
         }
     } else if (st.view == AppView::AuraInstaller) {
@@ -1295,8 +1366,9 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
     } else if (st.view == AppView::SystemSheet) {
         if (tx >= 252 && ty <= 32) { controller.GoBack(); return; }
         if (ty >= 174 && ty <= 206) {
-            if (tx >= 12 && tx <= 198) { controller.State().requestReloadLibrary = true; return; }
-            if (tx >= 202) { controller.GoBack(); return; }
+            if (tx >= 12 && tx <= 128) { controller.State().requestReloadLibrary = true; return; }
+            if (tx >= 134 && tx <= 236) { controller.ToggleGuestLock(); return; }
+            if (tx >= 242) { controller.GoBack(); return; }
         }
     }
 }

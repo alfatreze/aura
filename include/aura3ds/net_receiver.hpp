@@ -73,6 +73,7 @@ private:
     std::string _pairingCode = "000000";
     std::string _modelLabel = "Nintendo 3DS";
     std::string _localIp = "192.168.1.42";
+    PushNonceGuard _nonceGuard{};
 
     void PollUdpDiscovery();
     void CloseClient(const char* replyLine = nullptr);

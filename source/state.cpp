@@ -9,18 +9,18 @@ namespace aura3ds {
 
 void AuraController::InitDefaultDemoLibrary() {
     std::vector<TitleEntry> demo = {
-        {0x00040000000EC300ULL, 1, "A Link Between Worlds", "Nintendo · 3DS", "", "CTR-P-BZLE", PlatformKind::Ctr3ds, 684ULL * 1024 * 1024, 31, 1450, 1, true,  true,  false, aura::Rgb8(255, 197, 107), {}, "", {}},
-        {0x0004000000086300ULL, 1, "Animal Crossing: NL",   "Nintendo · 3DS", "", "CTR-P-EGDE", PlatformKind::Ctr3ds, 812ULL * 1024 * 1024, 94, 4120, 1, true,  false, false, aura::Rgb8(110, 227, 174), {}, "", {}},
-        {0x0004000000030800ULL, 1, "Mario Kart 7",          "Nintendo · 3DS", "", "CTR-P-AMKE", PlatformKind::Ctr3ds, 640ULL * 1024 * 1024, 27, 1145, 1, false, true,  false, aura::Rgb8(255, 123, 142), {}, "", {}},
-        {0x00040000000A0500ULL, 1, "Fire Emblem Awakening", "Intelligent Sys · 3DS", "", "CTR-P-AFEE", PlatformKind::Ctr3ds, 1140ULL * 1024 * 1024, 22, 2475, 2, true, true, false, aura::Rgb8(108, 184, 255), {}, "", {}},
-        {0ULL, 1, "Electroplankton", "Nintendo · nds-bootstrap", "/roms/nds/Electroplankton.nds", "NTR-AENE", PlatformKind::NdsSd, 16ULL * 1024 * 1024, 18, 390, 1, false, true, false, aura::Rgb8(99, 220, 232), {}, "", {}},
-        {0ULL, 1, "Chrono Trigger DS", "Square Enix · nds-bootstrap", "/roms/nds/Chrono Trigger.nds", "NTR-YQUE", PlatformKind::NdsSd, 128ULL * 1024 * 1024, 11, 860, 1, false, false, false, aura::Rgb8(255, 142, 184), {}, "", {}},
-        {0x000400000F701200ULL, 1, "The Minish Cap",        "Capcom · GBA VC", "", "CTR-P-AGBE", PlatformKind::VirtualConsole, 16ULL * 1024 * 1024, 8, 585, 1, false, false, false, aura::Rgb8(155, 229, 100), {}, "", {}},
-        {0x00040000001BFB00ULL, 1, "Metroid: Samus Returns","MercurySteam · 3DS", "", "CTR-P-A9AE", PlatformKind::Ctr3ds, 710ULL * 1024 * 1024, 0, 0, 1, false, false, true, aura::Rgb8(255, 165, 99), {}, "", {}},
-        {0x0004000000030100ULL, 1, "Kid Icarus: Uprising",  "Project Sora · 3DS", "", "CTR-P-AKDE", PlatformKind::Ctr3ds, 1580ULL * 1024 * 1024, 15, 770, 1, false, false, false, aura::Rgb8(184, 146, 255), {}, "", {}},
-        {0x000400000018A400ULL, 1, "Rhythm Heaven Megamix", "Nintendo · 3DS", "", "CTR-P-BRHE", PlatformKind::Ctr3ds, 390ULL * 1024 * 1024, 14, 490, 1, true, false, false, aura::Rgb8(255, 158, 138), {}, "", {}},
-        {0ULL, 2, "Lumen Multi-Switcher", "Slot-1 Flashcart", "/LUMEN_SWITCHER.nds", "SLOT-LUMN", PlatformKind::Slot1Cart, 224ULL * 1024, 9, 95, 1, false, false, false, aura::Rgb8(184, 146, 255), {}, "", {}},
-        {0x000400000EC10000ULL, 1, "Checkpoint Saves",      "Homebrew · 3DS", "", "CTR-P-CHKP", PlatformKind::Homebrew, 4ULL * 1024 * 1024, 6, 40, 1, false, false, false, aura::Rgb8(124, 227, 216), {}, "/3ds/Checkpoint/Checkpoint.3dsx", {}},
+        {0x00040000000EC300ULL, 1, "A Link Between Worlds", "Nintendo · 3DS", "", "CTR-P-BZLE", PlatformKind::Ctr3ds, 684ULL * 1024 * 1024, 31, 1450, 1, true,  true,  false, aura::Rgb8(255, 197, 107), {}, "", {}, aura::BacklogRibbon::Beaten},
+        {0x0004000000086300ULL, 1, "Animal Crossing: NL",   "Nintendo · 3DS", "", "CTR-P-EGDE", PlatformKind::Ctr3ds, 812ULL * 1024 * 1024, 94, 4120, 1, true,  false, false, aura::Rgb8(110, 227, 174), {}, "", {}, aura::BacklogRibbon::Playing},
+        {0x0004000000030800ULL, 1, "Mario Kart 7",          "Nintendo · 3DS", "", "CTR-P-AMKE", PlatformKind::Ctr3ds, 640ULL * 1024 * 1024, 27, 1145, 1, false, true,  false, aura::Rgb8(255, 123, 142), {}, "", {}, aura::BacklogRibbon::Completed100},
+        {0x00040000000A0500ULL, 1, "Fire Emblem Awakening", "Intelligent Sys · 3DS", "", "CTR-P-AFEE", PlatformKind::Ctr3ds, 1140ULL * 1024 * 1024, 22, 2475, 2, true, true, false, aura::Rgb8(108, 184, 255), {}, "", {}, aura::BacklogRibbon::Playing},
+        {0ULL, 1, "Electroplankton", "Nintendo · nds-bootstrap", "/roms/nds/Electroplankton.nds", "NTR-AENE", PlatformKind::NdsSd, 16ULL * 1024 * 1024, 18, 390, 1, false, true, false, aura::Rgb8(99, 220, 232), {}, "", {}, aura::BacklogRibbon::None},
+        {0ULL, 1, "Chrono Trigger DS", "Square Enix · nds-bootstrap", "/roms/nds/Chrono Trigger.nds", "NTR-YQUE", PlatformKind::NdsSd, 128ULL * 1024 * 1024, 11, 860, 1, false, false, false, aura::Rgb8(255, 142, 184), {}, "", {}, aura::BacklogRibbon::Backlog},
+        {0x000400000F701200ULL, 1, "The Minish Cap",        "Capcom · GBA VC", "", "CTR-P-AGBE", PlatformKind::VirtualConsole, 16ULL * 1024 * 1024, 8, 585, 1, false, false, false, aura::Rgb8(155, 229, 100), {}, "", {}, aura::BacklogRibbon::Beaten},
+        {0x00040000001BFB00ULL, 1, "Metroid: Samus Returns","MercurySteam · 3DS", "", "CTR-P-A9AE", PlatformKind::Ctr3ds, 710ULL * 1024 * 1024, 0, 0, 1, false, false, true, aura::Rgb8(255, 165, 99), {}, "", {}, aura::BacklogRibbon::Backlog},
+        {0x0004000000030100ULL, 1, "Kid Icarus: Uprising",  "Project Sora · 3DS", "", "CTR-P-AKDE", PlatformKind::Ctr3ds, 1580ULL * 1024 * 1024, 15, 770, 1, false, false, false, aura::Rgb8(184, 146, 255), {}, "", {}, aura::BacklogRibbon::None},
+        {0x000400000018A400ULL, 1, "Rhythm Heaven Megamix", "Nintendo · 3DS", "", "CTR-P-BRHE", PlatformKind::Ctr3ds, 390ULL * 1024 * 1024, 14, 490, 1, true, false, false, aura::Rgb8(255, 158, 138), {}, "", {}, aura::BacklogRibbon::Completed100},
+        {0ULL, 2, "Lumen Multi-Switcher", "Slot-1 Flashcart", "/LUMEN_SWITCHER.nds", "SLOT-LUMN", PlatformKind::Slot1Cart, 224ULL * 1024, 9, 95, 1, false, false, false, aura::Rgb8(184, 146, 255), {}, "", {}, aura::BacklogRibbon::None},
+        {0x000400000EC10000ULL, 1, "Checkpoint Saves",      "Homebrew · 3DS", "", "CTR-P-CHKP", PlatformKind::Homebrew, 4ULL * 1024 * 1024, 6, 40, 1, false, false, false, aura::Rgb8(124, 227, 216), {}, "/3ds/Checkpoint/Checkpoint.3dsx", {}, aura::BacklogRibbon::None},
     };
     SetLibrary(std::move(demo));
 
@@ -79,6 +79,12 @@ void AuraController::RebuildFilter() {
             case FilterMode::Favorites:
                 match = t.favorite;
                 break;
+            case FilterMode::Playing:
+                match = (t.ribbon == aura::BacklogRibbon::Playing);
+                break;
+            case FilterMode::Backlog:
+                match = (t.ribbon == aura::BacklogRibbon::Backlog);
+                break;
         }
         if (match) {
             _state.filteredIndices.push_back(i);
@@ -119,7 +125,7 @@ void AuraController::SetFilter(FilterMode mode) {
 }
 
 void AuraController::CycleFilter() {
-    int next = (static_cast<int>(_state.filter) + 1) % 4;
+    int next = (static_cast<int>(_state.filter) + 1) % 6;
     SetFilter(static_cast<FilterMode>(next));
 }
 
@@ -166,6 +172,10 @@ void AuraController::SelectFilteredIndex(size_t idx) {
 }
 
 void AuraController::OpenView(AppView v) {
+    if (_state.settings.kioskMode && (v == AppView::AuraInstaller || v == AppView::DisplayStudio)) {
+        ShowToast("Guest Mode locked — unlock in System Sheet");
+        return;
+    }
     if (_state.view == AppView::HomeGrid || _state.view == AppView::CoverFlow || _state.view == AppView::BannerList) {
         _state.returnView = _state.view;
     }
@@ -175,6 +185,7 @@ void AuraController::OpenView(AppView v) {
     _state.view = v;
     _state.drawerDetailsOpen = false;
     _state.requestUninstallConfirm = false;
+    _state.pendingRestoreConfirm.reset();
     if (v == AppView::GiftUnwrap) {
         _state.giftSeq.Reset();
     }
@@ -198,9 +209,14 @@ void AuraController::GoBack() {
         _state.requestStopQr = true;
         return;
     }
+    if (_state.view == AppView::GameDrawer && _state.pendingRestoreConfirm.has_value()) {
+        _state.pendingRestoreConfirm.reset();
+        return;
+    }
     if (_state.view == AppView::GameDrawer && _state.drawerDetailsOpen) {
         _state.drawerDetailsOpen = false;
         _state.requestUninstallConfirm = false;
+        _state.pendingRestoreConfirm.reset();
         return;
     }
     if (_state.view != AppView::HomeGrid && _state.view != AppView::CoverFlow && _state.view != AppView::BannerList) {
@@ -227,6 +243,33 @@ uint8_t AuraController::CycleSaveSlot() {
     t->saveSlot = static_cast<uint8_t>((t->saveSlot % 4) + 1);
     ShowToast("Active Save Slot " + std::to_string(t->saveSlot));
     return t->saveSlot;
+}
+
+aura::BacklogRibbon AuraController::CycleRibbon() {
+    TitleEntry* t = SelectedTitleMutable();
+    if (!t) return aura::BacklogRibbon::None;
+    t->ribbon = aura::NextBacklogRibbon(t->ribbon);
+    ShowToast(std::string("Ribbon: ") + aura::BacklogRibbonLabel(t->ribbon));
+    if ((_state.filter == FilterMode::Playing && t->ribbon != aura::BacklogRibbon::Playing) ||
+        (_state.filter == FilterMode::Backlog && t->ribbon != aura::BacklogRibbon::Backlog)) {
+        RebuildFilter();
+    }
+    return t->ribbon;
+}
+
+bool AuraController::ToggleGuestLock() {
+    _state.settings.kioskMode = !_state.settings.kioskMode;
+    ShowToast(_state.settings.kioskMode ? "Guest Mode: LOCKED" : "Guest Mode: UNLOCKED");
+    return _state.settings.kioskMode;
+}
+
+bool AuraController::CanAccessAdminAction(std::string& outReason) const {
+    if (_state.settings.kioskMode) {
+        outReason = "Guest Mode locked — unlock in System Sheet";
+        return false;
+    }
+    outReason.clear();
+    return true;
 }
 
 bool AuraController::TogglePatchOrWide() {

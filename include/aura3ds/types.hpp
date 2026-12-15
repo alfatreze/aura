@@ -1,6 +1,7 @@
 #pragma once
 
 #include "aura/color.hpp"
+#include "aura/metadata.hpp"
 
 #include <cstdint>
 #include <string>
@@ -47,6 +48,7 @@ struct TitleEntry {
     std::vector<uint8_t> smdhIcon48;
     std::string homebrewPath;
     std::vector<uint8_t> ndsBannerRaw;
+    aura::BacklogRibbon ribbon = aura::BacklogRibbon::None;
 };
 
 struct CiaFileEntry {
@@ -100,6 +102,8 @@ enum class FilterMode : uint8_t {
     Only3ds,
     OnlyDs,
     Favorites,
+    Playing,
+    Backlog,
 };
 
 enum class InstallerTab : uint8_t {

@@ -4,6 +4,7 @@
 #include "aura3ds/net_receiver.hpp"
 #include "aura3ds/qr_scanner.hpp"
 #include "aura3ds/renderer.hpp"
+#include "aura3ds/save_manager.hpp"
 #include "aura3ds/state.hpp"
 #include "aura3ds/title_scanner.hpp"
 
@@ -126,6 +127,7 @@ int main(int, char**) {
         }
     } else {
         aura3ds::ApplySavedFavorites(titles);
+    aura3ds::LoadBacklogRibbons(titles);
         aura3ds::StorageSummary summary;
         summary.installedCount = static_cast<uint32_t>(titles.size());
         for (const auto& t : titles) {
@@ -201,7 +203,13 @@ int main(int, char**) {
             if (controller.State().view == aura3ds::AppView::DisplayStudio) controller.GoBack();
             else controller.OpenView(aura3ds::AppView::DisplayStudio);
         }
-        if (kDown & KEY_SELECT) controller.CycleMainLayout();
+        if (kDown & KEY_SELECT) {
+            if ((kHeld & KEY_L) && (kHeld & KEY_R)) {
+                controller.ToggleGuestLock();
+            } else {
+                controller.CycleMainLayout();
+            }
+        }
         if (kDown & KEY_RIGHT)  controller.MoveSelection(1);
         if (kDown & KEY_LEFT)   controller.MoveSelection(-1);
         if (kDown & KEY_DOWN)   controller.MoveSelection(4);
@@ -463,15 +471,42 @@ int main(int, char**) {
                     : "Some pending imports remain");
         }
 
-        // Library & Drawer actions: Honest Save Note / Read-Only Orphan Audit / Confirm Uninstall
-        if (controller.State().requestSaveNoteMarker) {
-            controller.State().requestSaveNoteMarker = false;
+        // Library & Drawer actions: Real Save + ExtData Backup/Restore / Read-Only Orphan Audit / Confirm Uninstall
+        if (controller.State().requestBackupSave) {
+            controller.State().requestBackupSave = false;
             if (const auto* sel = controller.SelectedTitle()) {
-                std::string outPath;
-                if (aura3ds::WriteSaveMarkerNote(*sel, outPath)) {
-                    controller.ShowToast("Wrote Save Note (full backups in v0.3)");
+                std::string savedDir, err;
+                std::string slotLabel = "slot" + std::to_string(sel->saveSlot);
+                if (aura3ds::BackupTitleSaveAndExtData(*sel, slotLabel, savedDir, err)) {
+                    controller.ShowToast("Save + ExtData backed up!");
                 } else {
-                    controller.ShowToast("Failed writing Save Note");
+                    controller.ShowToast(err.empty() ? "Save backup failed" : err);
+                }
+            }
+        }
+        if (controller.State().requestPrepareRestore) {
+            controller.State().requestPrepareRestore = false;
+            if (const auto* sel = controller.SelectedTitle()) {
+                auto prev = aura3ds::PrepareLatestRestorePreview(*sel);
+                if (prev.valid) {
+                    controller.State().pendingRestoreConfirm = std::move(prev);
+                } else {
+                    controller.ShowToast(prev.error.empty() ? "No backup found" : prev.error);
+                }
+            }
+        }
+        if (controller.State().requestConfirmRestore) {
+            controller.State().requestConfirmRestore = false;
+            if (controller.State().pendingRestoreConfirm.has_value()) {
+                aura3ds::RestorePreview prev = *controller.State().pendingRestoreConfirm;
+                controller.State().pendingRestoreConfirm.reset();
+                if (const auto* sel = controller.SelectedTitle()) {
+                    std::string safetyDir, err;
+                    if (aura3ds::RestoreTitleSaveWithSafetyBackup(*sel, prev, safetyDir, err)) {
+                        controller.ShowToast("Restored! Safety backup saved");
+                    } else {
+                        controller.ShowToast(err.empty() ? "Restore failed" : err);
+                    }
                 }
             }
         }
@@ -527,6 +562,7 @@ int main(int, char**) {
     pushServer.Stop();
     aura3ds::SaveAuraSettings(controller.State().settings);
     aura3ds::SaveFavorites(controller.State().library);
+    aura3ds::SaveBacklogRibbons(controller.State().library);
     controller.SaveNotesToSd();
     renderer.Shutdown();
 

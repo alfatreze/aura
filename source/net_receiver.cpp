@@ -89,6 +89,7 @@ bool AuraLensPushServer::Start(uint16_t port, std::string pairingCode, std::stri
     _pairingCode = std::move(pairingCode);
     _modelLabel = modelLabel.empty() ? "Nintendo 3DS" : std::move(modelLabel);
     _recvBufBytes = std::max<uint32_t>(recvBufBytes, 64 * 1024);
+    _nonceGuard.Reset();
 
     int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
     if (fd < 0) return false;
@@ -272,6 +273,10 @@ bool AuraLensPushServer::PollIncomingPush(ReceivedPush& outPush, InstallProgress
                 }
                 if (!VerifyPushV2Hmac(_hdrBuf, safeName, _pairingCode)) {
                     CloseClient("ERR:Invalid pairing code HMAC\n");
+                    return false;
+                }
+                if (!_nonceGuard.CheckAndRecord(_header.nonce)) {
+                    CloseClient("ERR:Replayed nonce\n");
                     return false;
                 }
 

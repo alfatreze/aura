@@ -397,4 +397,33 @@ inline std::string FormatDiscoveryReply(std::string_view ip, uint16_t tcpPort, s
     return std::string("AURA2|") + std::string(ip) + "|" + std::to_string(tcpPort) + "|" + std::string(modelLabel);
 }
 
+/// @brief Fixed-size ring buffer rejecting replayed Push v2 nonces within the active session.
+class PushNonceGuard {
+public:
+    static constexpr size_t kCapacity = 32;
+
+    void Reset() {
+        _count = 0;
+        _next = 0;
+    }
+
+    bool CheckAndRecord(const std::array<uint8_t, 8>& nonce) {
+        size_t limit = (_count < kCapacity) ? _count : kCapacity;
+        for (size_t i = 0; i < limit; ++i) {
+            if (ConstantTimeEquals(_ring[i].data(), nonce.data(), 8)) {
+                return false;
+            }
+        }
+        _ring[_next] = nonce;
+        _next = (_next + 1) % kCapacity;
+        if (_count < kCapacity) ++_count;
+        return true;
+    }
+
+private:
+    std::array<std::array<uint8_t, 8>, kCapacity> _ring{};
+    size_t _count = 0;
+    size_t _next = 0;
+};
+
 }  // namespace aura3ds

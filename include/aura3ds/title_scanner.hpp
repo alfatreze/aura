@@ -32,4 +32,8 @@ void SaveAuraSettings(const aura::AuraSettings& settings);
 void ApplySavedFavorites(std::vector<TitleEntry>& titles);
 void SaveFavorites(const std::vector<TitleEntry>& titles);
 
+/// @brief Loads & saves /_aura/backlog.json atomically (.part -> rename) per backlog.schema.json.
+bool LoadBacklogRibbons(std::vector<TitleEntry>& titles, const char* path = "sdmc:/_aura/backlog.json");
+bool SaveBacklogRibbons(const std::vector<TitleEntry>& titles, const char* path = "sdmc:/_aura/backlog.json");
+
 }  // namespace aura3ds

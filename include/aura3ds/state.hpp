@@ -8,6 +8,7 @@
 #include "aura3ds/cia_installer.hpp"
 #include "aura3ds/net_receiver.hpp"
 #include "aura3ds/qr_scanner.hpp"
+#include "aura3ds/save_manager.hpp"
 #include "aura3ds/types.hpp"
 
 #include <array>
@@ -66,7 +67,10 @@ struct AuraAppState {
     bool qrCameraActive = false;
     bool requestInspectOrphans = false;
     OrphanTicketReport lastOrphanReport;
-    bool requestSaveNoteMarker = false;
+    bool requestBackupSave = false;
+    bool requestPrepareRestore = false;
+    std::optional<RestorePreview> pendingRestoreConfirm;
+    bool requestConfirmRestore = false;
     bool requestUninstallConfirm = false;
     bool requestUninstallSelected = false;
     std::vector<uint64_t> pendingRecoveryTitles;
@@ -121,8 +125,11 @@ public:
 
     bool ToggleFavorite();
     uint8_t CycleSaveSlot();
+    aura::BacklogRibbon CycleRibbon();
     bool TogglePatchOrWide();
     void ToggleDrawerDetails();
+    bool ToggleGuestLock();
+    bool CanAccessAdminAction(std::string& outReason) const;
 
     void TriggerGiftUnwrap();
     void SelectThemeByIndex(size_t idx);

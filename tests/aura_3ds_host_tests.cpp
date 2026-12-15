@@ -3,13 +3,17 @@
 #include "aura3ds/logger.hpp"
 #include "aura3ds/push_protocol.hpp"
 #include "aura3ds/qr_scanner.hpp"
+#include "aura3ds/save_manager.hpp"
 #include "aura3ds/state.hpp"
 #include "aura3ds/title_scanner.hpp"
 
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -416,6 +420,108 @@ void TestSmdhColorNotesActivityAndThemePagination() {
     ++gPassed;
 }
 
+void TestV03NonceGuardRibbonsGuestLockAndSaves() {
+    using namespace aura3ds;
+
+    // 1. PushNonceGuard blocks immediate replays & wraps cleanly at 32 entries
+    PushNonceGuard guard;
+    std::array<uint8_t, 8> n0{1, 2, 3, 4, 5, 6, 7, 8};
+    CHECK(guard.CheckAndRecord(n0));
+    CHECK(!guard.CheckAndRecord(n0));
+    for (uint8_t i = 1; i <= 32; ++i) {
+        std::array<uint8_t, 8> ni{i, 9, 8, 7, 6, 5, 4, 3};
+        CHECK(guard.CheckAndRecord(ni));
+    }
+    guard.Reset();
+    CHECK(guard.CheckAndRecord(n0));
+
+    // 2. Verify golden Push v2 vector from aura-core/schemas/golden/push_v2_golden.json
+    std::ifstream gfs("../aura-core/schemas/golden/push_v2_golden.json");
+    CHECK(gfs.good());
+    std::ostringstream gbuf;
+    gbuf << gfs.rdbuf();
+    std::string gjson = gbuf.str();
+    CHECK(gjson.find("DemoGame.cia") != std::string::npos);
+
+    PushV2Header golden{};
+    golden.version = 2;
+    golden.kind = PushKind::Cia;
+    golden.nameLen = 12;
+    golden.payloadSize = 1048576ULL;
+    golden.titleId = 0x000400000A0A0000ULL;
+    golden.nonce = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
+    std::array<uint8_t, 32> sha{};
+    CHECK(ParseHexSha256("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", sha));
+    golden.payloadSha256 = sha;
+
+    uint8_t rawHdr[kPushV2HeaderSize]{};
+    CHECK(EncodePushV2Header(golden, "DemoGame.cia", "482910", rawHdr));
+    std::array<uint8_t, 32> mac{};
+    std::memcpy(mac.data(), rawHdr + 64, 32);
+    CHECK(gjson.find(Sha256ToHex(mac)) != std::string::npos);
+
+    // 3. Backlog Ribbons + filters + crash-safe JSON persistence
+    AuraController ctrl;
+    ctrl.InitDefaultDemoLibrary();
+    ctrl.SetFilter(FilterMode::Playing);
+    CHECK(!ctrl.State().filteredIndices.empty());
+    for (size_t idx : ctrl.State().filteredIndices) {
+        CHECK(ctrl.State().library[idx].ribbon == aura::BacklogRibbon::Playing);
+    }
+    ctrl.SetFilter(FilterMode::Backlog);
+    CHECK(!ctrl.State().filteredIndices.empty());
+    ctrl.SetFilter(FilterMode::All);
+
+    auto prevRib = ctrl.SelectedTitle()->ribbon;
+    auto nextRib = ctrl.CycleRibbon();
+    CHECK(nextRib == aura::NextBacklogRibbon(prevRib));
+
+    std::string blogPath = "/tmp/aura_test_backlog_" + std::to_string(static_cast<unsigned>(getpid())) + ".json";
+    std::remove(blogPath.c_str());
+    CHECK(SaveBacklogRibbons(ctrl.State().library, blogPath.c_str()));
+
+    std::vector<TitleEntry> fresh = ctrl.State().library;
+    for (auto& t : fresh) t.ribbon = aura::BacklogRibbon::None;
+    CHECK(LoadBacklogRibbons(fresh, blogPath.c_str()));
+    CHECK(fresh[0].ribbon == ctrl.State().library[0].ribbon);
+    std::remove(blogPath.c_str());
+
+    // 4. Unified Guest Mode blocks Installer / Studio / admin actions while allowing Home browsing
+    CHECK(!ctrl.State().settings.kioskMode);
+    ctrl.ToggleGuestLock();
+    CHECK(ctrl.State().settings.kioskMode);
+    ctrl.OpenView(AppView::AuraInstaller);
+    CHECK(ctrl.State().view != AppView::AuraInstaller);
+    ctrl.OpenView(AppView::DisplayStudio);
+    CHECK(ctrl.State().view != AppView::DisplayStudio);
+    std::string lockReason;
+    CHECK(!ctrl.CanAccessAdminAction(lockReason) && !lockReason.empty());
+    ctrl.ToggleGuestLock();
+    CHECK(ctrl.CanAccessAdminAction(lockReason));
+
+    // 5. Clean-room Checkpoint-compatible Save pathing & Restore Preview
+    CHECK(SanitizeCheckpointFolderName("Zelda: A Link/Between*Worlds?") == "Zelda  A Link Between Worlds");
+    CHECK(BuildCheckpointSaveDir(0x00040000000EC300ULL, "A Link Between Worlds", false, "slot1") ==
+          "sdmc:/3ds/Checkpoint/saves/0x000EC300 A Link Between Worlds/slot1");
+    CHECK(BuildCheckpointSaveDir(0x00040000000EC300ULL, "A Link Between Worlds", true, "slot1") ==
+          "sdmc:/3ds/Checkpoint/extdata/0x000EC300 A Link Between Worlds/slot1");
+
+    std::string saveRoot = "/tmp/aura_test_save_" + std::to_string(static_cast<unsigned>(getpid()));
+    std::string snapDir = saveRoot + "/20261215_slot1";
+    mkdir(saveRoot.c_str(), 0777);
+    mkdir(snapDir.c_str(), 0777);
+    FILE* sf = std::fopen((snapDir + "/main.sav").c_str(), "wb");
+    if (sf) { std::fwrite("SAVEDATA", 1, 8, sf); std::fclose(sf); }
+    auto backups = ListSaveBackupsForDir(saveRoot, false);
+    CHECK(backups.size() == 1 && backups[0].fileCount == 1 && backups[0].totalBytes == 8);
+    auto preview = BuildRestorePreviewFromDir("Test Game", snapDir, false);
+    CHECK(preview.valid && preview.fileCount == 1 && preview.totalBytes == 8);
+    std::remove((snapDir + "/main.sav").c_str());
+    rmdir(snapDir.c_str());
+    rmdir(saveRoot.c_str());
+    ++gPassed;
+}
+
 }  // namespace
 
 int main() {
@@ -428,6 +534,7 @@ int main() {
     TestAmErrorPathsAndPowerGate();
     TestHardwareScalingAndBinaryIndex();
     TestSmdhColorNotesActivityAndThemePagination();
+    TestV03NonceGuardRibbonsGuestLockAndSaves();
 
     std::printf("=== Aura 3DS Host Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;

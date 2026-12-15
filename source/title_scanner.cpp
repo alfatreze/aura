@@ -391,16 +391,35 @@ void LoadAuraSettings(aura::AuraSettings& outSettings) {
         return std::atoi(text.c_str() + col + 1);
     };
 
-    std::string tid = extractStr("theme");
+    auto extractBool = [&](const char* key, bool fallback) -> bool {
+        size_t k = text.find(std::string("\"") + key + "\"");
+        if (k == std::string::npos) return fallback;
+        size_t col = text.find(':', k);
+        if (col == std::string::npos) return fallback;
+        size_t p = col + 1;
+        while (p < text.size() && (text[p] == ' ' || text[p] == '\t')) ++p;
+        if (text.compare(p, 4, "true") == 0) return true;
+        if (text.compare(p, 5, "false") == 0) return false;
+        return std::atoi(text.c_str() + p) != 0;
+    };
+
+    std::string tid = extractStr("themeId");
+    if (tid.empty()) tid = extractStr("theme");
     if (!tid.empty()) outSettings.themeId = tid;
     outSettings.darkModeOverride = static_cast<uint8_t>(extractInt("darkModeOverride", outSettings.darkModeOverride));
+    outSettings.accentPreset = static_cast<uint8_t>(extractInt("accentPreset", outSettings.accentPreset));
+    outSettings.petalDensity = static_cast<uint8_t>(extractInt("petalDensity", outSettings.petalDensity));
     outSettings.depth3dPercent = static_cast<uint8_t>(extractInt("depth3dPercent", outSettings.depth3dPercent));
-    outSettings.glassPrismHero = extractInt("glassPrismHero", outSettings.glassPrismHero ? 1 : 0) != 0;
-    outSettings.lumaAutoboot = extractInt("lumaAutoboot", outSettings.lumaAutoboot ? 1 : 0) != 0;
+    outSettings.glassPrismHero = extractBool("glassPrismHero", outSettings.glassPrismHero);
+    outSettings.frostedGlass = extractBool("frostedGlass", outSettings.frostedGlass);
+    outSettings.lumaAutoboot = extractBool("lumaAutoboot", outSettings.lumaAutoboot);
+    outSettings.kioskMode = extractBool("kioskMode", outSettings.kioskMode);
+    std::string gpin = extractStr("guestPin");
+    if (!gpin.empty()) outSettings.guestPin = gpin;
     std::string loc = extractStr("locale");
     if (!loc.empty()) outSettings.locale = loc;
-    outSettings.highContrast = extractInt("highContrast", outSettings.highContrast ? 1 : 0) != 0;
-    outSettings.reducedMotion = extractInt("reducedMotion", outSettings.reducedMotion ? 1 : 0) != 0;
+    outSettings.highContrast = extractBool("highContrast", outSettings.highContrast);
+    outSettings.reducedMotion = extractBool("reducedMotion", outSettings.reducedMotion);
     outSettings.Clamp();
 }
 
@@ -408,29 +427,41 @@ void SaveAuraSettings(const aura::AuraSettings& settings) {
 #ifdef __3DS__
     mkdir("sdmc:/_aura", 0777);
 #endif
+    aura::AuraSettings clean = settings;
+    clean.Clamp();
     const char* part = "sdmc:/_aura/settings.json.part";
     const char* dest = "sdmc:/_aura/settings.json";
     FILE* f = std::fopen(part, "wb");
     if (!f) return;
     std::fprintf(f,
         "{\n"
-        "  \"theme\": \"%s\",\n"
+        "  \"themeId\": \"%s\",\n"
         "  \"darkModeOverride\": %u,\n"
+        "  \"accentPreset\": %u,\n"
+        "  \"petalDensity\": %u,\n"
         "  \"depth3dPercent\": %u,\n"
-        "  \"glassPrismHero\": %d,\n"
-        "  \"lumaAutoboot\": %d,\n"
+        "  \"glassPrismHero\": %s,\n"
+        "  \"frostedGlass\": %s,\n"
+        "  \"lumaAutoboot\": %s,\n"
+        "  \"kioskMode\": %s,\n"
+        "  \"guestPin\": \"%s\",\n"
         "  \"locale\": \"%s\",\n"
-        "  \"highContrast\": %d,\n"
-        "  \"reducedMotion\": %d\n"
+        "  \"highContrast\": %s,\n"
+        "  \"reducedMotion\": %s\n"
         "}\n",
-        settings.themeId.c_str(),
-        static_cast<unsigned>(settings.darkModeOverride),
-        static_cast<unsigned>(settings.depth3dPercent),
-        settings.glassPrismHero ? 1 : 0,
-        settings.lumaAutoboot ? 1 : 0,
-        settings.locale.c_str(),
-        settings.highContrast ? 1 : 0,
-        settings.reducedMotion ? 1 : 0);
+        clean.themeId.c_str(),
+        static_cast<unsigned>(clean.darkModeOverride),
+        static_cast<unsigned>(clean.accentPreset),
+        static_cast<unsigned>(clean.petalDensity),
+        static_cast<unsigned>(clean.depth3dPercent),
+        clean.glassPrismHero ? "true" : "false",
+        clean.frostedGlass ? "true" : "false",
+        clean.lumaAutoboot ? "true" : "false",
+        clean.kioskMode ? "true" : "false",
+        clean.guestPin.c_str(),
+        clean.locale.c_str(),
+        clean.highContrast ? "true" : "false",
+        clean.reducedMotion ? "true" : "false");
     std::fclose(f);
     std::remove(dest);
     if (std::rename(part, dest) != 0) {
@@ -470,6 +501,94 @@ void SaveFavorites(const std::vector<TitleEntry>& titles) {
         std::fprintf(f, "%s\n", key.c_str());
     }
     std::fclose(f);
+}
+
+namespace {
+
+std::string TitlePersistenceKey(const TitleEntry& t) {
+    return !t.ndsPath.empty() ? t.ndsPath : aura::FormatTitleIdHex(t.titleId);
+}
+
+std::string JsonEscape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if (c == '"' || c == '\\') out.push_back('\\');
+        out.push_back(c);
+    }
+    return out;
+}
+
+}  // namespace
+
+bool LoadBacklogRibbons(std::vector<TitleEntry>& titles, const char* path) {
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return false;
+    std::string text;
+    char buf[1024];
+    while (size_t n = std::fread(buf, 1, sizeof(buf), f)) {
+        text.append(buf, n);
+        if (text.size() > 256 * 1024) break;
+    }
+    std::fclose(f);
+
+    std::vector<std::pair<std::string, aura::BacklogRibbon>> loaded;
+    size_t pos = 0;
+    while ((pos = text.find("\"id\"", pos)) != std::string::npos) {
+        size_t q1 = text.find('"', pos + 4);
+        size_t q2 = (q1 != std::string::npos) ? text.find('"', q1 + 1) : std::string::npos;
+        size_t rPos = (q2 != std::string::npos) ? text.find("\"ribbon\"", q2) : std::string::npos;
+        if (rPos == std::string::npos) break;
+        size_t rq1 = text.find('"', rPos + 8);
+        size_t rq2 = (rq1 != std::string::npos) ? text.find('"', rq1 + 1) : std::string::npos;
+        if (rq2 == std::string::npos) break;
+
+        std::string id = text.substr(q1 + 1, q2 - q1 - 1);
+        std::string rSlug = text.substr(rq1 + 1, rq2 - rq1 - 1);
+        loaded.emplace_back(std::move(id), aura::ParseBacklogRibbon(rSlug));
+        pos = rq2 + 1;
+    }
+
+    for (auto& t : titles) {
+        std::string key = TitlePersistenceKey(t);
+        for (const auto& kv : loaded) {
+            if (kv.first == key) {
+                t.ribbon = kv.second;
+                break;
+            }
+        }
+    }
+    return true;
+}
+
+bool SaveBacklogRibbons(const std::vector<TitleEntry>& titles, const char* path) {
+#ifdef __3DS__
+    mkdir("sdmc:/_aura", 0777);
+#endif
+    std::string part = std::string(path) + ".part";
+    FILE* f = std::fopen(part.c_str(), "wb");
+    if (!f) return false;
+
+    std::fprintf(f, "{\n  \"version\": 1,\n  \"entries\": [\n");
+    bool first = true;
+    for (const auto& t : titles) {
+        if (t.ribbon == aura::BacklogRibbon::None) continue;
+        if (!first) std::fprintf(f, ",\n");
+        first = false;
+        std::fprintf(
+            f,
+            "    { \"id\": \"%s\", \"ribbon\": \"%s\" }",
+            JsonEscape(TitlePersistenceKey(t)).c_str(),
+            aura::BacklogRibbonSlug(t.ribbon));
+    }
+    std::fprintf(f, "\n  ]\n}\n");
+    std::fclose(f);
+    std::remove(path);
+    if (std::rename(part.c_str(), path) != 0) {
+        std::remove(part.c_str());
+        return false;
+    }
+    return true;
 }
 
 uint32_t ComputeQuickLibrarySignature() {
