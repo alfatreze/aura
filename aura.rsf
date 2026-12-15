@@ -37,7 +37,6 @@ AccessControlInfo:
   FileSystemAccess:
     - DirectSdmc
     - DirectSdmcWrite
-    - CategorySystemApplication
 
   ServiceAccessControl:
     - ac:u
