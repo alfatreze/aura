@@ -159,6 +159,7 @@ void DrawGlassPrismCase(
 void DrawTopScreenForEye(
     const AuraController& controller,
     float eyeSign,  // -1.0 left eye, +1.0 right eye, 0.0 2D
+    const uint16_t* cameraRgb565,
     C2D_TextBuf buf, C2D_Font font) {
 
     const auto& st = controller.State();
@@ -252,6 +253,38 @@ void DrawTopScreenForEye(
             DrawRoundedRect(142, 134, 200, 10, 5, pillBg);
             float fillW = std::max(10.0f, 200.0f * (static_cast<float>(st.installProgress.percent) / 100.0f));
             DrawRoundedRect(142, 134, fillW, 10, 5, ToC2D(accInk));
+        } else if (st.installerTab == InstallerTab::QrUrl && st.qrCameraActive) {
+            // Live QR Camera Viewfinder with sampled preview + glowing corner reticle + laser beam
+            const float vx = 90.0f, vy = 44.0f, vw = 220.0f, vh = 148.0f;
+            DrawRoundedRect(vx, vy, vw, vh, 14, C2D_Color32(12, 14, 22, 235));
+            if (cameraRgb565) {
+                const int step = 4;
+                for (int sy = 0; sy < 144; sy += step) {
+                    int cy = (sy * 240) / 144;
+                    for (int sx = 0; sx < 216; sx += step) {
+                        int cx = (sx * 400) / 216;
+                        uint16_t p = cameraRgb565[cy * 400 + cx];
+                        u8 r = static_cast<u8>(((p >> 11) & 0x1F) << 3);
+                        u8 g = static_cast<u8>(((p >> 5) & 0x3F) << 2);
+                        u8 b = static_cast<u8>((p & 0x1F) << 3);
+                        C2D_DrawRectSolid(vx + 2.0f + sx, vy + 2.0f + sy, 0.5f, step, step, C2D_Color32(r, g, b, 255));
+                    }
+                }
+            }
+            // Corner Reticle & Sweeping Scan Laser
+            const float rx = 148.0f, ry = 66.0f, rsz = 104.0f;
+            u32 retCol = ToC2D(accInk);
+            C2D_DrawRectSolid(rx, ry, 0.5f, 18, 2.5f, retCol);
+            C2D_DrawRectSolid(rx, ry, 0.5f, 2.5f, 18, retCol);
+            C2D_DrawRectSolid(rx + rsz - 18, ry, 0.5f, 18, 2.5f, retCol);
+            C2D_DrawRectSolid(rx + rsz - 2.5f, ry, 0.5f, 2.5f, 18, retCol);
+            C2D_DrawRectSolid(rx, ry + rsz - 2.5f, 0.5f, 18, 2.5f, retCol);
+            C2D_DrawRectSolid(rx, ry + rsz - 18, 0.5f, 2.5f, 18, retCol);
+            C2D_DrawRectSolid(rx + rsz - 18, ry + rsz - 2.5f, 0.5f, 18, 2.5f, retCol);
+            C2D_DrawRectSolid(rx + rsz - 2.5f, ry + rsz - 18, 0.5f, 2.5f, 18, retCol);
+            float beamY = ry + 12.0f + (0.5f + 0.5f * std::sin(st.floatTimeSec * 3.2f)) * (rsz - 24.0f);
+            C2D_DrawRectSolid(rx + 6.0f, beamY, 0.5f, rsz - 12.0f, 2.0f, retCol);
+            DrawTextC2D(buf, font, 200, 198, 0.38f, ToC2D(sub), C2D_AlignCenter, "Point outer camera at any .cia QR code (B: Stop)");
         } else {
             DrawRoundedRect(46, 54, 308, 134, 16, cardBg);
             DrawRoundedOutline(46, 54, 308, 134, 16, 1.0f, cardBorder);
@@ -485,8 +518,10 @@ void DrawBottomScreen(const AuraController& controller, C2D_TextBuf buf, C2D_Fon
             DrawTextC2D(buf, font, 52, 126, 0.38f, ToC2D(sub), C2D_AlignLeft, ("Size: " + AuraController::FormatBytesHuman(sel->sizeBytes)).c_str());
             DrawRoundedRect(52, 166, 114, 28, 11, pillBg);
             DrawTextC2D(buf, font, 109, 173, 0.38f, ToC2D(txt), C2D_AlignCenter, "Backup Save");
-            DrawRoundedRect(178, 166, 114, 28, 11, C2D_Color32(215, 72, 96, 215));
-            DrawTextC2D(buf, font, 235, 173, 0.38f, C2D_Color32(255, 255, 255, 255), C2D_AlignCenter, "Uninstall");
+            u32 delCol = st.requestUninstallConfirm ? C2D_Color32(235, 48, 72, 245) : C2D_Color32(215, 72, 96, 215);
+            DrawRoundedRect(178, 166, 114, 28, 11, delCol);
+            DrawTextC2D(buf, font, 235, 173, 0.36f, C2D_Color32(255, 255, 255, 255), C2D_AlignCenter,
+                st.requestUninstallConfirm ? "Confirm Delete" : "Uninstall");
         }
     } else if (st.view == AppView::AuraInstaller) {
         const char* tabs[3] = {"SD .cia", "QR & URL", "Mac Push"};
@@ -519,9 +554,11 @@ void DrawBottomScreen(const AuraController& controller, C2D_TextBuf buf, C2D_Fon
         } else if (st.installerTab == InstallerTab::QrUrl) {
             DrawRoundedRect(16, 46, 288, 140, 14, cardBg);
             DrawTextC2D(buf, font, 160, 68, 0.44f, ToC2D(txt), C2D_AlignCenter, "QR Camera & Direct URL");
-            DrawTextC2D(buf, font, 160, 96, 0.38f, ToC2D(sub), C2D_AlignCenter, "Uses outer 3DS cameras + mbedtls");
+            DrawTextC2D(buf, font, 160, 96, 0.38f, ToC2D(sub), C2D_AlignCenter,
+                st.qrCameraActive ? "Scanning live with outer 3DS camera..." : "Uses outer 3DS cameras + mbedtls");
             DrawRoundedRect(56, 134, 208, 30, 15, ToC2D(accInk));
-            DrawTextC2D(buf, font, 160, 141, 0.42f, ToC2D(onAcc), C2D_AlignCenter, "Start QR Camera");
+            DrawTextC2D(buf, font, 160, 141, 0.42f, ToC2D(onAcc), C2D_AlignCenter,
+                st.qrCameraActive ? "Stop QR Camera" : "Start QR Camera");
         } else {
             DrawRoundedRect(16, 46, 288, 140, 14, cardBg);
             DrawTextC2D(buf, font, 160, 66, 0.44f, ToC2D(txt), C2D_AlignCenter, "Aura Lens Wireless Bridge");
@@ -550,7 +587,7 @@ void DrawBottomScreen(const AuraController& controller, C2D_TextBuf buf, C2D_Fon
             DrawTextC2D(buf, font, 22, ry + 24, 0.36f, ToC2D(sub), C2D_AlignLeft, subL.c_str());
         }
         DrawRoundedRect(12, 206, 296, 24, 12, pillBg);
-        DrawTextC2D(buf, font, 160, 210, 0.40f, ToC2D(txt), C2D_AlignCenter, "Clean Unused Tickets · Back (B)");
+        DrawTextC2D(buf, font, 160, 210, 0.40f, ToC2D(txt), C2D_AlignCenter, "Clean Unused Tickets");
     } else if (st.view == AppView::GiftUnwrap) {
         bool unwrapped = (st.giftSeq.Beat() == aura::GiftBeat::Done);
         DrawRoundedRect(50, 92, 220, 44, 22, ToC2D(accInk));
@@ -657,7 +694,7 @@ void AuraRenderer::Shutdown() {
 #endif
 }
 
-void AuraRenderer::RenderFrame(const AuraController& controller) {
+void AuraRenderer::RenderFrame(const AuraController& controller, const uint16_t* cameraRgb565) {
 #ifdef __3DS__
     C2D_TextBuf buf = static_cast<C2D_TextBuf>(_textBuf);
     C2D_Font font = static_cast<C2D_Font>(_sysFont);
@@ -666,12 +703,12 @@ void AuraRenderer::RenderFrame(const AuraController& controller) {
 
     C2D_TargetClear(static_cast<C3D_RenderTarget*>(_topLeft), C2D_Color32(16, 12, 24, 255));
     C2D_SceneBegin(static_cast<C3D_RenderTarget*>(_topLeft));
-    DrawTopScreenForEye(controller, controller.State().slider3d > 0.05f ? -1.0f : 0.0f, buf, font);
+    DrawTopScreenForEye(controller, controller.State().slider3d > 0.05f ? -1.0f : 0.0f, cameraRgb565, buf, font);
 
     if (controller.State().slider3d > 0.05f) {
         C2D_TargetClear(static_cast<C3D_RenderTarget*>(_topRight), C2D_Color32(16, 12, 24, 255));
         C2D_SceneBegin(static_cast<C3D_RenderTarget*>(_topRight));
-        DrawTopScreenForEye(controller, 1.0f, buf, font);
+        DrawTopScreenForEye(controller, 1.0f, cameraRgb565, buf, font);
     }
 
     C2D_TargetClear(static_cast<C3D_RenderTarget*>(_botTarget), C2D_Color32(16, 12, 24, 255));
@@ -681,6 +718,7 @@ void AuraRenderer::RenderFrame(const AuraController& controller) {
     C3D_FrameEnd(0);
 #else
     (void)controller;
+    (void)cameraRgb565;
 #endif
 }
 
@@ -758,15 +796,27 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
         } else {
             if (ty >= 44 && ty <= 70) { controller.ToggleDrawerDetails(); return; }
             if (ty >= 166 && ty <= 194) {
-                if (tx >= 52 && tx <= 166) controller.ShowToast("Saved metadata backup to /_aura/saves/");
-                else if (tx >= 178 && tx <= 292) controller.ShowToast("Open Library Manager for clean uninstall");
+                if (tx >= 52 && tx <= 166) {
+                    controller.State().requestBackupSave = true;
+                    return;
+                }
+                if (tx >= 178 && tx <= 292) {
+                    if (!controller.State().requestUninstallConfirm) {
+                        controller.State().requestUninstallConfirm = true;
+                        controller.ShowToast("Tap Confirm Delete to uninstall");
+                    } else {
+                        controller.State().requestUninstallConfirm = false;
+                        controller.State().requestUninstallSelected = true;
+                    }
+                    return;
+                }
             }
         }
     } else if (st.view == AppView::AuraInstaller) {
         if (ty <= 34) {
-            if (tx >= 12 && tx < 86) { controller.State().installerTab = InstallerTab::SdCia; return; }
+            if (tx >= 12 && tx < 86) { controller.State().installerTab = InstallerTab::SdCia; controller.State().requestStopQr = st.qrCameraActive; return; }
             if (tx >= 92 && tx < 166) { controller.State().installerTab = InstallerTab::QrUrl; return; }
-            if (tx >= 172 && tx < 246) { controller.State().installerTab = InstallerTab::MacPush; return; }
+            if (tx >= 172 && tx < 246) { controller.State().installerTab = InstallerTab::MacPush; controller.State().requestStopQr = st.qrCameraActive; return; }
             if (tx >= 260) { controller.GoBack(); return; }
         }
         if (st.installerTab == InstallerTab::SdCia) {
@@ -778,6 +828,12 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
                     if (tx >= 246 && tx <= 300) { controller.RequestInstallSelectedCia(true); return; }
                 }
             }
+        } else if (st.installerTab == InstallerTab::QrUrl) {
+            if (ty >= 130 && ty <= 168 && tx >= 54 && tx <= 266) {
+                if (st.qrCameraActive) controller.State().requestStopQr = true;
+                else controller.State().requestStartQr = true;
+                return;
+            }
         }
     } else if (st.view == AppView::LibraryManager) {
         if (ty <= 34) {
@@ -787,7 +843,10 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
             if (tx >= 184 && tx < 238) { controller.State().libraryTab = LibraryTab::Storage; return; }
             if (tx >= 248) { controller.State().showTechIds = !st.showTechIds; return; }
         }
-        if (ty >= 204) { controller.GoBack(); return; }
+        if (ty >= 204) {
+            controller.State().requestCleanTickets = true;
+            return;
+        }
     } else if (st.view == AppView::GiftUnwrap) {
         if (ty >= 88 && ty <= 140 && tx >= 48 && tx <= 272) { controller.TriggerGiftUnwrap(); return; }
         if (ty >= 194) { controller.GoBack(); return; }

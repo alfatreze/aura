@@ -1,6 +1,7 @@
 #include "aura3ds/cia_installer.hpp"
 #include "aura3ds/launcher.hpp"
 #include "aura3ds/net_receiver.hpp"
+#include "aura3ds/qr_scanner.hpp"
 #include "aura3ds/renderer.hpp"
 #include "aura3ds/state.hpp"
 #include "aura3ds/title_scanner.hpp"
@@ -70,6 +71,7 @@ int main(int, char**) {
     if (socOk && pushServer.Start(5000)) {
         controller.State().localIp = pushServer.LocalIpAddress();
     }
+    aura3ds::QrCameraScanner qrScanner;
 
     aura3ds::AuraRenderer renderer;
     if (!renderer.Init()) {
@@ -165,11 +167,76 @@ int main(int, char**) {
             }
         }
 
-        // Poll wireless .cia push from Aura Lens on Mac
-        std::string incomingCia;
-        if (pushServer.PollIncomingCia(incomingCia, controller.State().installProgress)) {
-            controller.State().pendingCiaInstallPath = incomingCia;
-            controller.State().deleteCiaAfterInstall = true;
+        // QR Camera scanner lifecycle + polling
+        if (controller.State().requestStartQr) {
+            controller.State().requestStartQr = false;
+            if (qrScanner.Start()) {
+                controller.State().qrCameraActive = true;
+                controller.ShowToast("QR camera ready");
+            } else {
+                controller.ShowToast("Camera init failed");
+            }
+        }
+        if (controller.State().requestStopQr) {
+            controller.State().requestStopQr = false;
+            qrScanner.Stop();
+            controller.State().qrCameraActive = false;
+        }
+        if (controller.State().qrCameraActive) {
+            std::string qrRaw;
+            if (qrScanner.PollFrame(qrRaw)) {
+                qrScanner.Stop();
+                controller.State().qrCameraActive = false;
+                auto urls = aura3ds::ParseQrInstallUrls(qrRaw);
+                if (!urls.empty()) {
+                    controller.State().pendingDownloadUrl = urls.front();
+                } else {
+                    controller.ShowToast("QR has no http(s) URL");
+                }
+            }
+        }
+
+        // Poll wireless framed Aura Push v1 packets from Aura Lens on Mac
+        aura3ds::ReceivedPush rxPush;
+        if (pushServer.PollIncomingPush(rxPush, controller.State().installProgress)) {
+            if (rxPush.kind == aura3ds::PushKind::Cia) {
+                controller.State().pendingCiaInstallPath = rxPush.savedPath;
+                controller.State().deleteCiaAfterInstall = rxPush.autoInstallDelete;
+            } else {
+                aura3ds::StorageSummary s2;
+                auto rescanned = aura3ds::ScanInstalledTitles(s2);
+                if (!rescanned.empty()) {
+                    controller.SetLibrary(std::move(rescanned));
+                    controller.State().storage = s2;
+                }
+                controller.ShowToast("Received " + rxPush.filename + " from Aura Lens");
+                controller.State().installProgress.active = false;
+                controller.State().installProgress.done = true;
+            }
+        }
+
+        // Remote QR URL download -> local .cia install
+        if (!controller.State().pendingDownloadUrl.empty()) {
+            std::string url = std::move(controller.State().pendingDownloadUrl);
+            controller.State().pendingDownloadUrl.clear();
+            std::string err;
+            const std::string dlPath = "sdmc:/cias/qr_download.cia";
+            bool ok = aura3ds::DownloadUrlToCia(
+                url,
+                dlPath,
+                [&](const aura3ds::InstallProgress& p) {
+                    controller.State().installProgress = p;
+                    renderer.RenderFrame(controller);
+                },
+                err);
+            if (ok) {
+                controller.State().pendingCiaInstallPath = dlPath;
+                controller.State().deleteCiaAfterInstall = true;
+            } else {
+                controller.State().installProgress.failed = true;
+                controller.State().installProgress.active = false;
+                controller.ShowToast(err.empty() ? "QR download failed" : err);
+            }
         }
 
         // Execute requested .cia installation
@@ -201,6 +268,47 @@ int main(int, char**) {
             }
         }
 
+        // Library & Drawer actions: Backup Save / Clean Unused Tickets / Uninstall
+        if (controller.State().requestBackupSave) {
+            controller.State().requestBackupSave = false;
+            if (const auto* sel = controller.SelectedTitle()) {
+                std::string outPath;
+                if (aura3ds::BackupSaveMetadata(*sel, outPath)) {
+                    controller.ShowToast("Saved backup metadata");
+                } else {
+                    controller.ShowToast("Save backup failed");
+                }
+            }
+        }
+        if (controller.State().requestCleanTickets) {
+            controller.State().requestCleanTickets = false;
+            std::string err;
+            uint32_t cleaned = aura3ds::CleanUnusedTickets(err);
+            aura3ds::StorageSummary s2;
+            auto rescanned = aura3ds::ScanInstalledTitles(s2);
+            if (!rescanned.empty()) {
+                controller.SetLibrary(std::move(rescanned));
+                controller.State().storage = s2;
+            }
+            controller.ShowToast("Cleaned " + std::to_string(cleaned) + " unused tickets");
+        }
+        if (controller.State().requestUninstallSelected) {
+            controller.State().requestUninstallSelected = false;
+            if (const auto* sel = controller.SelectedTitle()) {
+                std::string err;
+                if (aura3ds::DeleteUserTitle(sel->titleId, sel->mediaType, err)) {
+                    aura3ds::StorageSummary s2;
+                    auto rescanned = aura3ds::ScanInstalledTitles(s2);
+                    controller.SetLibrary(std::move(rescanned));
+                    controller.State().storage = s2;
+                    controller.OpenView(aura3ds::AppView::HomeGrid);
+                    controller.ShowToast("Title uninstalled");
+                } else {
+                    controller.ShowToast(err.empty() ? "Uninstall failed" : err);
+                }
+            }
+        }
+
         // Launch check
         if (controller.State().pendingLaunch.has_value()) {
             aura3ds::TitleEntry target = *controller.State().pendingLaunch;
@@ -214,9 +322,10 @@ int main(int, char**) {
         }
 
         controller.UpdateFrame(dt);
-        renderer.RenderFrame(controller);
+        renderer.RenderFrame(controller, controller.State().qrCameraActive ? qrScanner.FrameRgb565() : nullptr);
     }
 
+    qrScanner.Stop();
     aura3ds::SaveAuraSettings(controller.State().settings);
     aura3ds::SaveFavorites(controller.State().library);
     pushServer.Stop();

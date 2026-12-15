@@ -168,8 +168,12 @@ void AuraController::OpenView(AppView v) {
     if (_state.view == AppView::HomeGrid || _state.view == AppView::CoverFlow || _state.view == AppView::BannerList) {
         _state.returnView = _state.view;
     }
+    if (_state.qrCameraActive && v != AppView::AuraInstaller) {
+        _state.requestStopQr = true;
+    }
     _state.view = v;
     _state.drawerDetailsOpen = false;
+    _state.requestUninstallConfirm = false;
     if (v == AppView::GiftUnwrap) {
         _state.giftSeq.Reset();
     }
@@ -189,8 +193,13 @@ void AuraController::CycleMainLayout() {
 }
 
 void AuraController::GoBack() {
+    if (_state.qrCameraActive) {
+        _state.requestStopQr = true;
+        return;
+    }
     if (_state.view == AppView::GameDrawer && _state.drawerDetailsOpen) {
         _state.drawerDetailsOpen = false;
+        _state.requestUninstallConfirm = false;
         return;
     }
     if (_state.view != AppView::HomeGrid && _state.view != AppView::CoverFlow && _state.view != AppView::BannerList) {

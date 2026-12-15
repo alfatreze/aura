@@ -1,6 +1,9 @@
+#include "aura3ds/push_protocol.hpp"
+#include "aura3ds/qr_scanner.hpp"
 #include "aura3ds/state.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -136,6 +139,46 @@ void TestInstallerQueueSelection() {
     ++gPassed;
 }
 
+void TestPushProtocolAndQrUrlParsing() {
+    using namespace aura3ds;
+
+    // 1. Header encode/decode round-trip + CRC-32 validation
+    const char* sample = "AURA_3DS_PAYLOAD";
+    uint32_t crc = Crc32Compute(reinterpret_cast<const uint8_t*>(sample), std::strlen(sample));
+    PushHeader h{PushKind::Cia, kPushFlagAutoInstallDelete, 9, 1048576ULL, crc};
+    uint8_t wire[kPushHeaderSize]{};
+    CHECK(EncodePushHeader(h, wire));
+    CHECK(wire[0] == 'A' && wire[1] == 'U' && wire[2] == 'R' && wire[3] == 'A');
+
+    PushHeader decoded{};
+    CHECK(DecodePushHeader(wire, decoded));
+    CHECK(decoded.kind == PushKind::Cia);
+    CHECK(decoded.flags == kPushFlagAutoInstallDelete);
+    CHECK(decoded.nameLen == 9);
+    CHECK(decoded.payloadSize == 1048576ULL);
+    CHECK(decoded.crc32 == crc);
+
+    wire[0] = 'X';
+    CHECK(!DecodePushHeader(wire, decoded));
+
+    // 2. Sanitize & destination routing
+    std::string safe;
+    CHECK(SanitizePushFilename("Metroid.cia", safe) && safe == "Metroid.cia");
+    CHECK(!SanitizePushFilename("../evil.cia", safe));
+    CHECK(!SanitizePushFilename(".hidden", safe));
+    CHECK(ResolvePushDestination(PushKind::Cia, "Game.cia") == "sdmc:/cias/Game.cia");
+    CHECK(ResolvePushDestination(PushKind::NdsRom, "Chrono.nds") == "sdmc:/roms/nds/Chrono.nds");
+    CHECK(ResolvePushDestination(PushKind::ThemeJson, "cyber-berry.json") == "sdmc:/_aura/themes/cyber-berry/theme.json");
+    CHECK(ResolvePushDestination(PushKind::CoverBmp, "AENE.bmp") == "sdmc:/_aura/covers/nds/AENE.bmp");
+
+    // 3. QR URL list parsing
+    auto urls = ParseQrInstallUrls("https://example.org/app.cia\nnot-a-url\n  http://192.168.1.10/test.cia  \nftp://nope\n");
+    CHECK(urls.size() == 2);
+    CHECK(urls[0] == "https://example.org/app.cia");
+    CHECK(urls[1] == "http://192.168.1.10/test.cia");
+    ++gPassed;
+}
+
 }  // namespace
 
 int main() {
@@ -143,6 +186,7 @@ int main() {
     TestLayoutsDrawerTogglesAndNdsBootstrap();
     TestGiftUnwrapThemesAnd3DDepth();
     TestInstallerQueueSelection();
+    TestPushProtocolAndQrUrlParsing();
 
     std::printf("=== Aura 3DS Host Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;

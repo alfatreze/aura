@@ -15,7 +15,7 @@ public:
     void Shutdown();
 
     /// @brief Renders Top (left + optional stereoscopic right) and Bottom screens.
-    void RenderFrame(const AuraController& controller);
+    void RenderFrame(const AuraController& controller, const uint16_t* cameraRgb565 = nullptr);
 
     /// @brief Handles stylus tap/release on the 320x240 bottom screen with pixel-exact layout hitboxes.
     void HandleBottomTap(AuraController& controller, uint16_t tx, uint16_t ty);

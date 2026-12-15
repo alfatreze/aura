@@ -7,10 +7,14 @@ PORTLIBS	:= $(DEVKITPRO)/portlibs/3ds
 CTRULIB		:= $(DEVKITPRO)/libctru
 TOOLS_BIN	:= $(DEVKITPRO)/tools/bin
 ARM_BIN		:= $(DEVKITARM)/bin
+ECO_TOOLS	:= ../.toolchain
 
+CC			:= $(ARM_BIN)/arm-none-eabi-gcc
 CXX			:= $(ARM_BIN)/arm-none-eabi-g++
 SMDHTOOL	:= $(TOOLS_BIN)/smdhtool
 _3DSXTOOL	:= $(TOOLS_BIN)/3dsxtool
+BANNERTOOL	:= $(ECO_TOOLS)/bannertool
+MAKEROM		:= $(ECO_TOOLS)/makerom
 
 TARGET			:= Aura
 BUILD			:= build
@@ -18,20 +22,30 @@ APP_TITLE		:= Aura
 APP_DESCRIPTION	:= Unified 3DS & DS Aura Launcher + CIA Installer
 APP_AUTHOR		:= Abel Santos
 ICON			:= assets/icon.png
+BANNER_PNG		:= assets/banner.png
+BANNER_WAV		:= assets/banner.wav
+RSF				:= aura.rsf
 
 ARCH		:= -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
-INCLUDES	:= -Iinclude -I../aura-core/include -I$(PORTLIBS)/include -I$(CTRULIB)/include
-CXXFLAGS	:= -g -Wall -Wextra -Werror -O2 -mword-relocations -ffunction-sections $(ARCH) $(INCLUDES) -D__3DS__ -fno-rtti -fno-exceptions -std=gnu++20
+INCLUDES	:= -Iinclude -I../aura-core/include -Ithird_party/quirc -I$(PORTLIBS)/include -I$(CTRULIB)/include
+CFLAGS		:= -g -Wall -O2 -mword-relocations -ffunction-sections $(ARCH) $(INCLUDES) -D__3DS__
+CXXFLAGS	:= $(CFLAGS) -Wextra -Werror -fno-rtti -fno-exceptions -std=gnu++20
 LDFLAGS		:= -specs=3dsx.specs -g $(ARCH) -Wl,--gc-sections -L$(PORTLIBS)/lib -L$(CTRULIB)/lib
 LIBS		:= -lcitro2d -lcitro3d -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz -lpng -lctru -lm
 
-SRCS		:= $(wildcard source/*.cpp)
-OBJS		:= $(patsubst source/%.cpp,$(BUILD)/%.o,$(SRCS))
+CXX_SRCS	:= $(wildcard source/*.cpp)
+QUIRC_SRCS	:= $(wildcard third_party/quirc/*.c)
+OBJS		:= $(patsubst source/%.cpp,$(BUILD)/%.o,$(CXX_SRCS)) \
+			   $(patsubst third_party/quirc/%.c,$(BUILD)/quirc_%.o,$(QUIRC_SRCS))
 DEPS		:= $(OBJS:.o=.d)
 
-.PHONY: all clean
+.PHONY: all cia all-packages clean
 
 all: $(TARGET).3dsx
+
+cia: $(TARGET).cia
+
+all-packages: $(TARGET).3dsx $(TARGET).cia
 
 $(BUILD):
 	@mkdir -p $(BUILD)
@@ -39,6 +53,10 @@ $(BUILD):
 $(BUILD)/%.o: source/%.cpp | $(BUILD)
 	@echo "  CXX.3DS $<"
 	@$(CXX) -MMD -MP -MF $(BUILD)/$*.d $(CXXFLAGS) -c $< -o $@
+
+$(BUILD)/quirc_%.o: third_party/quirc/%.c | $(BUILD)
+	@echo "  CC.3DS  $<"
+	@$(CC) -MMD -MP -MF $(BUILD)/quirc_$*.d $(CFLAGS) -c $< -o $@
 
 $(TARGET).elf: $(OBJS)
 	@echo "  LD.3DS  $@"
@@ -52,7 +70,15 @@ $(TARGET).3dsx: $(TARGET).elf $(TARGET).smdh
 	@echo "  3DSX    $@"
 	@$(_3DSXTOOL) $(TARGET).elf $@ --smdh=$(TARGET).smdh
 
+$(BUILD)/banner.bin: $(BANNER_PNG) $(BANNER_WAV) | $(BUILD)
+	@echo "  BANNER  $@"
+	@$(BANNERTOOL) makebanner -i $(BANNER_PNG) -a $(BANNER_WAV) -o $@
+
+$(TARGET).cia: $(TARGET).elf $(TARGET).smdh $(BUILD)/banner.bin $(RSF)
+	@echo "  CIA     $@"
+	@$(MAKEROM) -f cia -o $@ -elf $(TARGET).elf -rsf $(RSF) -icon $(TARGET).smdh -banner $(BUILD)/banner.bin
+
 clean:
-	@rm -rf $(BUILD) $(TARGET).elf $(TARGET).smdh $(TARGET).3dsx
+	@rm -rf $(BUILD) $(TARGET).elf $(TARGET).smdh $(TARGET).3dsx $(TARGET).cia
 
 -include $(DEPS)

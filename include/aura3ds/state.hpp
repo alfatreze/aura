@@ -39,6 +39,15 @@ struct AuraAppState {
     std::string pendingCiaInstallPath;
     std::string pendingDownloadUrl;
 
+    // Interactive hardware / service action requests
+    bool requestStartQr = false;
+    bool requestStopQr = false;
+    bool qrCameraActive = false;
+    bool requestCleanTickets = false;
+    bool requestBackupSave = false;
+    bool requestUninstallConfirm = false;
+    bool requestUninstallSelected = false;
+
     StorageSummary storage;
     std::string toastText;
     int toastFrames = 0;

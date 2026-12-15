@@ -1,0 +1,14 @@
+Aura
+Copyright 2026 Abel Santos <alfatreze@gmail.com>
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Third-Party Components & Licenses:
+- aura-core — Apache License, Version 2.0
+- quirc (Daniel Beer) — ISC License (third_party/quirc/LICENSE)
+- libctru / citro2d / citro3d — zlib License
+- libcurl / mbedTLS / zlib / libpng — MIT / Apache-2.0 / zlib Licenses
