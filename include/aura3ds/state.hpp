@@ -205,7 +205,11 @@ public:
     aura::Rgb8 EffectiveAccentInk() const;
     bool IsLightTheme() const;
 
-    static std::string BuildNdsBootstrapIni(const TitleEntry& entry, bool widescreen);
+    static std::string BuildNdsBootstrapIni(
+        const TitleEntry& entry,
+        bool widescreen,
+        bool isOwner = true,
+        const std::string& uid8 = "owner001");
     static std::string FormatBytesHuman(uint64_t bytes);
     static std::string FormatPlayHours(uint32_t minutes);
 

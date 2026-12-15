@@ -1,4 +1,6 @@
 #include "aura3ds/save_manager.hpp"
+#include "aura/aura_atomic_fs.h"
+#include "aura/aura_resolve_save.h"
 #include "aura3ds/logger.hpp"
 
 #include <algorithm>
@@ -173,8 +175,7 @@ bool CopyArchiveDirToSd(FS_Archive arch, const std::string& archRelDir, const st
                     std::remove(partFile.c_str());
                     break;
                 }
-                std::remove(childSd.c_str());
-                if (std::rename(partFile.c_str(), childSd.c_str()) != 0) {
+                if (!aura_atomic_replace_file(partFile.c_str(), childSd.c_str())) {
                     std::remove(partFile.c_str());
                     outError = "Failed finalizing save file";
                     ok = false;
@@ -267,39 +268,12 @@ bool RestoreSdDirToArchive(FS_Archive arch, const std::string& sdSrcDir, const s
 }
 
 bool CopyRawFile(const std::string& srcPath, const std::string& dstPath, std::string& outError) {
-    FILE* in = std::fopen(srcPath.c_str(), "rb");
-    if (!in) {
+    if (!aura_fs_file_exists(srcPath.c_str())) {
         outError = "Source save file not found";
         return false;
     }
-    std::string part = dstPath + ".part";
-    FILE* out = std::fopen(part.c_str(), "wb");
-    if (!out) {
-        std::fclose(in);
-        outError = "Cannot open destination save file";
-        return false;
-    }
-    u8 buf[16384];
-    bool ok = true;
-    while (true) {
-        size_t n = std::fread(buf, 1, sizeof(buf), in);
-        if (n == 0) break;
-        if (std::fwrite(buf, 1, n, out) != n) {
-            ok = false;
-            break;
-        }
-    }
-    std::fclose(in);
-    std::fclose(out);
-    if (!ok) {
-        std::remove(part.c_str());
-        outError = "Write error copying save file";
-        return false;
-    }
-    std::remove(dstPath.c_str());
-    if (std::rename(part.c_str(), dstPath.c_str()) != 0) {
-        std::remove(part.c_str());
-        outError = "Rename failed committing save file";
+    if (!aura_atomic_copy_file(srcPath.c_str(), dstPath.c_str())) {
+        outError = "Atomic copy failed committing save file";
         return false;
     }
     return true;
@@ -414,10 +388,13 @@ bool BackupTitleSaveAndExtData(
             outError = "Missing .nds ROM path";
             return false;
         }
-        std::string savPath = "sdmc:" + entry.ndsPath;
-        size_t dot = savPath.find_last_of('.');
-        if (dot != std::string::npos) savPath = savPath.substr(0, dot);
-        savPath += ".sav";
+        char resolvedSav[192]{};
+        if (!aura_resolve_effective_ds_sav_path(
+                true, "owner001", entry.productCode.c_str(), entry.ndsPath.c_str(), resolvedSav, sizeof(resolvedSav))) {
+            outError = "Failed resolving DS save path";
+            return false;
+        }
+        std::string savPath = std::string("sdmc:") + resolvedSav;
 
         struct stat st{};
         if (stat(savPath.c_str(), &st) != 0) {
@@ -532,10 +509,13 @@ bool RestoreTitleSaveWithSafetyBackup(
     }
 
     if (entry.platform == PlatformKind::NdsSd) {
-        std::string savPath = "sdmc:" + entry.ndsPath;
-        size_t dot = savPath.find_last_of('.');
-        if (dot != std::string::npos) savPath = savPath.substr(0, dot);
-        savPath += ".sav";
+        char resolvedSav[192]{};
+        if (!aura_resolve_effective_ds_sav_path(
+                true, "owner001", entry.productCode.c_str(), entry.ndsPath.c_str(), resolvedSav, sizeof(resolvedSav))) {
+            outError = "Failed resolving DS save path";
+            return false;
+        }
+        std::string savPath = std::string("sdmc:") + resolvedSav;
         return CopyRawFile(preview.sourceDir + "/game.sav", savPath, outError);
     }
 

@@ -87,9 +87,13 @@ void TestLayoutsDrawerTogglesAndNdsBootstrap() {
     CHECK(nextSlot == 2);
     bool wide = ctrl.TogglePatchOrWide();
     std::string ini = AuraController::BuildNdsBootstrapIni(*ctrl.SelectedTitle(), wide);
-    CHECK(ini.find("NDS_PATH = ") != std::string::npos);
-    CHECK(ini.find("SAVE_PATH = /_aura/saves/") != std::string::npos);
-    CHECK(ini.find(".slot2.sav") != std::string::npos);
+    CHECK(ini.find("NDS_PATH = sd:") != std::string::npos);
+    CHECK(ini.find("SAV_PATH = sd:") != std::string::npos);
+    CHECK(ini.find("SAVE_PATH") == std::string::npos);
+    CHECK(ini.find(".sav") != std::string::npos);
+
+    std::string iniP2 = AuraController::BuildNdsBootstrapIni(*ctrl.SelectedTitle(), false, false, "alice002");
+    CHECK(iniP2.find("SAV_PATH = sd:/_aura/p/alice002/nds/") != std::string::npos);
 
     ctrl.ToggleDrawerDetails();
     CHECK(ctrl.State().drawerDetailsOpen);

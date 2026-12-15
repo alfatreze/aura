@@ -1,4 +1,6 @@
 #include "aura3ds/state.hpp"
+#include "aura/aura_atomic_fs.h"
+#include "aura/aura_resolve_save.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -669,8 +671,7 @@ bool AuraController::SaveNotesToSd() const {
         }
     }
     std::fclose(f);
-    std::remove(dest);
-    if (std::rename(part, dest) != 0) {
+    if (!aura_atomic_replace_file(part, dest)) {
         std::remove(part);
         return false;
     }
@@ -797,15 +798,43 @@ aura::Rgb8 AuraController::EffectiveAccentInk() const {
     return aura::ContrastAccentInk(_state.theme.primaryColor, IsLightTheme());
 }
 
-std::string AuraController::BuildNdsBootstrapIni(const TitleEntry& entry, bool widescreen) {
-    std::string cleanName = entry.name;
-    for (char& c : cleanName) {
-        if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?') c = '_';
+std::string AuraController::BuildNdsBootstrapIni(
+    const TitleEntry& entry,
+    bool widescreen,
+    bool isOwner,
+    const std::string& uid8) {
+
+    const char* rawRel = aura_strip_drive_prefix(entry.ndsPath.c_str());
+    std::string ndsRel = (rawRel && rawRel[0]) ? rawRel : "/roms/nds/game.nds";
+    if (ndsRel.front() != '/') ndsRel.insert(ndsRel.begin(), '/');
+    for (char& c : ndsRel) {
+        if (c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+            c = '_';
+        }
     }
+
+    char resolvedSav[192]{};
+    if (!aura_resolve_effective_ds_sav_path(
+            isOwner,
+            uid8.c_str(),
+            entry.productCode.c_str(),
+            ndsRel.c_str(),
+            resolvedSav,
+            sizeof(resolvedSav))) {
+        std::snprintf(resolvedSav, sizeof(resolvedSav), "/_aura/saves/fallback.sav");
+    }
+
+    std::string cleanSav(resolvedSav);
+    for (char& c : cleanSav) {
+        if (c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+            c = '_';
+        }
+    }
+
     std::ostringstream oss;
     oss << "[NDS-BOOTSTRAP]\n"
-        << "NDS_PATH = " << entry.ndsPath << "\n"
-        << "SAVE_PATH = /_aura/saves/" << cleanName << ".slot" << static_cast<int>(entry.saveSlot) << ".sav\n"
+        << "NDS_PATH = sd:" << ndsRel << "\n"
+        << "SAV_PATH = sd:" << cleanSav << "\n"
         << "LANGUAGE = -1\n"
         << "DSI_MODE = 0\n"
         << "BOOST_CPU = 1\n"

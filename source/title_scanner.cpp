@@ -1,5 +1,6 @@
 #include "aura3ds/title_scanner.hpp"
 #include "aura3ds/icon_cache.hpp"
+#include "aura/aura_atomic_fs.h"
 #include "aura/metadata.hpp"
 #include "aura/nds_banner.hpp"
 
@@ -490,8 +491,7 @@ void SaveAuraSettings(const aura::AuraSettings& settings) {
         clean.bgmEnabled ? "true" : "false",
         clean.backdropFxId.c_str());
     std::fclose(f);
-    std::remove(dest);
-    if (std::rename(part, dest) != 0) {
+    if (!aura_atomic_replace_file(part, dest)) {
         std::remove(part);
     }
 }
@@ -610,8 +610,7 @@ bool SaveBacklogRibbons(const std::vector<TitleEntry>& titles, const char* path)
     }
     std::fprintf(f, "\n  ]\n}\n");
     std::fclose(f);
-    std::remove(path);
-    if (std::rename(part.c_str(), path) != 0) {
+    if (!aura_atomic_replace_file(part.c_str(), path)) {
         std::remove(part.c_str());
         return false;
     }
@@ -758,8 +757,7 @@ bool SaveCustomShelves(const std::vector<aura::CustomShelf>& shelves, const char
     }
     std::fprintf(f, "  ]\n}\n");
     std::fclose(f);
-    std::remove(path);
-    if (std::rename(part.c_str(), path) != 0) {
+    if (!aura_atomic_replace_file(part.c_str(), path)) {
         std::remove(part.c_str());
         return false;
     }
@@ -844,12 +842,7 @@ bool SaveLibraryIndex(const std::string& path, uint32_t signature, const std::ve
     }
 
     std::fclose(f);
-    if (!ok) {
-        std::remove(part.c_str());
-        return false;
-    }
-    std::remove(path.c_str());
-    if (std::rename(part.c_str(), path.c_str()) != 0) {
+    if (!ok || !aura_atomic_replace_file(part.c_str(), path.c_str())) {
         std::remove(part.c_str());
         return false;
     }

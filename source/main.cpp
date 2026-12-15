@@ -1,4 +1,5 @@
 #include "aura3ds/audio_engine.hpp"
+#include "aura/aura_atomic_fs.h"
 #include "aura3ds/cia_installer.hpp"
 #include "aura3ds/launcher.hpp"
 #include "aura3ds/logger.hpp"
@@ -122,6 +123,18 @@ int main(int, char**) {
         std::string("Boot: ") + (isNew3ds ? "N3DS 804MHz" : "O3DS") +
             (controller.State().hasHbldr ? " + hb:ldr" : ""));
     aura3ds::LoadAuraSettings(controller.State().settings);
+    // [N8] Recover any interrupted atomic writes and restore /_nds/nds-bootstrap.ini if backed up by twl-bridge.
+    aura_recover_atomic_file("sdmc:/_aura/settings.json");
+    aura_recover_atomic_file("sdmc:/_aura/shelves.json");
+    aura_recover_atomic_file("sdmc:/_aura/backlog.json");
+    aura_recover_atomic_file("sdmc:/_nds/nds-bootstrap.ini");
+    if (!aura_fs_file_exists("sdmc:/_aura/nds-bootstrap.ini") &&
+        aura_fs_file_exists("sdmc:/_aura/backups/nds-bootstrap.ini.bak")) {
+        if (aura_atomic_copy_file("sdmc:/_aura/backups/nds-bootstrap.ini.bak", "sdmc:/_nds/nds-bootstrap.ini")) {
+            std::remove("sdmc:/_aura/backups/nds-bootstrap.ini.bak");
+            aura3ds::AuraLog(aura3ds::LogLevel::Info, "Restored /_nds/nds-bootstrap.ini backup on boot");
+        }
+    }
     controller.SetBackdropEffects(aura3ds::ScanBackdropEffects("romfs:/effects", "sdmc:/_aura/effects"));
     if (auto th = aura::FindCanonicalTheme(controller.State().settings.themeId)) {
         controller.State().theme = *th;

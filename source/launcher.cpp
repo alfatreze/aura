@@ -1,4 +1,5 @@
 #include "aura3ds/launcher.hpp"
+#include "aura/aura_atomic_fs.h"
 #include "aura3ds/logger.hpp"
 #include "aura3ds/state.hpp"
 
@@ -82,26 +83,11 @@ bool PrepareLaunchTitle(const TitleEntry& entry, std::string& outError) {
         mkdir("sdmc:/_aura", 0777);
         mkdir("sdmc:/_aura/saves", 0777);
 
-        // Never clobber global /_nds/nds-bootstrap.ini; stage Aura's own isolated profile.
+        // Never clobber global /_nds/nds-bootstrap.ini; atomically stage Aura's isolated ini.
         std::string ini = AuraController::BuildNdsBootstrapIni(entry, entry.lumaPatchOrWide);
-        const char* partPath = "sdmc:/_aura/nds-bootstrap.ini.part";
         const char* destPath = "sdmc:/_aura/nds-bootstrap.ini";
-        FILE* f = std::fopen(partPath, "wb");
-        if (!f) {
-            outError = "Could not write /_aura/nds-bootstrap.ini";
-            return false;
-        }
-        size_t wrote = std::fwrite(ini.data(), 1, ini.size(), f);
-        std::fclose(f);
-        if (wrote != ini.size()) {
-            std::remove(partPath);
-            outError = "Failed writing /_aura/nds-bootstrap.ini";
-            return false;
-        }
-        std::remove(destPath);
-        if (std::rename(partPath, destPath) != 0) {
-            std::remove(partPath);
-            outError = "Failed committing /_aura/nds-bootstrap.ini";
+        if (!aura_atomic_write_bytes(destPath, ini.data(), ini.size())) {
+            outError = "Failed atomically writing /_aura/nds-bootstrap.ini";
             return false;
         }
 
