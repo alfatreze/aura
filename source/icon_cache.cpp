@@ -45,7 +45,6 @@ aura::Rgb8 ExtractDominantAccentFromRgb565(const uint16_t* pixels, size_t count)
         static_cast<uint8_t>(sumR / weightSum),
         static_cast<uint8_t>(sumG / weightSum),
         static_cast<uint8_t>(sumB / weightSum));
-    // Ensure a luminous jewel-like glow without washing out hue.
     if (aura::RelativeLuminance(avg) < 0.22) {
         avg = aura::MixColor(avg, aura::Rgb8(255, 255, 255), 0.25f);
     }
@@ -53,24 +52,41 @@ aura::Rgb8 ExtractDominantAccentFromRgb565(const uint16_t* pixels, size_t count)
 }
 
 #ifdef __3DS__
+void GpuIconCache::SetMaxEntries(size_t maxEntries) {
+    _maxEntries = std::max<size_t>(16, maxEntries);
+    EvictLruIfNeeded(_maxEntries);
+}
+
+void GpuIconCache::EvictLruIfNeeded(size_t targetMax) {
+    while (_entries.size() > targetMax) {
+        auto lruIt = std::min_element(
+            _entries.begin(),
+            _entries.end(),
+            [](const Entry& a, const Entry& b) { return a.lastUsedTick < b.lastUsedTick; });
+        if (lruIt == _entries.end()) break;
+        if (lruIt->valid) C3D_TexDelete(&lruIt->tex);
+        _entries.erase(lruIt);
+    }
+}
+
 bool GpuIconCache::GetOrUpload(uint64_t titleId, const std::vector<uint8_t>& smdhTiled48, C2D_Image& outImg) {
     if (smdhTiled48.size() < 48 * 48 * 2) return false;
 
+    ++_useCounter;
     for (auto& e : _entries) {
         if (e.valid && e.titleId == titleId) {
+            e.lastUsedTick = _useCounter;
             outImg.tex = &e.tex;
             outImg.subtex = &e.subtex;
             return true;
         }
     }
 
-    if (_entries.size() >= kMaxCachedIcons) {
-        if (_entries.front().valid) C3D_TexDelete(&_entries.front().tex);
-        _entries.erase(_entries.begin());
-    }
+    EvictLruIfNeeded(_maxEntries > 0 ? _maxEntries - 1 : 0);
 
     Entry entry;
     entry.titleId = titleId;
+    entry.lastUsedTick = _useCounter;
     if (!C3D_TexInit(&entry.tex, 64, 64, GPU_RGB565)) {
         return false;
     }

@@ -3,12 +3,18 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace aura3ds {
 
-/// @brief Splits a decoded QR payload into valid HTTP/HTTPS install URLs.
-std::vector<std::string> ParseQrInstallUrls(std::string_view payload);
+struct QrInstallRequest {
+    std::string url;
+    std::string expectedSha256Hex;
+    std::string displayHost;
+    std::string filename;
+};
+
+/// @brief Parses a decoded QR payload into an HTTPS URL with an explicit 64-hex SHA-256 pin.
+bool ParseQrInstallRequest(std::string_view payload, QrInstallRequest& outReq, std::string& outRejectReason);
 
 /// @brief Non-blocking 3DS outer camera QR scanner powered by CAMU + quirc.
 class QrCameraScanner {

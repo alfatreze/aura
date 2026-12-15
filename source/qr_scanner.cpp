@@ -1,5 +1,7 @@
 #include "aura3ds/qr_scanner.hpp"
+#include "aura3ds/push_protocol.hpp"
 
+#include <array>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
@@ -12,34 +14,155 @@ extern "C" {
 #endif
 
 namespace aura3ds {
+namespace {
 
-std::vector<std::string> ParseQrInstallUrls(std::string_view payload) {
-    std::vector<std::string> urls;
-    size_t pos = 0;
-    while (pos < payload.size()) {
-        size_t end = payload.find_first_of("\r\n", pos);
-        if (end == std::string_view::npos) end = payload.size();
+bool StartsWithCaseInsensitive(std::string_view sv, std::string_view prefix) {
+    if (sv.size() < prefix.size()) return false;
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(sv[i])) !=
+            std::tolower(static_cast<unsigned char>(prefix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
 
-        std::string_view line = payload.substr(pos, end - pos);
-        while (!line.empty() && std::isspace(static_cast<unsigned char>(line.front()))) line.remove_prefix(1);
-        while (!line.empty() && std::isspace(static_cast<unsigned char>(line.back()))) line.remove_suffix(1);
+std::string_view TrimAscii(std::string_view sv) {
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
+    return sv;
+}
 
-        auto startsWithCI = [](std::string_view sv, std::string_view prefix) {
-            if (sv.size() < prefix.size()) return false;
-            for (size_t i = 0; i < prefix.size(); ++i) {
-                if (std::tolower(static_cast<unsigned char>(sv[i])) != std::tolower(static_cast<unsigned char>(prefix[i]))) {
-                    return false;
+std::string ExtractJsonField(std::string_view json, std::string_view key) {
+    std::string needle = "\"" + std::string(key) + "\"";
+    size_t pos = json.find(needle);
+    if (pos == std::string_view::npos) return {};
+    size_t colon = json.find(':', pos + needle.size());
+    if (colon == std::string_view::npos) return {};
+    size_t q1 = json.find('"', colon + 1);
+    if (q1 == std::string_view::npos) return {};
+    size_t q2 = json.find('"', q1 + 1);
+    if (q2 == std::string_view::npos) return {};
+    return std::string(json.substr(q1 + 1, q2 - q1 - 1));
+}
+
+std::string ExtractHostFromHttpsUrl(std::string_view url) {
+    size_t start = 8;  // strlen("https://")
+    size_t end = url.find_first_of("/:?#", start);
+    if (end == std::string_view::npos) end = url.size();
+    return std::string(url.substr(start, end - start));
+}
+
+std::string ExtractFilenameFromUrl(std::string_view url) {
+    size_t q = url.find_first_of("?#");
+    std::string_view clean = (q == std::string_view::npos) ? url : url.substr(0, q);
+    size_t slash = clean.find_last_of('/');
+    if (slash == std::string_view::npos || slash + 1 >= clean.size()) {
+        return "qr_install.cia";
+    }
+    std::string_view tail = clean.substr(slash + 1);
+    std::string safe;
+    if (!SanitizePushFilename(tail, safe)) {
+        return "qr_install.cia";
+    }
+    return safe;
+}
+
+bool TryExtractSha256Token(std::string_view text, std::string& outHex) {
+    auto tryPos = [&](size_t pos) -> bool {
+        if (pos == std::string_view::npos || pos + 64 > text.size()) return false;
+        std::string_view cand = text.substr(pos, 64);
+        std::array<uint8_t, 32> parsed{};
+        if (!ParseHexSha256(cand, parsed)) return false;
+        outHex = Sha256ToHex(parsed);
+        return true;
+    };
+
+    const char* prefixes[] = {"sha256=", "sha256:", "SHA256=", "SHA256:"};
+    for (const char* pfx : prefixes) {
+        size_t pos = text.find(pfx);
+        if (pos != std::string_view::npos && tryPos(pos + std::strlen(pfx))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+bool ParseQrInstallRequest(std::string_view payload, QrInstallRequest& outReq, std::string& outRejectReason) {
+    outReq = QrInstallRequest{};
+    std::string_view trimmed = TrimAscii(payload);
+    if (trimmed.empty()) {
+        outRejectReason = "QR payload is empty";
+        return false;
+    }
+
+    std::string rawUrl;
+    std::string shaHex;
+
+    if (trimmed.front() == '{') {
+        rawUrl = ExtractJsonField(trimmed, "url");
+        std::string jsha = ExtractJsonField(trimmed, "sha256");
+        std::array<uint8_t, 32> parsed{};
+        if (ParseHexSha256(jsha, parsed)) {
+            shaHex = Sha256ToHex(parsed);
+        }
+    } else {
+        size_t pos = 0;
+        while (pos < trimmed.size()) {
+            size_t end = trimmed.find_first_of("\r\n", pos);
+            if (end == std::string_view::npos) end = trimmed.size();
+            std::string_view line = TrimAscii(trimmed.substr(pos, end - pos));
+            if (rawUrl.empty() &&
+                (StartsWithCaseInsensitive(line, "https://") || StartsWithCaseInsensitive(line, "http://"))) {
+                rawUrl = std::string(line);
+                TryExtractSha256Token(line, shaHex);
+            } else if (shaHex.empty()) {
+                TryExtractSha256Token(line, shaHex);
+                std::array<uint8_t, 32> parsed{};
+                if (shaHex.empty() && ParseHexSha256(line, parsed)) {
+                    shaHex = Sha256ToHex(parsed);
                 }
             }
-            return true;
-        };
-
-        if (startsWithCI(line, "http://") || startsWithCI(line, "https://")) {
-            urls.emplace_back(line);
+            pos = end + 1;
         }
-        pos = end + 1;
     }
-    return urls;
+
+    if (rawUrl.empty()) {
+        outRejectReason = "QR has no URL";
+        return false;
+    }
+    if (StartsWithCaseInsensitive(rawUrl, "http://")) {
+        outRejectReason = "Insecure HTTP blocked (HTTPS + SHA-256 required)";
+        return false;
+    }
+    if (!StartsWithCaseInsensitive(rawUrl, "https://")) {
+        outRejectReason = "QR URL must use https://";
+        return false;
+    }
+    if (shaHex.empty()) {
+        outRejectReason = "Unpinned QR URL blocked (SHA-256 required)";
+        return false;
+    }
+
+    // Canonicalize scheme to lowercase https:// and strip #fragment before curl fetch.
+    std::string cleanUrl = "https://" + rawUrl.substr(8);
+    size_t frag = cleanUrl.find('#');
+    if (frag != std::string::npos) {
+        cleanUrl = cleanUrl.substr(0, frag);
+    }
+
+    outReq.displayHost = ExtractHostFromHttpsUrl(cleanUrl);
+    if (outReq.displayHost.empty()) {
+        outRejectReason = "Malformed HTTPS host in QR URL";
+        return false;
+    }
+    outReq.filename = ExtractFilenameFromUrl(cleanUrl);
+    outReq.url = std::move(cleanUrl);
+    outReq.expectedSha256Hex = std::move(shaHex);
+    outRejectReason.clear();
+    return true;
 }
 
 QrCameraScanner::~QrCameraScanner() {

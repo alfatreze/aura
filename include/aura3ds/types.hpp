@@ -54,6 +54,25 @@ struct CiaFileEntry {
     uint64_t sizeBytes = 0;
 };
 
+/// @brief Dynamic performance/memory profile scaled at runtime via APT_CheckNew3DS().
+struct HardwareProfile {
+    bool isNew3ds = false;
+    size_t iconCacheBudget = 40;
+    uint8_t maxPetals = 3;
+    uint8_t glowRings = 3;
+    uint32_t socRecvBufBytes = 128 * 1024;
+
+    static constexpr HardwareProfile ForHardware(bool isNew3dsModel) {
+        HardwareProfile p;
+        p.isNew3ds = isNew3dsModel;
+        p.iconCacheBudget = isNew3dsModel ? 128 : 40;
+        p.maxPetals = isNew3dsModel ? 8 : 3;
+        p.glowRings = isNew3dsModel ? 5 : 3;
+        p.socRecvBufBytes = isNew3dsModel ? (256 * 1024) : (128 * 1024);
+        return p;
+    }
+};
+
 enum class AppView : uint8_t {
     HomeGrid = 0,
     CoverFlow,

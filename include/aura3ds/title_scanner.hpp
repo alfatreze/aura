@@ -3,10 +3,20 @@
 #include "aura/metadata.hpp"
 #include "aura3ds/types.hpp"
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
 namespace aura3ds {
+
+/// @brief Computes a fast boot signature (AM SD title count + .nds count) to validate cached index.
+uint32_t ComputeQuickLibrarySignature();
+
+/// @brief Atomically writes a binary library + SMDH cache (.part -> rename) for fast warm boots.
+bool SaveLibraryIndex(const std::string& path, uint32_t signature, const std::vector<TitleEntry>& titles);
+
+/// @brief Loads cached binary library index when magic, version, and signature match cleanly.
+bool LoadLibraryIndex(const std::string& path, uint32_t expectedSignature, std::vector<TitleEntry>& outTitles);
 
 /// @brief Scans installed 3DS titles (AM), Game Card slot, SD .nds ROMs, and /_aura settings.
 std::vector<TitleEntry> ScanInstalledTitles(StorageSummary& outStorage);

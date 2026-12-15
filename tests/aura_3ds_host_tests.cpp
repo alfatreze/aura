@@ -1,11 +1,15 @@
+#include "aura3ds/cia_installer.hpp"
 #include "aura3ds/icon_cache.hpp"
 #include "aura3ds/push_protocol.hpp"
 #include "aura3ds/qr_scanner.hpp"
 #include "aura3ds/state.hpp"
+#include "aura3ds/title_scanner.hpp"
 
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -140,43 +144,203 @@ void TestInstallerQueueSelection() {
     ++gPassed;
 }
 
-void TestPushProtocolAndQrUrlParsing() {
+void TestPushV2SecurityAndFuzzing() {
     using namespace aura3ds;
 
-    // 1. Header encode/decode round-trip + CRC-32 validation
-    const char* sample = "AURA_3DS_PAYLOAD";
-    uint32_t crc = Crc32Compute(reinterpret_cast<const uint8_t*>(sample), std::strlen(sample));
-    PushHeader h{PushKind::Cia, kPushFlagAutoInstallDelete, 9, 1048576ULL, crc};
-    uint8_t wire[kPushHeaderSize]{};
-    CHECK(EncodePushHeader(h, wire));
+    // 1. Known FIPS 180-4 SHA-256("abc") test vector & constant-time compare
+    auto abcHash = Sha256Compute("abc", 3);
+    CHECK(Sha256ToHex(abcHash) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    CHECK(ConstantTimeEquals(abcHash.data(), abcHash.data(), 32));
+    auto flipped = abcHash;
+    flipped[31] ^= 1u;
+    CHECK(!ConstantTimeEquals(abcHash.data(), flipped.data(), 32));
+
+    // 2. Push v2 header encode / decode / HMAC verification + v1 & >4 GiB rejection
+    const std::string fname = "Metroid.cia";
+    const std::string code = "482910";
+    PushV2Header h{};
+    h.kind = PushKind::Cia;
+    h.nameLen = static_cast<uint16_t>(fname.size());
+    h.payloadSize = kPushMaxPayloadBytes;  // exact 4 GiB - 1 allowed
+    h.titleId = 0x00040000001BFB00ULL;
+    h.nonce = {1, 2, 3, 4, 5, 6, 7, 8};
+    h.payloadSha256 = abcHash;
+
+    uint8_t wire[kPushV2HeaderSize]{};
+    CHECK(EncodePushV2Header(h, fname, code, wire));
     CHECK(wire[0] == 'A' && wire[1] == 'U' && wire[2] == 'R' && wire[3] == 'A');
+    CHECK(wire[4] == kPushProtocolVersion);
 
-    PushHeader decoded{};
-    CHECK(DecodePushHeader(wire, decoded));
-    CHECK(decoded.kind == PushKind::Cia);
-    CHECK(decoded.flags == kPushFlagAutoInstallDelete);
-    CHECK(decoded.nameLen == 9);
-    CHECK(decoded.payloadSize == 1048576ULL);
-    CHECK(decoded.crc32 == crc);
+    PushV2Header decoded{};
+    CHECK(DecodePushV2Header(wire, decoded));
+    CHECK(decoded.titleId == 0x00040000001BFB00ULL);
+    CHECK(decoded.payloadSize == kPushMaxPayloadBytes);
+    CHECK(VerifyPushV2Hmac(wire, fname, code));
+    CHECK(!VerifyPushV2Hmac(wire, fname, "000000"));       // wrong pairing code
+    CHECK(!VerifyPushV2Hmac(wire, "Other.cia", code));    // swapped filename
 
-    wire[0] = 'X';
-    CHECK(!DecodePushHeader(wire, decoded));
+    // Retire Push v1 explicitly
+    wire[4] = 1;
+    CHECK(!DecodePushV2Header(wire, decoded));
+    wire[4] = 2;
+    wire[70] ^= 0x80u;  // tamper HMAC byte
+    CHECK(!VerifyPushV2Hmac(wire, fname, code));
 
-    // 2. Sanitize & destination routing
+    // Zero or 4 GiB payload rejected
+    h.payloadSize = 0;
+    CHECK(!EncodePushV2Header(h, fname, code, wire));
+    h.payloadSize = kPushMaxPayloadBytes + 1ULL;
+    CHECK(!EncodePushV2Header(h, fname, code, wire));
+
+    // 3. Discovery formatting does not contain pairing code
+    std::string reply = FormatDiscoveryReply("192.168.1.42", 5000, "New 3DS");
+    CHECK(reply == "AURA2|192.168.1.42|5000|New 3DS");
+    CHECK(reply.find(code) == std::string::npos);
+
+    // 4. Adversarial filenames & .part non-overwrite contract
     std::string safe;
     CHECK(SanitizePushFilename("Metroid.cia", safe) && safe == "Metroid.cia");
     CHECK(!SanitizePushFilename("../evil.cia", safe));
+    CHECK(!SanitizePushFilename("..\\evil.cia", safe));
     CHECK(!SanitizePushFilename(".hidden", safe));
+    CHECK(!SanitizePushFilename("CON.cia", safe));
+    CHECK(!SanitizePushFilename("lpt3.nds", safe));
+    CHECK(!SanitizePushFilename("trailing.", safe));
+    CHECK(!SanitizePushFilename("trailing ", safe));
+    CHECK(!SanitizePushFilename(std::string(129, 'A'), safe));
     CHECK(ResolvePushDestination(PushKind::Cia, "Game.cia") == "sdmc:/cias/Game.cia");
     CHECK(ResolvePushDestination(PushKind::NdsRom, "Chrono.nds") == "sdmc:/roms/nds/Chrono.nds");
     CHECK(ResolvePushDestination(PushKind::ThemeJson, "cyber-berry.json") == "sdmc:/_aura/themes/cyber-berry/theme.json");
     CHECK(ResolvePushDestination(PushKind::CoverBmp, "AENE.bmp") == "sdmc:/_aura/covers/nds/AENE.bmp");
 
-    // 3. QR URL list parsing
-    auto urls = ParseQrInstallUrls("https://example.org/app.cia\nnot-a-url\n  http://192.168.1.10/test.cia  \nftp://nope\n");
-    CHECK(urls.size() == 2);
-    CHECK(urls[0] == "https://example.org/app.cia");
-    CHECK(urls[1] == "http://192.168.1.10/test.cia");
+    std::string partPath = "/tmp/aura_test_part_" + std::to_string(static_cast<unsigned>(getpid())) + ".part";
+    std::string destPath = "/tmp/aura_test_dest_" + std::to_string(static_cast<unsigned>(getpid())) + ".cia";
+    std::remove(partPath.c_str());
+    std::remove(destPath.c_str());
+    FILE* f1 = std::fopen(destPath.c_str(), "wb");
+    if (f1) { std::fwrite("EXIST", 1, 5, f1); std::fclose(f1); }
+    FILE* f2 = std::fopen(partPath.c_str(), "wb");
+    if (f2) { std::fwrite("NEW", 1, 3, f2); std::fclose(f2); }
+    std::string commitErr;
+    CHECK(!SafeCommitPartFile(partPath, destPath, commitErr));  // MUST refuse overwrite!
+    std::remove(partPath.c_str());
+    std::remove(destPath.c_str());
+
+    // 5. Deterministic 256-case header & filename fuzzer (zero crashes, no malformed accepts)
+    uint32_t rng = 0x13572468u;
+    auto nextU32 = [&]() -> uint32_t {
+        rng = rng * 1664525u + 1013904223u;
+        return rng;
+    };
+    for (int i = 0; i < 256; ++i) {
+        uint8_t fuzzHdr[kPushV2HeaderSize]{};
+        for (size_t j = 0; j < kPushV2HeaderSize; ++j) fuzzHdr[j] = static_cast<uint8_t>(nextU32() & 0xFFu);
+        if ((i % 4) == 0) {
+            fuzzHdr[0] = 'A'; fuzzHdr[1] = 'U'; fuzzHdr[2] = 'R'; fuzzHdr[3] = 'A';
+            fuzzHdr[4] = static_cast<uint8_t>(i % 5);
+        }
+        PushV2Header dummy{};
+        if (DecodePushV2Header(fuzzHdr, dummy)) {
+            CHECK(dummy.version == kPushProtocolVersion);
+            CHECK(dummy.nameLen >= 1 && dummy.nameLen <= 128);
+            CHECK(dummy.payloadSize >= 1 && dummy.payloadSize <= kPushMaxPayloadBytes);
+        }
+
+        std::string fuzzName(static_cast<size_t>((nextU32() % 140) + 1), 'x');
+        for (size_t k = 0; k < fuzzName.size(); ++k) fuzzName[k] = static_cast<char>(nextU32() & 0xFFu);
+        std::string outFuzz;
+        if (SanitizePushFilename(fuzzName, outFuzz)) {
+            CHECK(!outFuzz.empty() && outFuzz.size() <= 128);
+            CHECK(outFuzz.find("..") == std::string::npos);
+            CHECK(outFuzz.front() != '.');
+        }
+    }
+    ++gPassed;
+}
+
+void TestQrPinningHardening() {
+    using namespace aura3ds;
+    const std::string hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    QrInstallRequest req{};
+    std::string reason;
+
+    // 1. Insecure HTTP and unpinned HTTPS must be blocked cleanly
+    CHECK(!ParseQrInstallRequest("http://example.org/app.cia#sha256=" + hash, req, reason));
+    CHECK(!ParseQrInstallRequest("https://example.org/app.cia", req, reason));
+    CHECK(!ParseQrInstallRequest("https://example.org/app.cia#sha256=tooshort", req, reason));
+    CHECK(!ParseQrInstallRequest("ftp://example.org/app.cia#sha256=" + hash, req, reason));
+
+    // 2. Fragment pin strips fragment before curl
+    CHECK(ParseQrInstallRequest("https://cdn.example.org/releases/Aura.cia#sha256=" + hash, req, reason));
+    CHECK(req.url == "https://cdn.example.org/releases/Aura.cia");
+    CHECK(req.expectedSha256Hex == hash);
+    CHECK(req.displayHost == "cdn.example.org");
+    CHECK(req.filename == "Aura.cia");
+
+    // 3. Query / multiline / JSON forms supported
+    CHECK(ParseQrInstallRequest("https://cdn.example.org/test.cia\nsha256:" + hash, req, reason));
+    CHECK(ParseQrInstallRequest("{\"url\":\"https://cdn.example.org/a.cia\",\"sha256\":\"" + hash + "\"}", req, reason));
+    ++gPassed;
+}
+
+void TestAmErrorPathsAndPowerGate() {
+    using namespace aura3ds;
+    const uint64_t tidGameA = 0x0004000000086300ULL;
+    const uint64_t tidGameB = 0x0004000000030800ULL;
+    const uint64_t tidUpdate = 0x0004000E00030800ULL; // Update ticket must not be flagged
+    std::vector<uint64_t> tickets = {tidGameA, tidGameB, tidUpdate};
+    std::vector<uint64_t> sd = {tidGameA};
+    std::vector<uint64_t> nand = {};
+
+    // Normal report: tidGameB absent from SD+NAND => 1 orphan; AM unchanged (read-only)
+    auto okRep = ComputeOrphanTickets(tickets, sd, true, nand, true);
+    CHECK(!okRep.amError);
+    CHECK(okRep.totalTickets == 3);
+    CHECK(okRep.orphanUserTickets == 1);
+    CHECK(okRep.orphanTitleIds.size() == 1 && okRep.orphanTitleIds[0] == tidGameB);
+
+    // Exact regression test for the old CleanUnusedTickets AM failure bug:
+    // If AM SD or NAND query fails, MUST report amError=true and ZERO orphans!
+    auto sdFail = ComputeOrphanTickets(tickets, {}, false, nand, true);
+    CHECK(sdFail.amError);
+    CHECK(sdFail.orphanUserTickets == 0);
+    CHECK(sdFail.orphanTitleIds.empty());
+
+    auto nandFail = ComputeOrphanTickets(tickets, sd, true, {}, false);
+    CHECK(nandFail.amError);
+    CHECK(nandFail.orphanUserTickets == 0);
+
+    // Battery / charger preflight gate
+    std::string why;
+    CHECK(!CheckInstallPowerGate(0, false, why));
+    CHECK(!CheckInstallPowerGate(1, false, why));
+    CHECK(CheckInstallPowerGate(1, true, why));   // charging overrides low bar
+    CHECK(CheckInstallPowerGate(2, false, why));
+    ++gPassed;
+}
+
+void TestHardwareScalingAndBinaryIndex() {
+    using namespace aura3ds;
+    auto oldHw = HardwareProfile::ForHardware(false);
+    auto newHw = HardwareProfile::ForHardware(true);
+    CHECK(!oldHw.isNew3ds && oldHw.iconCacheBudget == 40 && oldHw.maxPetals < newHw.maxPetals);
+    CHECK(newHw.isNew3ds && newHw.iconCacheBudget == 128 && newHw.socRecvBufBytes > oldHw.socRecvBufBytes);
+
+    AuraController ctrl;
+    ctrl.InitDefaultDemoLibrary();
+    ctrl.State().library[0].smdhIcon48.assign(48 * 48 * 2, 0x17);
+
+    std::string idxPath = "/tmp/aura_test_idx_" + std::to_string(static_cast<unsigned>(getpid())) + ".bin";
+    std::remove(idxPath.c_str());
+    CHECK(SaveLibraryIndex(idxPath, 0xCAFEBABEu, ctrl.State().library));
+
+    std::vector<TitleEntry> loaded;
+    CHECK(!LoadLibraryIndex(idxPath, 0xDEADBEEFu, loaded));  // signature mismatch must reject
+    CHECK(LoadLibraryIndex(idxPath, 0xCAFEBABEu, loaded));
+    CHECK(loaded.size() == ctrl.State().library.size());
+    CHECK(loaded[0].name == ctrl.State().library[0].name);
+    CHECK(loaded[0].smdhIcon48.size() == 48 * 48 * 2);
+    std::remove(idxPath.c_str());
     ++gPassed;
 }
 
@@ -237,7 +401,10 @@ int main() {
     TestLayoutsDrawerTogglesAndNdsBootstrap();
     TestGiftUnwrapThemesAnd3DDepth();
     TestInstallerQueueSelection();
-    TestPushProtocolAndQrUrlParsing();
+    TestPushV2SecurityAndFuzzing();
+    TestQrPinningHardening();
+    TestAmErrorPathsAndPowerGate();
+    TestHardwareScalingAndBinaryIndex();
     TestSmdhColorNotesActivityAndThemePagination();
 
     std::printf("=== Aura 3DS Host Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);

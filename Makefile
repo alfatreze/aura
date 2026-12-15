@@ -13,11 +13,13 @@ CC			:= $(ARM_BIN)/arm-none-eabi-gcc
 CXX			:= $(ARM_BIN)/arm-none-eabi-g++
 SMDHTOOL	:= $(TOOLS_BIN)/smdhtool
 _3DSXTOOL	:= $(TOOLS_BIN)/3dsxtool
+MKROMFS		:= $(TOOLS_BIN)/mkromfs3ds
 BANNERTOOL	:= $(ECO_TOOLS)/bannertool
 MAKEROM		:= $(ECO_TOOLS)/makerom
 
 TARGET			:= Aura
 BUILD			:= build
+ROMFS_BIN		:= $(BUILD)/romfs.bin
 APP_TITLE		:= Aura
 APP_DESCRIPTION	:= Unified 3DS & DS Aura Launcher + CIA Installer
 APP_AUTHOR		:= Abel Santos
@@ -66,15 +68,19 @@ $(TARGET).smdh: $(ICON) Makefile
 	@echo "  SMDH    $@"
 	@$(SMDHTOOL) --create "$(APP_TITLE)" "$(APP_DESCRIPTION)" "$(APP_AUTHOR)" $(ICON) $@
 
-$(TARGET).3dsx: $(TARGET).elf $(TARGET).smdh
+$(TARGET).3dsx: $(TARGET).elf $(TARGET).smdh $(ROMFS_BIN)
 	@echo "  3DSX    $@"
-	@$(_3DSXTOOL) $(TARGET).elf $@ --smdh=$(TARGET).smdh
+	@$(_3DSXTOOL) $(TARGET).elf $@ --smdh=$(TARGET).smdh --romfs=$(ROMFS_BIN)
+
+$(ROMFS_BIN): romfs/cacert.pem | $(BUILD)
+	@echo "  ROMFS   $@"
+	@$(MKROMFS) romfs $@
 
 $(BUILD)/banner.bin: $(BANNER_PNG) $(BANNER_WAV) | $(BUILD)
 	@echo "  BANNER  $@"
 	@$(BANNERTOOL) makebanner -i $(BANNER_PNG) -a $(BANNER_WAV) -o $@
 
-$(TARGET).cia: $(TARGET).elf $(TARGET).smdh $(BUILD)/banner.bin $(RSF)
+$(TARGET).cia: $(TARGET).elf $(TARGET).smdh $(BUILD)/banner.bin romfs/cacert.pem $(RSF)
 	@echo "  CIA     $@"
 	@$(MAKEROM) -f cia -o $@ -elf $(TARGET).elf -rsf $(RSF) -icon $(TARGET).smdh -banner $(BUILD)/banner.bin
 

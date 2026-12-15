@@ -16,6 +16,9 @@ Option:
   EnableCrypt             : false
   MediaFootPadding        : false
 
+RomFs:
+  RootPath                : romfs
+
 AccessControlInfo:
   CoreVersion             : 2
   DescVersion             : 2
@@ -35,24 +38,6 @@ AccessControlInfo:
     - DirectSdmc
     - DirectSdmcWrite
     - CategorySystemApplication
-    - CategoryHardwareCheck
-    - CategoryFileSystemTool
-    - Debug
-    - TwlCardBackup
-    - TwlNandData
-    - CtrNandRo
-    - CtrNandRw
-    - CtrNandRoWrite
-
-  IoAccessControl:
-    - FsMountNand
-    - FsMountNandRoWrite
-    - FsMountTwln
-    - FsMountWnand
-    - FsMountCardSpi
-    - UseSdif3
-    - CreateSeed
-    - UseCardSpi
 
   ServiceAccessControl:
     - ac:u
@@ -66,6 +51,7 @@ AccessControlInfo:
     - gsp::Gpu
     - hid:USER
     - http:C
+    - ir:rst
     - ndm:u
     - ptm:u
     - soc:U
@@ -134,10 +120,9 @@ AccessControlInfo:
     Break: 60
     OutputDebugString: 61
     ControlPerformanceCounter: 62
-    Backdoor: 123
-    InvalidateProcessDataCache: 46
-    StoreProcessDataCache: 47
-    FlushProcessDataCache: 48
+    InvalidateProcessDataCache: 0x52
+    StoreProcessDataCache: 0x53
+    FlushProcessDataCache: 0x54
 
 SystemControlInfo:
   SaveDataSize: 0K
@@ -150,6 +135,7 @@ SystemControlInfo:
     gsp: 0x0004013000001c02L
     hid: 0x0004013000001d02L
     http: 0x0004013000002902L
+    irrst: 0x0004013000003302L
     ndm: 0x0004013000002b02L
     ptm: 0x0004013000002202L
     socket: 0x0004013000002e02L

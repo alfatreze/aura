@@ -17,6 +17,7 @@
 namespace aura3ds {
 namespace {
 
+#ifdef __3DS__
 aura::Rgb8 AccentFromSeed(uint64_t seed) {
     static constexpr aura::Rgb8 kPalette[8] = {
         aura::Rgb8(255, 142, 184),
@@ -30,6 +31,7 @@ aura::Rgb8 AccentFromSeed(uint64_t seed) {
     };
     return kPalette[(seed ^ (seed >> 16)) & 7ULL];
 }
+#endif
 
 bool EndsWithCaseInsensitive(const std::string& s, const char* ext) {
     size_t elen = std::strlen(ext);
@@ -53,6 +55,7 @@ std::string CleanFilenameDisplay(const std::string& fname) {
     return out;
 }
 
+#ifdef __3DS__
 std::string Utf16LeToAscii(const uint16_t* src, size_t maxUnits) {
     std::string out;
     for (size_t i = 0; i < maxUnits; ++i) {
@@ -63,8 +66,6 @@ std::string Utf16LeToAscii(const uint16_t* src, size_t maxUnits) {
     while (!out.empty() && out.back() == ' ') out.pop_back();
     return out;
 }
-
-#ifdef __3DS__
 bool TryReadTitleSmdh(uint64_t titleId, uint8_t mediaType, std::string& outName, std::string& outPub,
                       std::vector<uint8_t>& outIcon48, aura::Rgb8& outAccent) {
     u32 archiveData[4] = {
@@ -365,6 +366,162 @@ void SaveFavorites(const std::vector<TitleEntry>& titles) {
         std::fprintf(f, "%s\n", key.c_str());
     }
     std::fclose(f);
+}
+
+uint32_t ComputeQuickLibrarySignature() {
+    uint32_t sig = 0x41555241u;
+#ifdef __3DS__
+    u32 sdCount = 0;
+    if (R_SUCCEEDED(AM_GetTitleCount(MEDIATYPE_SD, &sdCount))) {
+        sig ^= (sdCount * 0x9e3779b1u);
+    }
+    auto countNds = [](const char* dirPath) -> uint32_t {
+        DIR* dir = opendir(dirPath);
+        if (!dir) return 0;
+        uint32_t c = 0;
+        struct dirent* ent = nullptr;
+        while ((ent = readdir(dir)) != nullptr) {
+            if (ent->d_name[0] == '.') continue;
+            if (EndsWithCaseInsensitive(ent->d_name, ".nds")) ++c;
+        }
+        closedir(dir);
+        return c;
+    };
+    sig ^= (countNds("sdmc:/roms/nds") << 16) ^ (countNds("sdmc:/nds") << 8);
+    bool cardInserted = false;
+    if (R_SUCCEEDED(FSUSER_CardSlotIsInserted(&cardInserted)) && cardInserted) {
+        sig ^= 0x01000000u;
+    }
+#endif
+    return sig;
+}
+
+bool SaveLibraryIndex(const std::string& path, uint32_t signature, const std::vector<TitleEntry>& titles) {
+#ifdef __3DS__
+    mkdir("sdmc:/_aura", 0777);
+#endif
+    std::string part = path + ".part";
+    FILE* f = std::fopen(part.c_str(), "wb");
+    if (!f) return false;
+
+    auto writeU8 = [&](uint8_t v) -> bool { return std::fwrite(&v, 1, 1, f) == 1; };
+    auto writeU32 = [&](uint32_t v) -> bool { return std::fwrite(&v, 4, 1, f) == 1; };
+    auto writeU64 = [&](uint64_t v) -> bool { return std::fwrite(&v, 8, 1, f) == 1; };
+    auto writeStr = [&](const std::string& s) -> bool {
+        uint32_t n = static_cast<uint32_t>(std::min<size_t>(s.size(), 512));
+        if (!writeU32(n)) return false;
+        return n == 0 || std::fwrite(s.data(), 1, n, f) == n;
+    };
+
+    bool ok = (std::fwrite("AIDX", 1, 4, f) == 4) &&
+              writeU32(1u) &&
+              writeU32(signature) &&
+              writeU32(static_cast<uint32_t>(titles.size()));
+
+    for (size_t i = 0; ok && i < titles.size(); ++i) {
+        const auto& t = titles[i];
+        uint8_t flags = (t.favorite ? 1u : 0u) | (t.lumaPatchOrWide ? 2u : 0u) | (t.giftWrapped ? 4u : 0u);
+        uint32_t iconLen = static_cast<uint32_t>(std::min<size_t>(t.smdhIcon48.size(), 16384));
+        ok = writeU64(t.titleId) &&
+             writeU8(t.mediaType) &&
+             writeU8(static_cast<uint8_t>(t.platform)) &&
+             writeU8(t.saveSlot) &&
+             writeU8(flags) &&
+             writeU64(t.sizeBytes) &&
+             writeU32(t.playCount) &&
+             writeU32(t.playMinutes) &&
+             writeU8(t.coverAccent.r) &&
+             writeU8(t.coverAccent.g) &&
+             writeU8(t.coverAccent.b) &&
+             writeStr(t.name) &&
+             writeStr(t.publisher) &&
+             writeStr(t.ndsPath) &&
+             writeStr(t.productCode) &&
+             writeU32(iconLen) &&
+             (iconLen == 0 || std::fwrite(t.smdhIcon48.data(), 1, iconLen, f) == iconLen);
+    }
+
+    std::fclose(f);
+    if (!ok) {
+        std::remove(part.c_str());
+        return false;
+    }
+    std::remove(path.c_str());
+    if (std::rename(part.c_str(), path.c_str()) != 0) {
+        std::remove(part.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool LoadLibraryIndex(const std::string& path, uint32_t expectedSignature, std::vector<TitleEntry>& outTitles) {
+    outTitles.clear();
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+
+    auto readU8 = [&](uint8_t& v) -> bool { return std::fread(&v, 1, 1, f) == 1; };
+    auto readU32 = [&](uint32_t& v) -> bool { return std::fread(&v, 4, 1, f) == 1; };
+    auto readU64 = [&](uint64_t& v) -> bool { return std::fread(&v, 8, 1, f) == 1; };
+    auto readStr = [&](std::string& s) -> bool {
+        uint32_t n = 0;
+        if (!readU32(n) || n > 512) return false;
+        s.resize(n);
+        return n == 0 || std::fread(s.data(), 1, n, f) == n;
+    };
+
+    char magic[4]{};
+    uint32_t version = 0, sig = 0, count = 0;
+    if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "AIDX", 4) != 0 ||
+        !readU32(version) || version != 1u ||
+        !readU32(sig) || sig != expectedSignature ||
+        !readU32(count) || count > 4096) {
+        std::fclose(f);
+        return false;
+    }
+
+    outTitles.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        TitleEntry t;
+        uint8_t plat = 0, flags = 0;
+        uint32_t iconLen = 0;
+        if (!readU64(t.titleId) ||
+            !readU8(t.mediaType) ||
+            !readU8(plat) ||
+            !readU8(t.saveSlot) ||
+            !readU8(flags) ||
+            !readU64(t.sizeBytes) ||
+            !readU32(t.playCount) ||
+            !readU32(t.playMinutes) ||
+            !readU8(t.coverAccent.r) ||
+            !readU8(t.coverAccent.g) ||
+            !readU8(t.coverAccent.b) ||
+            !readStr(t.name) ||
+            !readStr(t.publisher) ||
+            !readStr(t.ndsPath) ||
+            !readStr(t.productCode) ||
+            !readU32(iconLen) ||
+            iconLen > 16384) {
+            outTitles.clear();
+            std::fclose(f);
+            return false;
+        }
+        t.platform = static_cast<PlatformKind>(plat <= 4 ? plat : 0);
+        t.favorite = (flags & 1u) != 0;
+        t.lumaPatchOrWide = (flags & 2u) != 0;
+        t.giftWrapped = (flags & 4u) != 0;
+        if (iconLen > 0) {
+            t.smdhIcon48.resize(iconLen);
+            if (std::fread(t.smdhIcon48.data(), 1, iconLen, f) != iconLen) {
+                outTitles.clear();
+                std::fclose(f);
+                return false;
+            }
+        }
+        outTitles.push_back(std::move(t));
+    }
+
+    std::fclose(f);
+    return true;
 }
 
 }  // namespace aura3ds

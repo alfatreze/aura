@@ -43,9 +43,10 @@ inline void DrawRoundedOutline(float x, float y, float w, float h, float r, floa
     C2D_DrawRectSolid(x + w - thickness, y + r, 0.5f, thickness, h - 2.0f * r, clr);
 }
 
-inline void DrawRadialGlow(float cx, float cy, float maxRadius, aura::Rgb8 col, u8 maxAlpha) {
-    for (int ring = 5; ring >= 1; --ring) {
-        float frac = static_cast<float>(ring) / 5.0f;
+inline void DrawRadialGlow(float cx, float cy, float maxRadius, aura::Rgb8 col, u8 maxAlpha, int rings = 5) {
+    int count = std::max(1, rings);
+    for (int ring = count; ring >= 1; --ring) {
+        float frac = static_cast<float>(ring) / static_cast<float>(count);
         float rad = maxRadius * frac;
         u8 a = static_cast<u8>((static_cast<float>(maxAlpha) * (1.0f - frac * 0.72f)) / 2.2f);
         C2D_DrawCircleSolid(cx, cy, 0.5f, rad, ToC2D(col, a));
@@ -190,12 +191,13 @@ void DrawTopScreenForEye(
 
     // Z-Plane 0: Vertical gradient backdrop + radial adaptive glow
     C2D_DrawRectangle(0, 0, 0.5f, 400, 240, ToC2D(bg0), ToC2D(bg0), ToC2D(bg1), ToC2D(bg1));
-    DrawRadialGlow(200.0f + px.bgShiftX, 102.0f + px.bgShiftY, 136.0f, coverGlow, light ? 80 : 112);
+    DrawRadialGlow(200.0f + px.bgShiftX, 102.0f + px.bgShiftY, 136.0f, coverGlow, light ? 80 : 112, st.hw.glowRings);
 
-    // Z-Plane 1: Floating sakura petals & starlight glints
+    // Z-Plane 1: Floating sakura petals & starlight glints (scaled by Old vs New 3DS budget)
     if (st.settings.petalDensity > 0) {
         aura::Rgb8 petalCol = light ? aura::Rgb8(224, 82, 136) : aura::Rgb8(255, 155, 194);
         int pCount = (st.settings.petalDensity == 3) ? 8 : ((st.settings.petalDensity == 2) ? 5 : 3);
+        pCount = std::min<int>(pCount, st.hw.maxPetals);
         for (int i = 0; i < pCount; ++i) {
             float y = std::fmod(st.floatTimeSec * (24.0f + i * 5.0f) + i * 47.0f, 248.0f) - 4.0f;
             float x = std::fmod(36.0f + i * 53.0f + std::sin(st.floatTimeSec + i) * 14.0f, 384.0f);
@@ -301,12 +303,27 @@ void DrawTopScreenForEye(
             DrawRoundedOutline(46, 54, 308, 134, 16, 1.0f, cardBorder);
             const char* modeTitle = (st.installerTab == InstallerTab::SdCia)
                 ? "Aura Installer (.cia)"
-                : (st.installerTab == InstallerTab::QrUrl ? "Camera QR & URL Install" : "Aura Lens Wi-Fi Bridge");
-            DrawTextC2D(buf, font, 200, 74, 0.54f, ToC2D(txt), C2D_AlignCenter, modeTitle);
-            std::string line2 = (st.installerTab == InstallerTab::MacPush)
-                ? ("Listening on " + st.localIp + ":" + std::to_string(st.macPushPort) + " (aura-lens push)")
-                : "Icon-driven FBI replacement with auto cleanup & Gift Unwrap.";
-            DrawTextC2D(buf, font, 200, 108, 0.40f, ToC2D(sub), C2D_AlignCenter, line2.c_str());
+                : (st.installerTab == InstallerTab::QrUrl ? "Pinned HTTPS QR Installer" : "Aura Lens Wi-Fi Push v2");
+            DrawTextC2D(buf, font, 200, 72, 0.54f, ToC2D(txt), C2D_AlignCenter, modeTitle);
+            std::string line2;
+            if (st.installerTab == InstallerTab::MacPush) {
+                if (st.pendingPushConfirm.has_value()) {
+                    line2 = "Incoming: " + st.pendingPushConfirm->filename + " (" +
+                            AuraController::FormatBytesHuman(st.pendingPushConfirm->payloadSize) + ")";
+                } else if (st.receiveSheetOpen) {
+                    line2 = "Listening " + st.localIp + ":" + std::to_string(st.macPushPort) +
+                            " · Code " + st.pairingCode;
+                } else {
+                    line2 = "Receiver OFF (tap Open Receive Sheet below to pair)";
+                }
+            } else if (st.installerTab == InstallerTab::QrUrl && st.pendingQrConfirm.has_value()) {
+                line2 = "Confirm HTTPS: " + st.pendingQrConfirm->displayHost + " / " + st.pendingQrConfirm->filename;
+            } else if (!st.pendingRecoveryTitles.empty()) {
+                line2 = "Found " + std::to_string(st.pendingRecoveryTitles.size()) + " interrupted import(s) — tap to clear";
+            } else {
+                line2 = "Worker-thread CIA installer with battery gate & TLS pinning.";
+            }
+            DrawTextC2D(buf, font, 200, 110, 0.38f, ToC2D(sub), C2D_AlignCenter, line2.c_str());
         }
     } else if (st.view == AppView::LibraryManager) {
         DrawRoundedRect(32, 48, 336, 76, 14, cardBg);
@@ -589,7 +606,7 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             DrawTextC2D(buf, font, 52, 104, 0.38f, ToC2D(sub), C2D_AlignLeft, ("Code: " + sel->productCode).c_str());
             DrawTextC2D(buf, font, 52, 126, 0.38f, ToC2D(sub), C2D_AlignLeft, ("Size: " + AuraController::FormatBytesHuman(sel->sizeBytes)).c_str());
             DrawRoundedRect(52, 166, 114, 28, 11, pillBg);
-            DrawTextC2D(buf, font, 109, 173, 0.38f, ToC2D(txt), C2D_AlignCenter, "Backup Save");
+            DrawTextC2D(buf, font, 109, 173, 0.36f, ToC2D(txt), C2D_AlignCenter, "Save Note (v0.3)");
             u32 delCol = st.requestUninstallConfirm ? C2D_Color32(235, 48, 72, 245) : C2D_Color32(215, 72, 96, 215);
             DrawRoundedRect(178, 166, 114, 28, 11, delCol);
             DrawTextC2D(buf, font, 235, 173, 0.36f, C2D_Color32(255, 255, 255, 255), C2D_AlignCenter,
@@ -606,37 +623,92 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
         DrawTextC2D(buf, font, 285, 12, 0.38f, ToC2D(txt), C2D_AlignCenter, "Done");
 
         if (st.installerTab == InstallerTab::SdCia) {
+            if (!st.pendingRecoveryTitles.empty()) {
+                DrawRoundedRect(12, 36, 296, 22, 9, C2D_Color32(245, 168, 48, 220));
+                std::string recMsg = "Interrupted import (" + std::to_string(st.pendingRecoveryTitles.size()) + ") — Tap to clear";
+                DrawTextC2D(buf, font, 160, 40, 0.35f, C2D_Color32(28, 18, 8, 255), C2D_AlignCenter, recMsg.c_str());
+            }
+            float yStart = st.pendingRecoveryTitles.empty() ? 42.0f : 64.0f;
             if (st.ciaFiles.empty()) {
-                DrawRoundedRect(16, 46, 288, 150, 12, cardBg);
-                DrawTextC2D(buf, font, 160, 110, 0.42f, ToC2D(sub), C2D_AlignCenter, "No .cia files in sdmc:/cias/");
+                DrawRoundedRect(16, yStart, 288, 140, 12, cardBg);
+                DrawTextC2D(buf, font, 160, yStart + 60, 0.42f, ToC2D(sub), C2D_AlignCenter, "No .cia files in sdmc:/cias/");
             } else {
                 for (size_t i = 0; i < std::min<size_t>(3, st.ciaFiles.size()); ++i) {
                     const auto& cf = st.ciaFiles[i];
-                    float ry = 42.0f + i * 54.0f;
-                    DrawRoundedRect(12, ry, 296, 48, 11, cardBg);
-                    DrawRoundedOutline(12, ry, 296, 48, 11, 1.0f, cardBorder);
-                    DrawTextC2D(buf, font, 22, ry + 7, 0.42f, ToC2D(txt), C2D_AlignLeft, cf.displayName.c_str());
-                    DrawTextC2D(buf, font, 22, ry + 26, 0.36f, ToC2D(sub), C2D_AlignLeft, AuraController::FormatBytesHuman(cf.sizeBytes).c_str());
-                    DrawRoundedRect(184, ry + 11, 56, 24, 12, ToC2D(accInk));
-                    DrawTextC2D(buf, font, 212, ry + 15, 0.36f, ToC2D(onAcc), C2D_AlignCenter, "Install");
-                    DrawRoundedRect(246, ry + 11, 54, 24, 12, pillBg);
-                    DrawTextC2D(buf, font, 273, ry + 15, 0.36f, ToC2D(txt), C2D_AlignCenter, "+Del");
+                    float ry = yStart + i * 52.0f;
+                    if (ry + 46.0f > 236.0f) break;
+                    DrawRoundedRect(12, ry, 296, 46, 11, cardBg);
+                    DrawRoundedOutline(12, ry, 296, 46, 11, 1.0f, cardBorder);
+                    DrawTextC2D(buf, font, 22, ry + 6, 0.42f, ToC2D(txt), C2D_AlignLeft, cf.displayName.c_str());
+                    DrawTextC2D(buf, font, 22, ry + 25, 0.36f, ToC2D(sub), C2D_AlignLeft, AuraController::FormatBytesHuman(cf.sizeBytes).c_str());
+                    DrawRoundedRect(184, ry + 10, 56, 24, 12, ToC2D(accInk));
+                    DrawTextC2D(buf, font, 212, ry + 14, 0.36f, ToC2D(onAcc), C2D_AlignCenter, "Install");
+                    DrawRoundedRect(246, ry + 10, 54, 24, 12, pillBg);
+                    DrawTextC2D(buf, font, 273, ry + 14, 0.36f, ToC2D(txt), C2D_AlignCenter, "+Del");
                 }
             }
         } else if (st.installerTab == InstallerTab::QrUrl) {
-            DrawRoundedRect(16, 46, 288, 140, 14, cardBg);
-            DrawTextC2D(buf, font, 160, 68, 0.44f, ToC2D(txt), C2D_AlignCenter, "QR Camera & Direct URL");
-            DrawTextC2D(buf, font, 160, 96, 0.38f, ToC2D(sub), C2D_AlignCenter,
-                st.qrCameraActive ? "Scanning live with outer 3DS camera..." : "Uses outer 3DS cameras + mbedtls");
-            DrawRoundedRect(56, 134, 208, 30, 15, ToC2D(accInk));
-            DrawTextC2D(buf, font, 160, 141, 0.42f, ToC2D(onAcc), C2D_AlignCenter,
-                st.qrCameraActive ? "Stop QR Camera" : "Start QR Camera");
+            if (st.pendingQrConfirm.has_value()) {
+                const auto& qr = *st.pendingQrConfirm;
+                DrawRoundedRect(14, 42, 292, 182, 14, cardBg);
+                DrawRoundedOutline(14, 42, 292, 182, 14, 1.4f, ToC2D(accInk));
+                DrawTextC2D(buf, font, 160, 52, 0.44f, ToC2D(txt), C2D_AlignCenter, "Confirm HTTPS Download");
+                DrawTextC2D(buf, font, 26, 80, 0.36f, ToC2D(sub), C2D_AlignLeft, ("Host: " + qr.displayHost).c_str());
+                DrawTextC2D(buf, font, 26, 100, 0.36f, ToC2D(sub), C2D_AlignLeft, ("File: " + qr.filename).c_str());
+                std::string shaShort = qr.expectedSha256Hex.size() >= 16
+                    ? ("SHA256: " + qr.expectedSha256Hex.substr(0, 10) + "..." + qr.expectedSha256Hex.substr(qr.expectedSha256Hex.size() - 8))
+                    : "SHA256: pinned";
+                DrawTextC2D(buf, font, 26, 120, 0.34f, ToC2D(accInk), C2D_AlignLeft, shaShort.c_str());
+                DrawRoundedRect(26, 174, 126, 30, 14, ToC2D(accInk));
+                DrawTextC2D(buf, font, 89, 181, 0.40f, ToC2D(onAcc), C2D_AlignCenter, "Confirm");
+                DrawRoundedRect(168, 174, 126, 30, 14, pillBg);
+                DrawTextC2D(buf, font, 231, 181, 0.40f, ToC2D(txt), C2D_AlignCenter, "Cancel");
+            } else {
+                DrawRoundedRect(16, 46, 288, 140, 14, cardBg);
+                DrawTextC2D(buf, font, 160, 68, 0.44f, ToC2D(txt), C2D_AlignCenter, "Pinned HTTPS QR Installer");
+                DrawTextC2D(buf, font, 160, 96, 0.36f, ToC2D(sub), C2D_AlignCenter,
+                    st.qrCameraActive ? "Scanning live with outer 3DS camera..." : "Requires HTTPS + SHA-256 + RomFS CA");
+                DrawRoundedRect(56, 134, 208, 30, 15, ToC2D(accInk));
+                DrawTextC2D(buf, font, 160, 141, 0.42f, ToC2D(onAcc), C2D_AlignCenter,
+                    st.qrCameraActive ? "Stop QR Camera" : "Start QR Camera");
+            }
         } else {
-            DrawRoundedRect(16, 46, 288, 140, 14, cardBg);
-            DrawTextC2D(buf, font, 160, 66, 0.44f, ToC2D(txt), C2D_AlignCenter, "Aura Lens Wireless Bridge");
-            std::string cmd = "aura-lens push " + st.localIp + ":" + std::to_string(st.macPushPort);
-            DrawTextC2D(buf, font, 160, 98, 0.40f, ToC2D(accInk), C2D_AlignCenter, cmd.c_str());
-            DrawTextC2D(buf, font, 160, 128, 0.36f, ToC2D(sub), C2D_AlignCenter, "Keep screen open to receive .cia packs");
+            if (!st.receiveSheetOpen) {
+                DrawRoundedRect(16, 46, 288, 150, 14, cardBg);
+                DrawTextC2D(buf, font, 160, 68, 0.44f, ToC2D(txt), C2D_AlignCenter, "Push v2 Receiver (Off)");
+                DrawTextC2D(buf, font, 160, 98, 0.36f, ToC2D(sub), C2D_AlignCenter, "Socket stays closed until you open Receive");
+                DrawRoundedRect(50, 138, 220, 32, 16, ToC2D(accInk));
+                DrawTextC2D(buf, font, 160, 146, 0.42f, ToC2D(onAcc), C2D_AlignCenter, "Open Receive Sheet");
+            } else if (st.pendingPushConfirm.has_value()) {
+                const auto& p = *st.pendingPushConfirm;
+                DrawRoundedRect(14, 42, 292, 186, 14, cardBg);
+                DrawRoundedOutline(14, 42, 292, 186, 14, 1.5f, ToC2D(accInk));
+                DrawTextC2D(buf, font, 160, 50, 0.44f, ToC2D(txt), C2D_AlignCenter, "Tap-to-Accept Push v2");
+                DrawTextC2D(buf, font, 26, 76, 0.38f, ToC2D(txt), C2D_AlignLeft, p.filename.c_str());
+                std::string meta = (p.titleId != 0 ? ("TID " + aura::FormatTitleIdHex(p.titleId) + " · ") : "") +
+                                   AuraController::FormatBytesHuman(p.payloadSize);
+                DrawTextC2D(buf, font, 26, 98, 0.35f, ToC2D(sub), C2D_AlignLeft, meta.c_str());
+                DrawRoundedRect(26, 126, 268, 28, 10, pillBg);
+                DrawTextC2D(buf, font, 160, 132, 0.36f, ToC2D(txt), C2D_AlignCenter,
+                    st.receiverDeleteCiaAfterInstall ? "Delete .cia after install: ON (Tap)" : "Delete .cia after install: OFF (Tap)");
+                DrawRoundedRect(26, 174, 126, 32, 14, ToC2D(accInk));
+                DrawTextC2D(buf, font, 89, 182, 0.42f, ToC2D(onAcc), C2D_AlignCenter, "Accept (A)");
+                DrawRoundedRect(168, 174, 126, 32, 14, C2D_Color32(205, 68, 92, 220));
+                DrawTextC2D(buf, font, 231, 182, 0.42f, C2D_Color32(255, 255, 255, 255), C2D_AlignCenter, "Decline (B)");
+            } else {
+                DrawRoundedRect(16, 44, 288, 168, 14, cardBg);
+                DrawRoundedOutline(16, 44, 288, 168, 14, 1.0f, cardBorder);
+                DrawTextC2D(buf, font, 160, 56, 0.44f, ToC2D(txt), C2D_AlignCenter, "Receive Sheet Active (v2)");
+                std::string addr = st.localIp + ":" + std::to_string(st.macPushPort) + " (UDP Discovery ON)";
+                DrawTextC2D(buf, font, 160, 82, 0.36f, ToC2D(sub), C2D_AlignCenter, addr.c_str());
+                std::string codeSpaced = st.pairingCode.size() == 6
+                    ? (st.pairingCode.substr(0, 3) + " " + st.pairingCode.substr(3, 3))
+                    : st.pairingCode;
+                DrawRoundedRect(64, 106, 192, 36, 12, ToC2D(accInk, 45));
+                DrawTextC2D(buf, font, 160, 114, 0.58f, ToC2D(accInk), C2D_AlignCenter, codeSpaced.c_str());
+                DrawRoundedRect(64, 158, 192, 32, 16, pillBg);
+                DrawTextC2D(buf, font, 160, 166, 0.40f, ToC2D(txt), C2D_AlignCenter, "Close Receiver");
+            }
         }
     } else if (st.view == AppView::LibraryManager) {
         const char* tabs[4] = {"Titles", "Saves", "Tickets", "Space"};
@@ -648,18 +720,29 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
         DrawRoundedRect(250, 8, 58, 22, 11, st.showTechIds ? ToC2D(accInk, 55) : pillBg);
         DrawTextC2D(buf, font, 279, 12, 0.36f, st.showTechIds ? ToC2D(accInk) : ToC2D(txt), C2D_AlignCenter, "(i) IDs");
 
-        for (size_t i = 0; i < std::min<size_t>(3, st.library.size()); ++i) {
-            const auto& r = st.library[i];
-            float ry = 42.0f + i * 50.0f;
-            DrawRoundedRect(12, ry, 296, 44, 11, cardBg);
-            DrawTextC2D(buf, font, 22, ry + 6, 0.42f, ToC2D(txt), C2D_AlignLeft, r.name.c_str());
-            std::string subL = st.showTechIds
-                ? (aura::FormatTitleIdHex(r.titleId) + " · " + r.productCode)
-                : (std::string(PlatformLabel(r.platform)) + " · " + AuraController::FormatBytesHuman(r.sizeBytes));
-            DrawTextC2D(buf, font, 22, ry + 24, 0.36f, ToC2D(sub), C2D_AlignLeft, subL.c_str());
+        if (st.libraryTab == LibraryTab::Tickets) {
+            DrawRoundedRect(12, 42, 296, 152, 12, cardBg);
+            DrawTextC2D(buf, font, 24, 54, 0.42f, ToC2D(txt), C2D_AlignLeft, "Read-Only Orphan Ticket Audit");
+            std::string l1 = st.lastOrphanReport.amError
+                ? st.lastOrphanReport.errorMessage
+                : ("Total tickets: " + std::to_string(st.lastOrphanReport.totalTickets) +
+                   " · Orphans: " + std::to_string(st.lastOrphanReport.orphanUserTickets));
+            DrawTextC2D(buf, font, 24, 82, 0.36f, ToC2D(accInk), C2D_AlignLeft, l1.c_str());
+            DrawTextC2D(buf, font, 24, 110, 0.35f, ToC2D(sub), C2D_AlignLeft, "Safe read-only mode (no tickets deleted)");
+        } else {
+            for (size_t i = 0; i < std::min<size_t>(3, st.library.size()); ++i) {
+                const auto& r = st.library[i];
+                float ry = 42.0f + i * 50.0f;
+                DrawRoundedRect(12, ry, 296, 44, 11, cardBg);
+                DrawTextC2D(buf, font, 22, ry + 6, 0.42f, ToC2D(txt), C2D_AlignLeft, r.name.c_str());
+                std::string subL = st.showTechIds
+                    ? (aura::FormatTitleIdHex(r.titleId) + " · " + r.productCode)
+                    : (std::string(PlatformLabel(r.platform)) + " · " + AuraController::FormatBytesHuman(r.sizeBytes));
+                DrawTextC2D(buf, font, 22, ry + 24, 0.36f, ToC2D(sub), C2D_AlignLeft, subL.c_str());
+            }
         }
         DrawRoundedRect(12, 206, 296, 24, 12, pillBg);
-        DrawTextC2D(buf, font, 160, 210, 0.40f, ToC2D(txt), C2D_AlignCenter, "Clean Unused Tickets");
+        DrawTextC2D(buf, font, 160, 210, 0.38f, ToC2D(txt), C2D_AlignCenter, "Inspect Orphan Tickets (Read-Only)");
     } else if (st.view == AppView::GiftUnwrap) {
         bool unwrapped = (st.giftSeq.Beat() == aura::GiftBeat::Done);
         DrawRoundedRect(50, 92, 220, 44, 22, ToC2D(accInk));
@@ -840,6 +923,7 @@ void AuraRenderer::Shutdown() {
 
 void AuraRenderer::RenderFrame(const AuraController& controller, const uint16_t* cameraRgb565) {
 #ifdef __3DS__
+    _iconCache.SetMaxEntries(controller.State().hw.iconCacheBudget);
     C2D_TextBuf buf = static_cast<C2D_TextBuf>(_textBuf);
     C2D_Font font = static_cast<C2D_Font>(_sysFont);
 
@@ -941,7 +1025,7 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
             if (ty >= 44 && ty <= 70) { controller.ToggleDrawerDetails(); return; }
             if (ty >= 166 && ty <= 194) {
                 if (tx >= 52 && tx <= 166) {
-                    controller.State().requestBackupSave = true;
+                    controller.State().requestSaveNoteMarker = true;
                     return;
                 }
                 if (tx >= 178 && tx <= 292) {
@@ -958,24 +1042,61 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
         }
     } else if (st.view == AppView::AuraInstaller) {
         if (ty <= 34) {
-            if (tx >= 12 && tx < 86) { controller.State().installerTab = InstallerTab::SdCia; controller.State().requestStopQr = st.qrCameraActive; return; }
-            if (tx >= 92 && tx < 166) { controller.State().installerTab = InstallerTab::QrUrl; return; }
+            if (tx >= 12 && tx < 86) { controller.State().installerTab = InstallerTab::SdCia; controller.State().requestStopQr = st.qrCameraActive; controller.State().receiveSheetOpen = false; return; }
+            if (tx >= 92 && tx < 166) { controller.State().installerTab = InstallerTab::QrUrl; controller.State().receiveSheetOpen = false; return; }
             if (tx >= 172 && tx < 246) { controller.State().installerTab = InstallerTab::MacPush; controller.State().requestStopQr = st.qrCameraActive; return; }
-            if (tx >= 260) { controller.GoBack(); return; }
+            if (tx >= 260) { controller.State().receiveSheetOpen = false; controller.GoBack(); return; }
         }
         if (st.installerTab == InstallerTab::SdCia) {
+            if (!st.pendingRecoveryTitles.empty() && ty >= 34 && ty <= 60) {
+                controller.State().requestClearPendingRecovery = true;
+                return;
+            }
+            float yStart = st.pendingRecoveryTitles.empty() ? 42.0f : 64.0f;
             for (size_t i = 0; i < std::min<size_t>(3, st.ciaFiles.size()); ++i) {
-                float ry = 42.0f + i * 54.0f;
-                if (ty >= ry + 10 && ty <= ry + 38) {
+                float ry = yStart + i * 52.0f;
+                if (ty >= ry + 10 && ty <= ry + 36) {
                     controller.State().selectedCiaIdx = i;
                     if (tx >= 184 && tx <= 240) { controller.RequestInstallSelectedCia(false); return; }
                     if (tx >= 246 && tx <= 300) { controller.RequestInstallSelectedCia(true); return; }
                 }
             }
         } else if (st.installerTab == InstallerTab::QrUrl) {
-            if (ty >= 130 && ty <= 168 && tx >= 54 && tx <= 266) {
+            if (st.pendingQrConfirm.has_value()) {
+                if (ty >= 170 && ty <= 210) {
+                    if (tx >= 24 && tx <= 154) {
+                        controller.State().approvedQrDownload = controller.State().pendingQrConfirm;
+                        controller.State().pendingQrConfirm.reset();
+                        return;
+                    }
+                    if (tx >= 166 && tx <= 296) {
+                        controller.State().pendingQrConfirm.reset();
+                        controller.ShowToast("QR download cancelled");
+                        return;
+                    }
+                }
+            } else if (ty >= 130 && ty <= 168 && tx >= 54 && tx <= 266) {
                 if (st.qrCameraActive) controller.State().requestStopQr = true;
                 else controller.State().requestStartQr = true;
+                return;
+            }
+        } else {
+            if (!st.receiveSheetOpen) {
+                if (ty >= 134 && ty <= 174 && tx >= 48 && tx <= 272) {
+                    controller.State().receiveSheetOpen = true;
+                    return;
+                }
+            } else if (st.pendingPushConfirm.has_value()) {
+                if (ty >= 122 && ty <= 156 && tx >= 24 && tx <= 296) {
+                    controller.State().receiverDeleteCiaAfterInstall = !controller.State().receiverDeleteCiaAfterInstall;
+                    return;
+                }
+                if (ty >= 170 && ty <= 210) {
+                    if (tx >= 24 && tx <= 154) { controller.State().requestApprovePush = true; return; }
+                    if (tx >= 166 && tx <= 296) { controller.State().requestDeclinePush = true; return; }
+                }
+            } else if (ty >= 154 && ty <= 194 && tx >= 60 && tx <= 260) {
+                controller.State().receiveSheetOpen = false;
                 return;
             }
         }
@@ -983,12 +1104,13 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
         if (ty <= 34) {
             if (tx >= 10 && tx < 64) { controller.State().libraryTab = LibraryTab::Titles; return; }
             if (tx >= 68 && tx < 122) { controller.State().libraryTab = LibraryTab::Saves; return; }
-            if (tx >= 126 && tx < 180) { controller.State().libraryTab = LibraryTab::Tickets; return; }
+            if (tx >= 126 && tx < 180) { controller.State().libraryTab = LibraryTab::Tickets; controller.State().requestInspectOrphans = true; return; }
             if (tx >= 184 && tx < 238) { controller.State().libraryTab = LibraryTab::Storage; return; }
             if (tx >= 248) { controller.State().showTechIds = !st.showTechIds; return; }
         }
         if (ty >= 204) {
-            controller.State().requestCleanTickets = true;
+            controller.State().libraryTab = LibraryTab::Tickets;
+            controller.State().requestInspectOrphans = true;
             return;
         }
     } else if (st.view == AppView::GiftUnwrap) {

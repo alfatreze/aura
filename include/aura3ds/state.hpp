@@ -4,6 +4,9 @@
 #include "aura/metadata.hpp"
 #include "aura/physics.hpp"
 #include "aura/theme.hpp"
+#include "aura3ds/cia_installer.hpp"
+#include "aura3ds/net_receiver.hpp"
+#include "aura3ds/qr_scanner.hpp"
 #include "aura3ds/types.hpp"
 
 #include <array>
@@ -44,16 +47,29 @@ struct AuraAppState {
     InstallProgress installProgress;
     bool deleteCiaAfterInstall = false;
     std::string pendingCiaInstallPath;
-    std::string pendingDownloadUrl;
+
+    // Hardened Push v2 & QR Pinning confirmation sheets
+    bool receiveSheetOpen = false;
+    std::string pairingCode = "000000";
+    bool receiverDeleteCiaAfterInstall = false;
+    std::optional<PendingIncomingPush> pendingPushConfirm;
+    bool requestApprovePush = false;
+    bool requestDeclinePush = false;
+
+    std::optional<QrInstallRequest> pendingQrConfirm;
+    std::optional<QrInstallRequest> approvedQrDownload;
 
     // Interactive hardware / service action requests
     bool requestStartQr = false;
     bool requestStopQr = false;
     bool qrCameraActive = false;
-    bool requestCleanTickets = false;
-    bool requestBackupSave = false;
+    bool requestInspectOrphans = false;
+    OrphanTicketReport lastOrphanReport;
+    bool requestSaveNoteMarker = false;
     bool requestUninstallConfirm = false;
     bool requestUninstallSelected = false;
+    std::vector<uint64_t> pendingRecoveryTitles;
+    bool requestClearPendingRecovery = false;
 
     StorageSummary storage;
     std::string toastText;
@@ -61,9 +77,11 @@ struct AuraAppState {
     bool shouldExit = false;
     std::optional<TitleEntry> pendingLaunch;
 
-    // Live hardware telemetry & animation phase
+    // Live hardware telemetry & Old/New 3DS scaling profile
+    HardwareProfile hw = HardwareProfile::ForHardware(false);
     float slider3d = 0.8f;
     uint8_t batteryLevel = 4;
+    bool isCharging = false;
     bool wifiConnected = true;
     int clockHour = 12;
     int clockMin = 0;

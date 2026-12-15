@@ -20,32 +20,33 @@ u8 gArmedMediaType = 0;
 bool PrepareLaunchTitle(const TitleEntry& entry, std::string& outError) {
 #ifdef __3DS__
     if (entry.platform == PlatformKind::NdsSd) {
-        mkdir("sdmc:/_nds", 0777);
         mkdir("sdmc:/_aura", 0777);
         mkdir("sdmc:/_aura/saves", 0777);
 
+        // Never clobber global /_nds/nds-bootstrap.ini; stage Aura's own isolated profile.
         std::string ini = AuraController::BuildNdsBootstrapIni(entry, entry.lumaPatchOrWide);
-        FILE* f = std::fopen("sdmc:/_nds/nds-bootstrap.ini", "wb");
+        const char* partPath = "sdmc:/_aura/nds-bootstrap.ini.part";
+        const char* destPath = "sdmc:/_aura/nds-bootstrap.ini";
+        FILE* f = std::fopen(partPath, "wb");
         if (!f) {
-            outError = "Could not write /_nds/nds-bootstrap.ini";
+            outError = "Could not write /_aura/nds-bootstrap.ini";
             return false;
         }
-        std::fwrite(ini.data(), 1, ini.size(), f);
+        size_t wrote = std::fwrite(ini.data(), 1, ini.size(), f);
         std::fclose(f);
-
-        // Chainload TWiLight / nds-bootstrap forwarder if installed on SD/NAND.
-        static constexpr uint64_t kTwilightTwlTid = 0x0004800554574C44ULL;
-        u32 infoCheck = 0;
-        if (R_SUCCEEDED(AM_GetTitleCount(MEDIATYPE_SD, &infoCheck))) {
-            AM_TitleInfo ti{};
-            if (R_SUCCEEDED(AM_GetTitleInfo(MEDIATYPE_SD, 1, const_cast<u64*>(&kTwilightTwlTid), &ti))) {
-                gHasArmedApt = true;
-                gArmedTitleId = kTwilightTwlTid;
-                gArmedMediaType = MEDIATYPE_SD;
-                return true;
-            }
+        if (wrote != ini.size()) {
+            std::remove(partPath);
+            outError = "Failed writing /_aura/nds-bootstrap.ini";
+            return false;
         }
-        outError = "Wrote nds-bootstrap.ini! Install TWiLight/nds-bootstrap forwarder for 1-tap DS boot.";
+        std::remove(destPath);
+        if (std::rename(partPath, destPath) != 0) {
+            std::remove(partPath);
+            outError = "Failed committing /_aura/nds-bootstrap.ini";
+            return false;
+        }
+
+        outError = "Saved /_aura/nds-bootstrap.ini — Aura TWL Bridge ships v0.2 (Slot-1 boots directly)";
         return false;
     }
 
