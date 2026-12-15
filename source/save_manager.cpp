@@ -462,22 +462,6 @@ bool BackupTitleSaveAndExtData(
         return false;
     }
 
-    // Attempt optional ExtData backup into Checkpoint-compatible extdata folder.
-    u32 extId = static_cast<u32>((entry.titleId >> 8) & 0x00FFFFFFULL);
-    u32 extDataPath[3] = {MEDIATYPE_SD, extId, 0};
-    FS_Archive extArch = 0;
-    if (R_SUCCEEDED(FSUSER_OpenArchive(
-            &extArch,
-            ARCHIVE_EXTDATA,
-            FS_Path{PATH_BINARY, sizeof(extDataPath), extDataPath}))) {
-        std::string extDest = BuildCheckpointSaveDir(entry.titleId, entry.name, true, snap);
-        uint32_t ef = 0;
-        uint64_t eb = 0;
-        std::string ignoreErr;
-        CopyArchiveDirToSd(extArch, "/", extDest, ef, eb, ignoreErr);
-        FSUSER_CloseArchive(extArch);
-    }
-
     outSavedDir = destDir;
     AuraLog(LogLevel::Info, "Checkpoint-compatible backup -> " + destDir);
     return true;

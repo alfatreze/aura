@@ -1,0 +1,779 @@
+#include "aura3ds/save_profile_swap.hpp"
+#include "aura/aura_atomic_fs.h"
+#include "aura3ds/logger.hpp"
+#include "aura3ds/profile_store.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <dirent.h>
+#include <sys/stat.h>
+
+#ifdef __3DS__
+#include <3ds.h>
+#endif
+
+namespace aura3ds {
+namespace {
+
+std::string ResolveOwnerFallbackUid(const aura::ProfilesManifest& manifest) {
+    for (const auto& p : manifest.profiles) {
+        if (p.isOwner) return aura::SanitizeProfileUid8(p.uid8);
+    }
+    if (!manifest.profiles.empty()) {
+        return aura::SanitizeProfileUid8(manifest.profiles[0].uid8);
+    }
+    return "owner001";
+}
+
+std::string ResolveProfileDisplayName(const aura::ProfilesManifest& manifest, const std::string& uid8) {
+    const std::string clean = aura::SanitizeProfileUid8(uid8);
+    for (const auto& p : manifest.profiles) {
+        if (p.uid8 == clean) return p.displayName;
+    }
+    return clean;
+}
+
+bool IsCtrSdEligibleKind(const TitleEntry& entry) {
+    return (entry.platform == PlatformKind::Ctr3ds || entry.platform == PlatformKind::VirtualConsole) &&
+           entry.mediaType == 1 && entry.titleId != 0;
+}
+
+bool ParseHex16(const std::string& s, uint64_t& outTid) {
+    if (s.size() != 16) return false;
+    uint64_t tid = 0;
+    for (char c : s) {
+        tid <<= 4;
+        if (c >= '0' && c <= '9') tid |= static_cast<uint64_t>(c - '0');
+        else if (c >= 'A' && c <= 'F') tid |= static_cast<uint64_t>(c - 'A' + 10);
+        else if (c >= 'a' && c <= 'f') tid |= static_cast<uint64_t>(c - 'a' + 10);
+        else return false;
+    }
+    outTid = tid;
+    return tid != 0;
+}
+
+#ifdef __3DS__
+struct ArchiveGuard {
+    FS_Archive handle = 0;
+    bool open = false;
+    ~ArchiveGuard() {
+        if (open && handle != 0) {
+            FSUSER_CloseArchive(handle);
+        }
+    }
+};
+
+struct DirGuard {
+    Handle handle = 0;
+    bool open = false;
+    ~DirGuard() {
+        if (open && handle != 0) {
+            FSDIR_Close(handle);
+        }
+    }
+};
+
+struct FileGuard {
+    Handle handle = 0;
+    bool open = false;
+    ~FileGuard() {
+        if (open && handle != 0) {
+            FSFILE_Close(handle);
+        }
+    }
+};
+
+void FillUserSaveArchivePath(uint64_t titleId, u32 (&outData)[3]) {
+    outData[0] = MEDIATYPE_SD;
+    outData[1] = static_cast<u32>(titleId & 0xFFFFFFFFULL);
+    outData[2] = static_cast<u32>(titleId >> 32);
+}
+
+std::string Utf16ZToUtf8(const u16* src, size_t maxUnits) {
+    std::string out;
+    for (size_t i = 0; i < maxUnits; ++i) {
+        u32 cp = src[i];
+        if (cp == 0) break;
+        if (cp >= 0xD800u && cp <= 0xDBFFu && (i + 1) < maxUnits) {
+            u32 lo = src[i + 1];
+            if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                ++i;
+            }
+        }
+        if (cp < 0x80u) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800u) {
+            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp < 0x10000u) {
+            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else {
+            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
+    }
+    return out;
+}
+
+std::vector<u16> Utf8ToUtf16Z(std::string_view s) {
+    std::vector<u16> out;
+    out.reserve(s.size() + 1);
+    size_t i = 0;
+    while (i < s.size()) {
+        u32 cp = static_cast<unsigned char>(s[i]);
+        if (cp < 0x80u) {
+            ++i;
+        } else if ((cp & 0xE0u) == 0xC0u && i + 1 < s.size()) {
+            cp = ((cp & 0x1Fu) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3Fu);
+            i += 2;
+        } else if ((cp & 0xF0u) == 0xE0u && i + 2 < s.size()) {
+            cp = ((cp & 0x0Fu) << 12) |
+                 ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 6) |
+                 (static_cast<unsigned char>(s[i + 2]) & 0x3Fu);
+            i += 3;
+        } else if ((cp & 0xF8u) == 0xF0u && i + 3 < s.size()) {
+            cp = ((cp & 0x07u) << 18) |
+                 ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 12) |
+                 ((static_cast<unsigned char>(s[i + 2]) & 0x3Fu) << 6) |
+                 (static_cast<unsigned char>(s[i + 3]) & 0x3Fu);
+            i += 4;
+        } else {
+            cp = '?';
+            ++i;
+        }
+        if (cp <= 0xFFFFu) {
+            out.push_back(static_cast<u16>(cp));
+        } else {
+            cp -= 0x10000u;
+            out.push_back(static_cast<u16>(0xD800u + (cp >> 10)));
+            out.push_back(static_cast<u16>(0xDC00u + (cp & 0x3FFu)));
+        }
+    }
+    out.push_back(0);
+    return out;
+}
+
+bool ExportArchiveDirRecursive(
+    FS_Archive arch,
+    const std::string& archDir,
+    std::vector<aura::SaveFileEntry>& outFiles,
+    std::string& outError) {
+
+    std::vector<u16> dirPathU16 = Utf8ToUtf16Z(archDir);
+    DirGuard dir;
+    Result rc = FSUSER_OpenDirectory(
+        &dir.handle,
+        arch,
+        FS_Path{PATH_UTF16, static_cast<u32>(dirPathU16.size() * sizeof(u16)), dirPathU16.data()});
+    if (R_FAILED(rc)) {
+        outError = "FSUSER_OpenDirectory failed reading save archive";
+        return false;
+    }
+    dir.open = true;
+
+    std::vector<u8> chunk(32 * 1024);
+    FS_DirectoryEntry entries[16]{};
+    for (;;) {
+        u32 readCount = 0;
+        rc = FSDIR_Read(dir.handle, &readCount, 16, entries);
+        if (R_FAILED(rc)) {
+            outError = "FSDIR_Read failed enumerating save archive";
+            return false;
+        }
+        if (readCount == 0) break;
+
+        for (u32 i = 0; i < readCount; ++i) {
+            std::string ename = Utf16ZToUtf8(entries[i].name, 0x106);
+            if (ename.empty() || ename == "." || ename == "..") continue;
+            std::string childPath = (archDir == "/") ? ("/" + ename) : (archDir + "/" + ename);
+
+            if (entries[i].attributes & FS_ATTRIBUTE_DIRECTORY) {
+                if (!ExportArchiveDirRecursive(arch, childPath, outFiles, outError)) {
+                    return false;
+                }
+            } else {
+                std::vector<u16> filePathU16 = Utf8ToUtf16Z(childPath);
+                FileGuard srcFile;
+                rc = FSUSER_OpenFile(
+                    &srcFile.handle,
+                    arch,
+                    FS_Path{PATH_UTF16, static_cast<u32>(filePathU16.size() * sizeof(u16)), filePathU16.data()},
+                    FS_OPEN_READ,
+                    0);
+                if (R_FAILED(rc)) {
+                    outError = "FSUSER_OpenFile failed reading save entry";
+                    return false;
+                }
+                srcFile.open = true;
+
+                u64 fileSize = 0;
+                rc = FSFILE_GetSize(srcFile.handle, &fileSize);
+                if (R_FAILED(rc)) {
+                    fileSize = entries[i].fileSize;
+                }
+
+                aura::SaveFileEntry sfe;
+                sfe.relPath = std::move(childPath);
+                sfe.data.resize(static_cast<size_t>(fileSize));
+
+                u64 offset = 0;
+                while (offset < fileSize) {
+                    u32 want = static_cast<u32>(std::min<u64>(chunk.size(), fileSize - offset));
+                    u32 got = 0;
+                    rc = FSFILE_Read(srcFile.handle, &got, offset, chunk.data(), want);
+                    if (R_FAILED(rc) || got == 0) {
+                        outError = "FSFILE_Read failed exporting save file";
+                        return false;
+                    }
+                    std::memcpy(sfe.data.data() + static_cast<size_t>(offset), chunk.data(), got);
+                    offset += got;
+                }
+                outFiles.push_back(std::move(sfe));
+            }
+        }
+    }
+    return true;
+}
+
+bool ClearArchiveRootContents(FS_Archive arch, std::string& outError) {
+    std::vector<u16> rootU16 = Utf8ToUtf16Z("/");
+    FS_Path rootPath{PATH_UTF16, static_cast<u32>(rootU16.size() * sizeof(u16)), rootU16.data()};
+
+    struct TopEntry {
+        std::string path;
+        bool isDir = false;
+    };
+    std::vector<TopEntry> toDelete;
+
+    {
+        DirGuard dir;
+        Result rc = FSUSER_OpenDirectory(&dir.handle, arch, rootPath);
+        if (R_FAILED(rc)) {
+            outError = "FSUSER_OpenDirectory failed clearing save archive";
+            return false;
+        }
+        dir.open = true;
+
+        FS_DirectoryEntry entries[16]{};
+        for (;;) {
+            u32 readCount = 0;
+            rc = FSDIR_Read(dir.handle, &readCount, 16, entries);
+            if (R_FAILED(rc)) {
+                outError = "FSDIR_Read failed clearing save archive";
+                return false;
+            }
+            if (readCount == 0) break;
+            for (u32 i = 0; i < readCount; ++i) {
+                std::string ename = Utf16ZToUtf8(entries[i].name, 0x106);
+                if (ename.empty() || ename == "." || ename == "..") continue;
+                toDelete.push_back({std::string("/") + ename, (entries[i].attributes & FS_ATTRIBUTE_DIRECTORY) != 0});
+            }
+        }
+    }
+
+    for (const auto& item : toDelete) {
+        std::vector<u16> itemU16 = Utf8ToUtf16Z(item.path);
+        FS_Path itemPath{PATH_UTF16, static_cast<u32>(itemU16.size() * sizeof(u16)), itemU16.data()};
+        Result rc = item.isDir
+            ? FSUSER_DeleteDirectoryRecursively(arch, itemPath)
+            : FSUSER_DeleteFile(arch, itemPath);
+        if (R_FAILED(rc)) {
+            outError = "Failed clearing existing entry in save archive";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool EnsureArchiveParentDirs(
+    FS_Archive arch,
+    const std::string& cleanRelPath,
+    std::vector<std::string>& createdDirs,
+    std::string& outError) {
+
+    size_t pos = 1;
+    while (pos < cleanRelPath.size()) {
+        size_t slash = cleanRelPath.find('/', pos);
+        if (slash == std::string::npos) break;
+        std::string dirPath = cleanRelPath.substr(0, slash);
+        if (std::find(createdDirs.begin(), createdDirs.end(), dirPath) == createdDirs.end()) {
+            std::vector<u16> dirU16 = Utf8ToUtf16Z(dirPath);
+            FS_Path ap{PATH_UTF16, static_cast<u32>(dirU16.size() * sizeof(u16)), dirU16.data()};
+            Result rc = FSUSER_CreateDirectory(arch, ap, 0);
+            if (R_FAILED(rc) && R_SUMMARY(rc) != RS_INVALIDSTATE) {
+                DirGuard testDir;
+                if (R_FAILED(FSUSER_OpenDirectory(&testDir.handle, arch, ap))) {
+                    outError = "FSUSER_CreateDirectory failed during save restore";
+                    return false;
+                }
+                testDir.open = true;
+            }
+            createdDirs.push_back(dirPath);
+        }
+        pos = slash + 1;
+    }
+    return true;
+}
+#endif
+
+}  // namespace
+
+#ifdef __3DS__
+bool Ctr3dsSaveSwapHost::CheckTitleEligibleAndDuplicateData(
+    uint64_t titleId, uint8_t mediaType, bool& outDuplicateData, std::string& outError) {
+
+    outDuplicateData = false;
+    if (titleId == 0 || mediaType != MEDIATYPE_SD) {
+        outError = "Only installed SD digital 3DS titles support save profile swapping";
+        return false;
+    }
+
+    u32 archivePathData[3]{};
+    FillUserSaveArchivePath(titleId, archivePathData);
+    FS_Path archPath{PATH_BINARY, sizeof(archivePathData), archivePathData};
+
+    ArchiveGuard arch;
+    Result openRc = FSUSER_OpenArchive(&arch.handle, ARCHIVE_USER_SAVEDATA, archPath);
+    if (R_FAILED(openRc)) {
+        outError = "Title has no initialized User SaveData archive";
+        return false;
+    }
+    arch.open = true;
+
+    u32 totalSize = 0;
+    u32 dirs = 0;
+    u32 files = 0;
+    bool dup = false;
+    Result fmtRc = FSUSER_GetFormatInfo(&totalSize, &dirs, &files, &dup, ARCHIVE_USER_SAVEDATA, archPath);
+    if (R_FAILED(fmtRc)) {
+        outError = "FSUSER_GetFormatInfo failed";
+        return false;
+    }
+
+    outDuplicateData = dup;
+    if (!dup) {
+        outError = "Title SaveData archive has duplicateData=false";
+    }
+    return true;
+}
+
+bool Ctr3dsSaveSwapHost::ExportLiveSaveFiles(
+    uint64_t titleId, uint8_t mediaType, std::vector<aura::SaveFileEntry>& outFiles, std::string& outError) {
+
+    outFiles.clear();
+    if (titleId == 0 || mediaType != MEDIATYPE_SD) {
+        outError = "Only installed SD digital 3DS titles support save export";
+        return false;
+    }
+
+    u32 archivePathData[3]{};
+    FillUserSaveArchivePath(titleId, archivePathData);
+    ArchiveGuard arch;
+    Result rc = FSUSER_OpenArchive(
+        &arch.handle,
+        ARCHIVE_USER_SAVEDATA,
+        FS_Path{PATH_BINARY, sizeof(archivePathData), archivePathData});
+    if (R_FAILED(rc)) {
+        outError = "Failed opening User SaveData archive for export";
+        return false;
+    }
+    arch.open = true;
+
+    return ExportArchiveDirRecursive(arch.handle, "/", outFiles, outError);
+}
+
+bool Ctr3dsSaveSwapHost::WriteAndCommitLiveSaveFiles(
+    uint64_t titleId, uint8_t mediaType, const std::vector<aura::SaveFileEntry>& files, std::string& outError) {
+
+    if (titleId == 0 || mediaType != MEDIATYPE_SD) {
+        outError = "Only installed SD digital 3DS titles support save restore";
+        return false;
+    }
+
+    u32 archivePathData[3]{};
+    FillUserSaveArchivePath(titleId, archivePathData);
+    ArchiveGuard arch;
+    Result rc = FSUSER_OpenArchive(
+        &arch.handle,
+        ARCHIVE_USER_SAVEDATA,
+        FS_Path{PATH_BINARY, sizeof(archivePathData), archivePathData});
+    if (R_FAILED(rc)) {
+        outError = "Failed opening User SaveData archive for restore";
+        return false;
+    }
+    arch.open = true;
+
+    if (!ClearArchiveRootContents(arch.handle, outError)) {
+        return false;
+    }
+
+    std::vector<std::string> createdDirs;
+    for (const auto& f : files) {
+        std::string rel = f.relPath;
+        if (rel.empty()) continue;
+        if (rel.front() != '/') rel.insert(rel.begin(), '/');
+        if (rel.find("..") != std::string::npos) {
+            outError = "Rejected invalid relative save path";
+            return false;
+        }
+        if (!EnsureArchiveParentDirs(arch.handle, rel, createdDirs, outError)) {
+            return false;
+        }
+
+        std::vector<u16> fileU16 = Utf8ToUtf16Z(rel);
+        FS_Path filePath{PATH_UTF16, static_cast<u32>(fileU16.size() * sizeof(u16)), fileU16.data()};
+
+        FSUSER_DeleteFile(arch.handle, filePath);
+        rc = FSUSER_CreateFile(arch.handle, filePath, 0, static_cast<u64>(f.data.size()));
+        if (R_FAILED(rc)) {
+            outError = "FSUSER_CreateFile failed writing save archive";
+            return false;
+        }
+
+        FileGuard dstFile;
+        rc = FSUSER_OpenFile(&dstFile.handle, arch.handle, filePath, FS_OPEN_WRITE, 0);
+        if (R_FAILED(rc)) {
+            outError = "FSUSER_OpenFile failed writing save archive";
+            return false;
+        }
+        dstFile.open = true;
+
+        u64 offset = 0;
+        const u64 total = static_cast<u64>(f.data.size());
+        while (offset < total) {
+            u32 chunk = static_cast<u32>(std::min<u64>(32 * 1024, total - offset));
+            u32 written = 0;
+            rc = FSFILE_Write(
+                dstFile.handle,
+                &written,
+                offset,
+                f.data.data() + static_cast<size_t>(offset),
+                chunk,
+                FS_WRITE_FLUSH);
+            if (R_FAILED(rc) || written != chunk) {
+                outError = "FSFILE_Write failed writing save archive";
+                return false;
+            }
+            offset += written;
+        }
+    }
+
+    rc = FSUSER_ControlArchive(arch.handle, ARCHIVE_ACTION_COMMIT_SAVE_DATA, nullptr, 0, nullptr, 0);
+    if (R_FAILED(rc)) {
+        outError = "ARCHIVE_ACTION_COMMIT_SAVE_DATA failed";
+        return false;
+    }
+    return true;
+}
+
+bool Ctr3dsSaveSwapHost::DeleteSdSecureValue(uint64_t titleId, std::string& outError) {
+    if (titleId == 0) {
+        outError = "Invalid Title ID for secure value deletion";
+        return false;
+    }
+    u64 secInput = (static_cast<u64>(SECUREVALUE_SLOT_SD) << 32) | (titleId & 0x0FFFFFFFULL);
+    u8 existed = 0;
+    Result rc = FSUSER_ControlSecureSave(
+        SECURESAVE_ACTION_DELETE,
+        &secInput, sizeof(secInput),
+        &existed, sizeof(existed));
+    if (R_FAILED(rc) && R_SUMMARY(rc) != RS_NOTFOUND) {
+        char buf[64]{};
+        std::snprintf(buf, sizeof(buf), "FSUSER_ControlSecureSave failed (0x%08X)", static_cast<unsigned>(rc));
+        outError = buf;
+        return false;
+    }
+    return true;
+}
+#endif
+
+std::string MakeSwapTimestamp() {
+    time_t now = std::time(nullptr);
+    struct tm* tmNow = std::localtime(&now);
+    char tbuf[32] = "20261215_000000";
+    if (tmNow) {
+        std::snprintf(tbuf, sizeof(tbuf), "%04d%02d%02d_%02d%02d%02d",
+            tmNow->tm_year + 1900, tmNow->tm_mon + 1, tmNow->tm_mday,
+            tmNow->tm_hour, tmNow->tm_min, tmNow->tm_sec);
+    }
+    return std::string(tbuf);
+}
+
+std::optional<aura::ActiveSaveOwnerRecord> LookupActive3dsSaveOwner(
+    const std::string& sdRoot,
+    uint64_t titleId) {
+
+    if (sdRoot.empty() || titleId == 0) return std::nullopt;
+    const std::string path = aura::ActiveSaveOwnersFile(sdRoot);
+    aura_recover_atomic_file(path.c_str());
+    const std::string json = aura::swap_detail::ReadTextFile(path);
+    if (json.empty()) return std::nullopt;
+
+    const std::string tidHex = aura::FormatTitleId16Hex(titleId);
+    auto recs = aura::ParseActiveSaveOwners(json);
+    for (const auto& r : recs) {
+        if (r.titleIdHex == tidHex) return r;
+    }
+    return std::nullopt;
+}
+
+bool RecoverInterrupted3dsSaveSwap(
+    const std::string& sdRoot,
+    aura::ISaveSwapHost& host,
+    std::string& outNote) {
+
+    outNote.clear();
+    bool ok = aura::RecoverInterruptedSwap(sdRoot, host, outNote);
+    if (aura::ConsumeAndTrustPendingCtrLaunchSession(sdRoot, host)) {
+        AuraLog(LogLevel::Info, "Trusted completed Aura 3DS play session save fingerprint");
+    }
+    if (!outNote.empty()) {
+        AuraLog(LogLevel::Info, "3DS save recovery: " + outNote);
+    }
+    return ok;
+}
+
+aura::SwapResult SwapTitleSaveProfileOn3ds(
+    const std::string& sdRoot,
+    aura::ISaveSwapHost& host,
+    uint64_t titleId,
+    uint8_t mediaType,
+    const std::string& fromUid,
+    const std::string& toUid,
+    const std::string& timestamp) {
+
+    const std::string stamp = timestamp.empty() ? MakeSwapTimestamp() : timestamp;
+    aura::SwapResult res = aura::Swap3dsSaveProfile(sdRoot, host, titleId, mediaType, fromUid, toUid, stamp);
+    if (res.outcome == aura::SwapOutcome::Swapped) {
+        AuraLog(LogLevel::Info,
+            "Swapped 3DS save " + res.titleIdHex + ": " + res.outgoingUid + " -> " + res.incomingUid);
+    } else if (res.outcome == aura::SwapOutcome::QuarantinedNeedsOwnerChoice) {
+        AuraLog(LogLevel::Warn,
+            "Quarantined HOME Menu modified save for " + res.titleIdHex + " -> " + res.quarantineDir);
+    } else if (res.outcome == aura::SwapOutcome::StepFailed) {
+        AuraLog(LogLevel::Error,
+            "3DS save swap failed (" + res.titleIdHex + "): " + res.error);
+    }
+    return res;
+}
+
+std::vector<QuarantinedSaveEntry> ScanQuarantinedSaves(const std::string& sdRoot) {
+    std::vector<QuarantinedSaveEntry> out;
+    if (sdRoot.empty()) return out;
+
+    const std::string qRoot = JoinProfileSdPath(sdRoot, aura::ProfilePaths::QuarantineDir());
+    DIR* dir = opendir(qRoot.c_str());
+    if (!dir) return out;
+
+    struct dirent* ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+        if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
+        if (std::strncmp(ent->d_name, "._", 2) == 0) continue;
+
+        std::string name(ent->d_name);
+        if (name.size() < 16) continue;
+        std::string rawHex = name.substr(0, 16);
+        uint64_t tid = 0;
+        if (!ParseHex16(rawHex, tid)) continue;
+
+        std::string full = qRoot + "/" + name;
+        struct stat st{};
+        if (stat(full.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+
+        QuarantinedSaveEntry q;
+        q.quarantineDir = std::move(full);
+        q.titleIdHex = aura::FormatTitleId16Hex(tid);
+        q.titleId = tid;
+        if (name.size() > 17 && name[16] == '_') {
+            q.timestamp = name.substr(17);
+        } else if (name.size() > 16) {
+            q.timestamp = name.substr(16);
+        }
+        out.push_back(std::move(q));
+    }
+    closedir(dir);
+
+    std::sort(out.begin(), out.end(), [](const QuarantinedSaveEntry& a, const QuarantinedSaveEntry& b) {
+        if (a.titleIdHex != b.titleIdHex) return a.titleIdHex < b.titleIdHex;
+        return a.timestamp < b.timestamp;
+    });
+    return out;
+}
+
+bool ResolveQuarantinedSaveOn3ds(
+    const std::string& sdRoot,
+    const std::string& quarantineDir,
+    uint64_t titleId,
+    const std::string& assignedUid,
+    std::string& outError) {
+
+    bool ok = aura::ResolveQuarantinedSave(sdRoot, quarantineDir, titleId, assignedUid, outError);
+    if (ok) {
+        AuraLog(LogLevel::Info,
+            "Resolved quarantine " + aura::FormatTitleId16Hex(titleId) + " -> " +
+                aura::SanitizeProfileUid8(assignedUid));
+    } else {
+        AuraLog(LogLevel::Error,
+            "Failed resolving quarantine " + aura::FormatTitleId16Hex(titleId) + ": " + outError);
+    }
+    return ok;
+}
+
+SelectedCtrSaveInfo QuerySelectedCtrSaveInfo(
+    const std::string& sdRoot,
+    aura::ISaveSwapHost* host,
+    const TitleEntry& entry,
+    const aura::ProfilesManifest& manifest) {
+
+    SelectedCtrSaveInfo info;
+    info.titleId = entry.titleId;
+    info.mediaType = entry.mediaType;
+
+    if (entry.platform == PlatformKind::Slot1Cart || entry.mediaType == 2 ||
+        ((entry.platform == PlatformKind::Ctr3ds || entry.platform == PlatformKind::VirtualConsole) &&
+         entry.mediaType == 0)) {
+        info.status = CtrSaveSwapStatus::CartOrSharedSave;
+        return info;
+    }
+
+    if (!IsCtrSdEligibleKind(entry)) {
+        info.status = CtrSaveSwapStatus::NotApplicable;
+        return info;
+    }
+
+    if (host) {
+        bool dup = false;
+        std::string err;
+        if (!host->CheckTitleEligibleAndDuplicateData(entry.titleId, entry.mediaType, dup, err) || !dup) {
+            info.status = CtrSaveSwapStatus::DuplicateUnsupported;
+            return info;
+        }
+    }
+
+    info.status = CtrSaveSwapStatus::Eligible;
+    auto rec = LookupActive3dsSaveOwner(sdRoot, entry.titleId);
+    info.ownerUid = rec ? rec->ownerUid : ResolveOwnerFallbackUid(manifest);
+    info.ownerDisplay = ResolveProfileDisplayName(manifest, info.ownerUid);
+    return info;
+}
+
+bool PrepareCtr3dsSaveBeforeLaunch(
+    const std::string& sdRoot,
+    aura::ISaveSwapHost& host,
+    const TitleEntry& entry,
+    const aura::ProfilesManifest& manifest,
+    const std::string& timestamp,
+    aura::SwapResult& outSwapResult,
+    bool& outBlockedByQuarantine,
+    std::string& outError) {
+
+    outBlockedByQuarantine = false;
+    outSwapResult = aura::SwapResult{};
+    outError.clear();
+
+    if (!IsCtrSdEligibleKind(entry)) {
+        return true;
+    }
+
+    const auto quarantines = ScanQuarantinedSaves(sdRoot);
+    for (const auto& q : quarantines) {
+        if (q.titleId == entry.titleId) {
+            outBlockedByQuarantine = true;
+            outError = "Quarantined save needs owner selection";
+            return false;
+        }
+    }
+
+    bool duplicateData = false;
+    std::string checkErr;
+    if (!host.CheckTitleEligibleAndDuplicateData(entry.titleId, entry.mediaType, duplicateData, checkErr) ||
+        !duplicateData) {
+        return true;
+    }
+
+    const std::string activeUid = aura::SanitizeProfileUid8(manifest.activeUid);
+    const std::string ownerFallbackUid = ResolveOwnerFallbackUid(manifest);
+    const auto ownerRec = LookupActive3dsSaveOwner(sdRoot, entry.titleId);
+    const std::string outgoingUid = ownerRec ? ownerRec->ownerUid : ownerFallbackUid;
+
+    if (outgoingUid == activeUid) {
+        outSwapResult.outcome = aura::SwapOutcome::NoOpSameProfile;
+        outSwapResult.titleIdHex = aura::FormatTitleId16Hex(entry.titleId);
+        outSwapResult.outgoingUid = outgoingUid;
+        outSwapResult.incomingUid = activeUid;
+        return true;
+    }
+
+    outSwapResult = SwapTitleSaveProfileOn3ds(
+        sdRoot,
+        host,
+        entry.titleId,
+        entry.mediaType,
+        outgoingUid,
+        activeUid,
+        timestamp);
+
+    if (outSwapResult.outcome == aura::SwapOutcome::Swapped ||
+        outSwapResult.outcome == aura::SwapOutcome::NoOpSameProfile) {
+        return true;
+    }
+    if (outSwapResult.outcome == aura::SwapOutcome::QuarantinedNeedsOwnerChoice) {
+        outBlockedByQuarantine = true;
+        outError = outSwapResult.error;
+        return false;
+    }
+
+    outError = outSwapResult.error.empty() ? "3DS save profile swap failed" : outSwapResult.error;
+    return false;
+}
+
+#ifdef __3DS__
+bool RecoverInterrupted3dsSaveSwap(const std::string& sdRoot, std::string& outNote) {
+    Ctr3dsSaveSwapHost host;
+    return RecoverInterrupted3dsSaveSwap(sdRoot, host, outNote);
+}
+
+aura::SwapResult SwapTitleSaveProfileOn3ds(
+    const std::string& sdRoot,
+    uint64_t titleId,
+    uint8_t mediaType,
+    const std::string& fromUid,
+    const std::string& toUid,
+    const std::string& timestamp) {
+
+    Ctr3dsSaveSwapHost host;
+    return SwapTitleSaveProfileOn3ds(sdRoot, host, titleId, mediaType, fromUid, toUid, timestamp);
+}
+
+SelectedCtrSaveInfo QuerySelectedCtrSaveInfo(
+    const std::string& sdRoot,
+    const TitleEntry& entry,
+    const aura::ProfilesManifest& manifest) {
+
+    Ctr3dsSaveSwapHost host;
+    return QuerySelectedCtrSaveInfo(sdRoot, &host, entry, manifest);
+}
+
+bool PrepareCtr3dsSaveBeforeLaunch(
+    const std::string& sdRoot,
+    const TitleEntry& entry,
+    const aura::ProfilesManifest& manifest,
+    aura::SwapResult& outSwapResult,
+    bool& outBlockedByQuarantine,
+    std::string& outError) {
+
+    Ctr3dsSaveSwapHost host;
+    return PrepareCtr3dsSaveBeforeLaunch(
+        sdRoot, host, entry, manifest, MakeSwapTimestamp(), outSwapResult, outBlockedByQuarantine, outError);
+}
+#endif
+
+}  // namespace aura3ds

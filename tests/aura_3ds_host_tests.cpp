@@ -12,6 +12,7 @@
 #include "aura3ds/push_protocol.hpp"
 #include "aura3ds/qr_scanner.hpp"
 #include "aura3ds/save_manager.hpp"
+#include "aura3ds/save_profile_swap.hpp"
 #include "aura3ds/state.hpp"
 #include "aura3ds/title_scanner.hpp"
 
@@ -926,6 +927,229 @@ void TestMultiProfilesPinThemesSaveTransferAndSharedBadge() {
     ++gPassed;
 }
 
+class Mock3dsSaveSwapHost final : public aura::ISaveSwapHost {
+public:
+    struct TitleArchive {
+        bool initialized = true;
+        bool duplicateData = true;
+        std::vector<aura::SaveFileEntry> files;
+    };
+
+    std::vector<std::pair<uint64_t, TitleArchive>> archives;
+    int deleteSecureValueCalls = 0;
+    uint64_t lastDeletedSecureTid = 0;
+
+    TitleArchive* Find(uint64_t tid) {
+        for (auto& kv : archives) {
+            if (kv.first == tid) return &kv.second;
+        }
+        return nullptr;
+    }
+
+    bool CheckTitleEligibleAndDuplicateData(
+        uint64_t titleId, uint8_t mediaType, bool& outDuplicateData, std::string& outError) override {
+        outDuplicateData = false;
+        if (titleId == 0 || mediaType != 1) {
+            outError = "Only SD digital 3DS titles supported";
+            return false;
+        }
+        TitleArchive* a = Find(titleId);
+        if (!a || !a->initialized) {
+            outError = "Title archive uninitialized";
+            return false;
+        }
+        outDuplicateData = a->duplicateData;
+        return true;
+    }
+
+    bool ExportLiveSaveFiles(
+        uint64_t titleId, uint8_t mediaType, std::vector<aura::SaveFileEntry>& outFiles, std::string& outError) override {
+        outFiles.clear();
+        if (titleId == 0 || mediaType != 1) {
+            outError = "Only SD digital 3DS titles supported";
+            return false;
+        }
+        TitleArchive* a = Find(titleId);
+        if (!a || !a->initialized) {
+            outError = "Title archive uninitialized";
+            return false;
+        }
+        outFiles = a->files;
+        return true;
+    }
+
+    bool WriteAndCommitLiveSaveFiles(
+        uint64_t titleId, uint8_t mediaType, const std::vector<aura::SaveFileEntry>& files, std::string& outError) override {
+        if (titleId == 0 || mediaType != 1) {
+            outError = "Only SD digital 3DS titles supported";
+            return false;
+        }
+        TitleArchive* a = Find(titleId);
+        if (!a || !a->initialized) {
+            outError = "Title archive uninitialized";
+            return false;
+        }
+        a->files = files;
+        return true;
+    }
+
+    bool DeleteSdSecureValue(uint64_t titleId, std::string& outError) override {
+        if (titleId == 0) {
+            outError = "Invalid Title ID";
+            return false;
+        }
+        ++deleteSecureValueCalls;
+        lastDeletedSecureTid = titleId;
+        return true;
+    }
+};
+
+std::vector<uint8_t> MakeBytes(const char* s) {
+    size_t len = std::strlen(s);
+    return std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(s), reinterpret_cast<const uint8_t*>(s) + len);
+}
+
+void Test3dsSaveProfileSwapAndRecovery() {
+    using namespace aura3ds;
+
+    // 1. Verify asymmetric ARCHIVE_EXTDATA backup block is completely removed from save_manager.cpp
+    {
+        std::ifstream smfs("source/save_manager.cpp");
+        CHECK(smfs.good());
+        std::ostringstream smbuf;
+        smbuf << smfs.rdbuf();
+        CHECK(smbuf.str().find("ARCHIVE_EXTDATA") == std::string::npos);
+    }
+
+    const std::string pidStr = std::to_string(static_cast<unsigned>(getpid()));
+    const std::string sdRoot = "/tmp/aura_test_3ds_swap_" + pidStr;
+    aura::swap_detail::RemoveDirRecursive(sdRoot);
+
+    const uint64_t tidEligible = 0x00040000000EC300ULL;
+    const uint64_t tidNoDup = 0x000400000018A400ULL;
+    const uint64_t tidCart = 0x000400000011C500ULL;
+
+    Mock3dsSaveSwapHost host;
+    host.archives.push_back({tidEligible, {true, true, {{"/main.dat", MakeBytes("OWNER_SAVE_V1")}}}});
+    host.archives.push_back({tidNoDup, {true, false, {{"/save.bin", MakeBytes("NODUP")}}}});
+    host.archives.push_back({tidCart, {true, true, {{"/cart.sav", MakeBytes("CART")}}}});
+
+    aura::ProfilesManifest manifest;
+    manifest.profiles.push_back(aura::DefaultOwnerProfile());
+    aura::UserProfile alice = aura::DefaultOwnerProfile();
+    alice.uid8 = "alice002";
+    alice.displayName = "Alice";
+    alice.isOwner = false;
+    manifest.profiles.push_back(alice);
+    manifest.activeUid = "alice002";
+
+    // 2. Eligibility checks: reject cart (mediaType=2) and duplicateData=false
+    auto cartSwap = SwapTitleSaveProfileOn3ds(sdRoot, host, tidCart, 2, "owner001", "alice002");
+    CHECK(cartSwap.outcome == aura::SwapOutcome::IneligibleTitle);
+    auto noDupSwap = SwapTitleSaveProfileOn3ds(sdRoot, host, tidNoDup, 1, "owner001", "alice002");
+    CHECK(noDupSwap.outcome == aura::SwapOutcome::DuplicateDataUnsupported);
+
+    TitleEntry cartEntry{};
+    cartEntry.titleId = tidCart;
+    cartEntry.mediaType = 2;
+    cartEntry.platform = PlatformKind::Slot1Cart;
+    CHECK(QuerySelectedCtrSaveInfo(sdRoot, &host, cartEntry, manifest).status == CtrSaveSwapStatus::CartOrSharedSave);
+
+    TitleEntry noDupEntry{};
+    noDupEntry.titleId = tidNoDup;
+    noDupEntry.mediaType = 1;
+    noDupEntry.platform = PlatformKind::Ctr3ds;
+    CHECK(QuerySelectedCtrSaveInfo(sdRoot, &host, noDupEntry, manifest).status == CtrSaveSwapStatus::DuplicateUnsupported);
+
+    TitleEntry eligibleEntry{};
+    eligibleEntry.titleId = tidEligible;
+    eligibleEntry.mediaType = 1;
+    eligibleEntry.platform = PlatformKind::Ctr3ds;
+    auto elInfo = QuerySelectedCtrSaveInfo(sdRoot, &host, eligibleEntry, manifest);
+    CHECK(elInfo.status == CtrSaveSwapStatus::Eligible);
+    CHECK(elInfo.ownerUid == "owner001");
+
+    // 3. Pre-launch swap for Alice: Owner -> Alice (fresh empty slot), secure value deleted
+    aura::SwapResult swapRes;
+    bool blockedByQuarantine = false;
+    std::string err;
+    CHECK(PrepareCtr3dsSaveBeforeLaunch(
+        sdRoot, host, eligibleEntry, manifest, "20261215_120000", swapRes, blockedByQuarantine, err));
+    CHECK(!blockedByQuarantine);
+    CHECK(swapRes.outcome == aura::SwapOutcome::Swapped);
+    CHECK(host.deleteSecureValueCalls == 1);
+    CHECK(host.lastDeletedSecureTid == tidEligible);
+    CHECK(host.Find(tidEligible)->files.empty());  // Alice starts with fresh save slot
+    auto ownerRec = LookupActive3dsSaveOwner(sdRoot, tidEligible);
+    CHECK(ownerRec.has_value() && ownerRec->ownerUid == "alice002");
+
+    // 4. Aura launch session trust: Alice plays & updates live save, next boot trusts it without quarantine
+    CHECK(aura::RecordAuraCtrLaunchSession(sdRoot, tidEligible, "alice002"));
+    host.Find(tidEligible)->files = {{"/main.dat", MakeBytes("ALICE_SAVE_V1")}};
+    std::string bootNote;
+    CHECK(RecoverInterrupted3dsSaveSwap(sdRoot, host, bootNote));
+    CHECK(ScanQuarantinedSaves(sdRoot).empty());
+    ownerRec = LookupActive3dsSaveOwner(sdRoot, tidEligible);
+    CHECK(ownerRec.has_value() && ownerRec->ownerUid == "alice002");
+    CHECK(ownerRec->sha256Hex == aura::ComputeSaveFingerprint(host.Find(tidEligible)->files));
+
+    // 5. HOME Menu external edit -> Quarantine blocks launch -> Quarantine Owner Picker resolves cleanly
+    host.Find(tidEligible)->files = {{"/main.dat", MakeBytes("HOME_MENU_EDIT")}};
+    manifest.activeUid = "owner001";
+    CHECK(!PrepareCtr3dsSaveBeforeLaunch(
+        sdRoot, host, eligibleEntry, manifest, "20261215_120500", swapRes, blockedByQuarantine, err));
+    CHECK(blockedByQuarantine);
+    CHECK(swapRes.outcome == aura::SwapOutcome::QuarantinedNeedsOwnerChoice);
+    // Live save must NOT have been overwritten
+    CHECK(host.Find(tidEligible)->files.size() == 1);
+    CHECK(host.Find(tidEligible)->files[0].data == MakeBytes("HOME_MENU_EDIT"));
+
+    auto qList = ScanQuarantinedSaves(sdRoot);
+    CHECK(qList.size() == 1);
+    CHECK(qList[0].titleId == tidEligible);
+    CHECK(qList[0].titleIdHex == "00040000000EC300");
+    CHECK(qList[0].timestamp == "20261215_120500");
+
+    // Assign quarantine to Alice -> moves quarantined save to Alice's profile & clears quarantine
+    std::string qErr;
+    CHECK(ResolveQuarantinedSaveOn3ds(sdRoot, qList[0].quarantineDir, qList[0].titleId, "alice002", qErr));
+    CHECK(ScanQuarantinedSaves(sdRoot).empty());
+
+    // Now Owner launches cleanly: Alice's quarantined/assigned save is archived, Owner's V1 save returns!
+    CHECK(PrepareCtr3dsSaveBeforeLaunch(
+        sdRoot, host, eligibleEntry, manifest, "20261215_120600", swapRes, blockedByQuarantine, err));
+    CHECK(!blockedByQuarantine);
+    CHECK(swapRes.outcome == aura::SwapOutcome::Swapped);
+    CHECK(host.Find(tidEligible)->files.size() == 1);
+    CHECK(host.Find(tidEligible)->files[0].data == MakeBytes("OWNER_SAVE_V1"));
+    ownerRec = LookupActive3dsSaveOwner(sdRoot, tidEligible);
+    CHECK(ownerRec.has_value() && ownerRec->ownerUid == "owner001");
+
+    // 6. Interrupted swap boot recovery:
+    // 6a. Simulated crash at Step 4 (live committed to Alice, before secure value delete & cleanup) -> completes forward
+    auto crash4 = aura::Swap3dsSaveProfile(
+        sdRoot, host, tidEligible, 1, "owner001", "alice002", "20261215_121000", 4);
+    CHECK(crash4.outcome == aura::SwapOutcome::StepFailed);
+    int secBefore = host.deleteSecureValueCalls;
+    CHECK(RecoverInterrupted3dsSaveSwap(sdRoot, host, bootNote));
+    CHECK(host.deleteSecureValueCalls == secBefore + 1);
+    ownerRec = LookupActive3dsSaveOwner(sdRoot, tidEligible);
+    CHECK(ownerRec.has_value() && ownerRec->ownerUid == "alice002");
+    CHECK(host.Find(tidEligible)->files[0].data == MakeBytes("HOME_MENU_EDIT"));
+
+    // 6b. Simulated crash at Step 3 (journal written, before live commit) -> rolls back cleanly to Alice
+    auto crash3 = aura::Swap3dsSaveProfile(
+        sdRoot, host, tidEligible, 1, "alice002", "owner001", "20261215_121500", 3);
+    CHECK(crash3.outcome == aura::SwapOutcome::StepFailed);
+    CHECK(RecoverInterrupted3dsSaveSwap(sdRoot, host, bootNote));
+    ownerRec = LookupActive3dsSaveOwner(sdRoot, tidEligible);
+    CHECK(ownerRec.has_value() && ownerRec->ownerUid == "alice002");
+    CHECK(host.Find(tidEligible)->files[0].data == MakeBytes("HOME_MENU_EDIT"));
+
+    aura::swap_detail::RemoveDirRecursive(sdRoot);
+    ++gPassed;
+}
+
 }  // namespace
 
 int main() {
@@ -942,6 +1166,7 @@ int main() {
     TestTactileAudioShelvesSpotlightDayNightAndMemories();
     TestBackdropFxLoaderControllerAndPushV2();
     TestMultiProfilesPinThemesSaveTransferAndSharedBadge();
+    Test3dsSaveProfileSwapAndRecovery();
 
     std::printf("=== Aura 3DS Host Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;

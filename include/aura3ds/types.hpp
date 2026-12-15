@@ -92,6 +92,7 @@ enum class AppView : uint8_t {
     SystemSheet,
     Memories,
     ProfilePicker,
+    QuarantinePicker,
 };
 
 struct NoteStroke {

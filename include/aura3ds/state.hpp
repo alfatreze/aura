@@ -13,6 +13,7 @@
 #include "aura3ds/net_receiver.hpp"
 #include "aura3ds/qr_scanner.hpp"
 #include "aura3ds/save_manager.hpp"
+#include "aura3ds/save_profile_swap.hpp"
 #include "aura3ds/types.hpp"
 
 #include <array>
@@ -140,6 +141,13 @@ struct AuraAppState {
     bool requestSaveProfiles = false;
     bool requestCreateProfileKeyboard = false;
     std::string profileSaveTransferTargetUid;
+    std::vector<QuarantinedSaveEntry> quarantinedSaves;
+    size_t quarantineProfileCursor = 0;
+    bool requestResolveQuarantine = false;
+    std::string resolveQuarantineUid;
+    SelectedCtrSaveInfo selectedCtrSaveInfo;
+    bool requestSwapCtrSave = false;
+    bool requestRefreshCtrSaveInfo = false;
 #ifdef __3DS__
     std::string profileSdRoot = "sdmc:";
 #else

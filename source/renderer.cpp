@@ -241,7 +241,7 @@ inline void ComputeHeroCaseGeometry(
     if (st.view == AppView::AuraInstaller || st.view == AppView::LibraryManager ||
         st.view == AppView::ActivityLog || st.view == AppView::GameNotes ||
         st.view == AppView::SystemSheet || st.view == AppView::Memories ||
-        st.view == AppView::ProfilePicker) {
+        st.view == AppView::ProfilePicker || st.view == AppView::QuarantinePicker) {
         return;
     }
     float bob = st.settings.reducedMotion ? 0.0f : (std::sin(st.floatTimeSec * 2.2f) * 3.5f);
@@ -888,6 +888,29 @@ void DrawTopScreenForEye(
         std::string titleLine = "Library Cache: " + std::to_string(st.library.size()) +
             " titles · Orphans: " + std::to_string(st.lastOrphanReport.orphanUserTickets);
         DrawTextC2D(buf, font, 40, 172, 0.36f, ToC2D(sub), C2D_AlignLeft, titleLine.c_str());
+    } else if (st.view == AppView::QuarantinePicker) {
+        DrawRoundedRect(26, 36, 348, 170, 16, cardBg);
+        DrawRoundedOutline(26, 36, 348, 170, 16, 1.5f, C2D_Color32(245, 168, 48, 240));
+        DrawTextC2D(buf, font, 200, 48, 0.50f, ToC2D(txt), C2D_AlignCenter, "Quarantined 3DS Save");
+        DrawTextC2D(buf, font, 200, 72, 0.35f, C2D_Color32(245, 168, 48, 255), C2D_AlignCenter,
+            "Save changed outside Aura (HOME Menu)");
+        if (!st.quarantinedSaves.empty()) {
+            const auto& q = st.quarantinedSaves.front();
+            std::string titleName = q.titleIdHex;
+            for (const auto& t : st.library) {
+                if (t.titleId == q.titleId) {
+                    titleName = t.name;
+                    break;
+                }
+            }
+            DrawTextC2D(buf, font, 200, 100, 0.44f, ToC2D(txt), C2D_AlignCenter, titleName.c_str());
+            DrawTextC2D(buf, font, 200, 124, 0.34f, ToC2D(sub), C2D_AlignCenter,
+                ("Title ID: " + q.titleIdHex + (q.timestamp.empty() ? "" : (" · " + q.timestamp))).c_str());
+        }
+        DrawTextC2D(buf, font, 200, 154, 0.34f, ToC2D(accInk), C2D_AlignCenter,
+            "Pick which profile owns this save (zero overwrite)");
+        DrawTextC2D(buf, font, 200, 176, 0.32f, ToC2D(sub), C2D_AlignCenter,
+            "Other profiles remain safely isolated.");
     } else if (sel) {
         // Default Hero Stage: Floating Glass Prism Case + Frosted Widescreen Metadata Card
         float bob = st.settings.reducedMotion ? 0.0f : (std::sin(st.floatTimeSec * 2.2f) * 3.5f);
@@ -1144,10 +1167,28 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
         DrawRoundedRect(38, 10, 272, 220, 14, cardBg);
         DrawRoundedOutline(38, 10, 272, 220, 14, 1.0f, cardBorder);
         DrawTextC2D(buf, font, 52, 20, 0.44f, ToC2D(txt), C2D_AlignLeft, sel->name.c_str());
-        if (AuraController::IsSharedSaveTitle(*sel)) {
-            DrawRoundedRect(206, 18, 72, 16, 8, pillBg);
-            DrawRoundedOutline(206, 18, 72, 16, 8, 1.0f, cardBorder);
-            DrawTextC2D(buf, font, 242, 20, 0.29f, ToC2D(sub), C2D_AlignCenter, "Shared Save");
+        if (st.selectedCtrSaveInfo.status == CtrSaveSwapStatus::Eligible) {
+            std::string ownerShort = st.selectedCtrSaveInfo.ownerDisplay;
+            if (ownerShort.size() > 8) {
+                ownerShort.resize(7);
+                ownerShort.push_back('.');
+            }
+            std::string badge = "Save: " + ownerShort;
+            DrawRoundedRect(188, 18, 92, 16, 8, ToC2D(accInk, 48));
+            DrawRoundedOutline(188, 18, 92, 16, 8, 1.0f, ToC2D(accInk, 190));
+            DrawTextC2D(buf, font, 234, 20, 0.28f, ToC2D(accInk), C2D_AlignCenter, badge.c_str());
+        } else if (st.selectedCtrSaveInfo.status == CtrSaveSwapStatus::DuplicateUnsupported) {
+            DrawRoundedRect(172, 18, 110, 16, 8, pillBg);
+            DrawRoundedOutline(172, 18, 110, 16, 8, 1.0f, cardBorder);
+            DrawTextC2D(buf, font, 227, 20, 0.26f, ToC2D(sub), C2D_AlignCenter, "3DS Swap Unsupported");
+        } else if (st.selectedCtrSaveInfo.status == CtrSaveSwapStatus::CartOrSharedSave ||
+                   AuraController::IsSharedSaveTitle(*sel)) {
+            const char* lbl = (sel->platform == PlatformKind::Slot1Cart || sel->mediaType == 2 || sel->mediaType == 0)
+                ? "Cart / Shared Save"
+                : "Shared Save";
+            DrawRoundedRect(184, 18, 96, 16, 8, pillBg);
+            DrawRoundedOutline(184, 18, 96, 16, 8, 1.0f, cardBorder);
+            DrawTextC2D(buf, font, 232, 20, 0.26f, ToC2D(sub), C2D_AlignCenter, lbl);
         }
         DrawTextC2D(buf, font, 296, 20, 0.40f, ToC2D(sub), C2D_AlignRight, "B");
 
@@ -1219,19 +1260,50 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
                 DrawRoundedRect(52, 194, 240, 22, 9, delCol);
                 DrawTextC2D(buf, font, 172, 198, 0.33f, C2D_Color32(255, 255, 255, 255), C2D_AlignCenter,
                     st.requestUninstallConfirm ? "Confirm Uninstall Title" : "Uninstall Title");
-            } else {
-                DrawTextC2D(buf, font, 52, 50, 0.40f, ToC2D(accInk), C2D_AlignLeft, "< Back to Options");
+            } else if (st.selectedCtrSaveInfo.status == CtrSaveSwapStatus::Eligible) {
+                DrawTextC2D(buf, font, 52, 44, 0.38f, ToC2D(accInk), C2D_AlignLeft, "< Back to Options");
                 std::string tidHex = aura::FormatTitleIdHex(sel->titleId);
-                DrawTextC2D(buf, font, 52, 80, 0.36f, ToC2D(sub), C2D_AlignLeft, ("Title ID: " + tidHex).c_str());
-                DrawTextC2D(buf, font, 52, 100, 0.36f, ToC2D(sub), C2D_AlignLeft, ("Code: " + sel->productCode + " · Slot " + std::to_string(sel->saveSlot)).c_str());
-                DrawTextC2D(buf, font, 52, 120, 0.36f, ToC2D(sub), C2D_AlignLeft, ("Size: " + AuraController::FormatBytesHuman(sel->sizeBytes)).c_str());
-                DrawRoundedRect(52, 142, 114, 24, 10, ToC2D(accInk));
-                DrawTextC2D(buf, font, 109, 146, 0.35f, ToC2D(onAcc), C2D_AlignCenter, "Backup Save");
-                DrawRoundedRect(178, 142, 114, 24, 10, pillBg);
-                DrawTextC2D(buf, font, 235, 146, 0.35f, ToC2D(txt), C2D_AlignCenter, "Restore Save...");
+                DrawTextC2D(buf, font, 52, 64, 0.33f, ToC2D(sub), C2D_AlignLeft, ("Title ID: " + tidHex).c_str());
+                DrawTextC2D(buf, font, 52, 80, 0.33f, ToC2D(sub), C2D_AlignLeft, ("Code: " + sel->productCode + " · Slot " + std::to_string(sel->saveSlot)).c_str());
+                std::string sizeOwner = "Size: " + AuraController::FormatBytesHuman(sel->sizeBytes) +
+                    " · Save: " + st.selectedCtrSaveInfo.ownerDisplay;
+                DrawTextC2D(buf, font, 52, 96, 0.33f, ToC2D(accInk), C2D_AlignLeft, sizeOwner.c_str());
+
+                DrawRoundedRect(52, 116, 114, 22, 9, ToC2D(accInk));
+                DrawTextC2D(buf, font, 109, 120, 0.33f, ToC2D(onAcc), C2D_AlignCenter, "Backup Save");
+                DrawRoundedRect(178, 116, 114, 22, 9, pillBg);
+                DrawTextC2D(buf, font, 235, 120, 0.33f, ToC2D(txt), C2D_AlignCenter, "Restore Save...");
+
+                const auto& actProf = controller.ActiveProfile();
+                std::string swapLbl = (st.selectedCtrSaveInfo.ownerUid == actProf.uid8)
+                    ? ("Swap 3DS Save (" + actProf.displayName + ")")
+                    : ("Swap 3DS Save -> " + actProf.displayName);
+                DrawRoundedRect(52, 144, 240, 24, 9, ToC2D(accInk, 54));
+                DrawRoundedOutline(52, 144, 240, 24, 9, 1.0f, ToC2D(accInk, 210));
+                DrawTextC2D(buf, font, 172, 149, 0.34f, ToC2D(accInk), C2D_AlignCenter, swapLbl.c_str());
+
                 u32 delCol = st.requestUninstallConfirm ? C2D_Color32(235, 48, 72, 245) : C2D_Color32(215, 72, 96, 215);
-                DrawRoundedRect(52, 174, 240, 24, 10, delCol);
-                DrawTextC2D(buf, font, 172, 178, 0.35f, C2D_Color32(255, 255, 255, 255), C2D_AlignCenter,
+                DrawRoundedRect(52, 176, 240, 24, 9, delCol);
+                DrawTextC2D(buf, font, 172, 181, 0.34f, C2D_Color32(255, 255, 255, 255), C2D_AlignCenter,
+                    st.requestUninstallConfirm ? "Confirm Uninstall Title" : "Uninstall Title");
+            } else {
+                DrawTextC2D(buf, font, 52, 48, 0.40f, ToC2D(accInk), C2D_AlignLeft, "< Back to Options");
+                std::string tidHex = aura::FormatTitleIdHex(sel->titleId);
+                DrawTextC2D(buf, font, 52, 74, 0.34f, ToC2D(sub), C2D_AlignLeft, ("Title ID: " + tidHex).c_str());
+                DrawTextC2D(buf, font, 52, 92, 0.34f, ToC2D(sub), C2D_AlignLeft, ("Code: " + sel->productCode + " · Slot " + std::to_string(sel->saveSlot)).c_str());
+                DrawTextC2D(buf, font, 52, 110, 0.34f, ToC2D(sub), C2D_AlignLeft, ("Size: " + AuraController::FormatBytesHuman(sel->sizeBytes)).c_str());
+                if (st.selectedCtrSaveInfo.status == CtrSaveSwapStatus::CartOrSharedSave) {
+                    DrawTextC2D(buf, font, 52, 126, 0.31f, ToC2D(sub), C2D_AlignLeft, "Cart / Shared Save (3DS swap N/A)");
+                } else if (st.selectedCtrSaveInfo.status == CtrSaveSwapStatus::DuplicateUnsupported) {
+                    DrawTextC2D(buf, font, 52, 126, 0.31f, ToC2D(sub), C2D_AlignLeft, "3DS Swap Unsupported (duplicateData=off)");
+                }
+                DrawRoundedRect(52, 144, 114, 24, 10, ToC2D(accInk));
+                DrawTextC2D(buf, font, 109, 149, 0.35f, ToC2D(onAcc), C2D_AlignCenter, "Backup Save");
+                DrawRoundedRect(178, 144, 114, 24, 10, pillBg);
+                DrawTextC2D(buf, font, 235, 149, 0.35f, ToC2D(txt), C2D_AlignCenter, "Restore Save...");
+                u32 delCol = st.requestUninstallConfirm ? C2D_Color32(235, 48, 72, 245) : C2D_Color32(215, 72, 96, 215);
+                DrawRoundedRect(52, 176, 240, 24, 10, delCol);
+                DrawTextC2D(buf, font, 172, 181, 0.35f, C2D_Color32(255, 255, 255, 255), C2D_AlignCenter,
                     st.requestUninstallConfirm ? "Confirm Uninstall Title" : "Uninstall Title");
             }
         }
@@ -1681,6 +1753,42 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             DrawRoundedRect(170, 170, 112, 28, 11, pillBg);
             DrawTextC2D(buf, font, 226, 177, 0.36f, ToC2D(sub), C2D_AlignCenter, "Cancel");
         }
+    } else if (st.view == AppView::QuarantinePicker) {
+        DrawTextC2D(buf, font, 14, 7, 0.42f, ToC2D(txt), C2D_AlignLeft, "Assign Save Owner");
+        DrawRoundedRect(242, 5, 68, 20, 10, pillBg);
+        DrawTextC2D(buf, font, 276, 8, 0.32f, ToC2D(sub), C2D_AlignCenter, "Defer (B)");
+
+        const auto& profs = st.profilesManifest.profiles;
+        for (size_t i = 0; i < std::min<size_t>(profs.size(), 8); ++i) {
+            const auto& p = profs[i];
+            size_t col = i % 2;
+            size_t row = i / 2;
+            float px = 10.0f + static_cast<float>(col) * 152.0f;
+            float py = 32.0f + static_cast<float>(row) * 40.0f;
+            bool selected = (i == st.quarantineProfileCursor);
+
+            DrawRoundedRect(px, py, 148, 36, 10, selected ? ToC2D(p.accentColor, 48) : cardBg);
+            DrawRoundedOutline(px, py, 148, 36, 10, selected ? 1.8f : 1.0f,
+                selected ? ToC2D(p.accentColor, 240) : cardBorder);
+
+            C2D_DrawCircleSolid(px + 18, py + 18, 0.5f, 10.5f, ToC2D(p.accentColor, 255));
+            char initCh[2] = { p.displayName.empty() ? 'P' : p.displayName[0], '\0' };
+            DrawTextC2D(buf, font, px + 18, py + 11, 0.38f,
+                ToC2D(aura::ContrastOnAccentFill(p.accentColor)), C2D_AlignCenter, initCh);
+
+            std::string pName = p.displayName;
+            if (pName.size() > 11) {
+                pName.resize(10);
+                pName.push_back('.');
+            }
+            DrawTextC2D(buf, font, px + 34, py + 5, 0.35f, ToC2D(txt), C2D_AlignLeft, pName.c_str());
+            DrawTextC2D(buf, font, px + 34, py + 20, 0.27f,
+                selected ? ToC2D(accInk) : ToC2D(sub), C2D_AlignLeft,
+                p.isOwner ? "Owner · Tap to assign" : "Player · Tap to assign");
+        }
+
+        DrawRoundedRect(14, 202, 292, 28, 12, ToC2D(accInk));
+        DrawTextC2D(buf, font, 160, 209, 0.36f, ToC2D(onAcc), C2D_AlignCenter, "Assign Quarantine to Selected (A)");
     }
 }
 #endif
@@ -1934,8 +2042,8 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
                     }
                     return;
                 }
-            } else {
-                if (ty >= 140 && ty <= 168) {
+            } else if (st.selectedCtrSaveInfo.status == CtrSaveSwapStatus::Eligible) {
+                if (ty >= 114 && ty <= 139) {
                     if (tx >= 52 && tx <= 166) {
                         controller.State().requestCustomBackupLabel = true;
                         return;
@@ -1950,7 +2058,42 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
                         return;
                     }
                 }
-                if (ty >= 172 && ty <= 202 && tx >= 52 && tx <= 292) {
+                if (ty >= 142 && ty <= 170 && tx >= 52 && tx <= 292) {
+                    controller.State().requestSwapCtrSave = true;
+                    return;
+                }
+                if (ty >= 174 && ty <= 204 && tx >= 52 && tx <= 292) {
+                    std::string lockReason;
+                    if (!controller.CanAccessAdminAction(lockReason)) {
+                        controller.ShowToast(lockReason);
+                        return;
+                    }
+                    if (!controller.State().requestUninstallConfirm) {
+                        controller.State().requestUninstallConfirm = true;
+                        controller.ShowToast("Tap Confirm Uninstall to delete");
+                    } else {
+                        controller.State().requestUninstallConfirm = false;
+                        controller.State().requestUninstallSelected = true;
+                    }
+                    return;
+                }
+            } else {
+                if (ty >= 142 && ty <= 170) {
+                    if (tx >= 52 && tx <= 166) {
+                        controller.State().requestCustomBackupLabel = true;
+                        return;
+                    }
+                    if (tx >= 178 && tx <= 292) {
+                        std::string lockReason;
+                        if (!controller.CanAccessAdminAction(lockReason)) {
+                            controller.ShowToast(lockReason);
+                        } else {
+                            controller.State().requestPrepareRestore = true;
+                        }
+                        return;
+                    }
+                }
+                if (ty >= 174 && ty <= 204 && tx >= 52 && tx <= 292) {
                     std::string lockReason;
                     if (!controller.CanAccessAdminAction(lockReason)) {
                         controller.ShowToast(lockReason);
@@ -2206,6 +2349,30 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
                     : "Boot Profile Picker: OFF");
                 return;
             }
+        }
+    } else if (st.view == AppView::QuarantinePicker) {
+        if (tx >= 240 && ty <= 30) {
+            controller.GoBack();
+            return;
+        }
+        const auto& profs = st.profilesManifest.profiles;
+        for (size_t i = 0; i < std::min<size_t>(profs.size(), 8); ++i) {
+            size_t col = i % 2;
+            size_t row = i / 2;
+            float px = 10.0f + static_cast<float>(col) * 152.0f;
+            float py = 32.0f + static_cast<float>(row) * 40.0f;
+            if (tx >= px && tx <= px + 148.0f && ty >= py && ty <= py + 36.0f) {
+                controller.State().quarantineProfileCursor = i;
+                controller.State().resolveQuarantineUid = profs[i].uid8;
+                controller.State().requestResolveQuarantine = true;
+                return;
+            }
+        }
+        if (ty >= 198 && ty <= 234 && !profs.empty()) {
+            size_t idx = std::min(st.quarantineProfileCursor, profs.size() - 1);
+            controller.State().resolveQuarantineUid = profs[idx].uid8;
+            controller.State().requestResolveQuarantine = true;
+            return;
         }
     }
 }

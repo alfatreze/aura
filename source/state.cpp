@@ -168,6 +168,7 @@ bool AuraController::SwitchActiveProfile(const std::string& uid8, const std::str
     _state.pendingPinUid8.clear();
     _state.pinEntryBuffer.clear();
     _state.requestSaveProfiles = true;
+    _state.requestRefreshCtrSaveInfo = true;
     ShowToast("Switched to " + target.displayName);
     return true;
 }
@@ -572,11 +573,17 @@ void AuraController::MoveSelection(int delta) {
     } else if (rowY > _state.scroller.Offset() + 58.0f) {
         _state.scroller.JumpTo(rowY - 58.0f);
     }
+    if (_state.view == AppView::GameDrawer) {
+        _state.requestRefreshCtrSaveInfo = true;
+    }
 }
 
 void AuraController::SelectFilteredIndex(size_t idx) {
     if (idx < _state.filteredIndices.size()) {
         _state.selectedFilteredIdx = idx;
+        if (_state.view == AppView::GameDrawer) {
+            _state.requestRefreshCtrSaveInfo = true;
+        }
     }
 }
 
@@ -595,6 +602,9 @@ void AuraController::OpenView(AppView v) {
     _state.drawerDetailsOpen = false;
     _state.requestUninstallConfirm = false;
     _state.pendingRestoreConfirm.reset();
+    if (v == AppView::GameDrawer) {
+        _state.requestRefreshCtrSaveInfo = true;
+    }
     if (v == AppView::GiftUnwrap) {
         _state.giftSeq.Reset();
     }

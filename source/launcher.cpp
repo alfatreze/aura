@@ -2,6 +2,7 @@
 #include "aura/aura_atomic_fs.h"
 #include "aura/aura_launch_state.h"
 #include "aura/aura_resolve_save.h"
+#include "aura/save_swap_engine.hpp"
 #include "aura3ds/logger.hpp"
 #include "aura3ds/profile_store.hpp"
 #include "aura3ds/state.hpp"
@@ -125,6 +126,13 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
     if (entry.titleId == 0) {
         outError = "Demo entry only — install a 3DS title or .cia to launch";
         return false;
+    }
+
+    if ((entry.platform == PlatformKind::Ctr3ds || entry.platform == PlatformKind::VirtualConsole) &&
+        entry.mediaType == MEDIATYPE_SD) {
+        if (!aura::RecordAuraCtrLaunchSession("sdmc:", entry.titleId, activeProfile.uid8)) {
+            AuraLog(LogLevel::Warn, "Failed recording Aura CTR launch session");
+        }
     }
 
     gHasArmedApt = true;
