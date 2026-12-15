@@ -429,6 +429,8 @@ void LoadAuraSettings(aura::AuraSettings& outSettings) {
     outSettings.nightStartHour = static_cast<uint8_t>(extractInt("nightStartHour", outSettings.nightStartHour));
     outSettings.audioMuted = extractBool("audioMuted", outSettings.audioMuted);
     outSettings.bgmEnabled = extractBool("bgmEnabled", outSettings.bgmEnabled);
+    std::string bfx = extractStr("backdropFxId");
+    if (!bfx.empty()) outSettings.backdropFxId = bfx;
     outSettings.Clamp();
 }
 
@@ -463,7 +465,8 @@ void SaveAuraSettings(const aura::AuraSettings& settings) {
         "  \"dayStartHour\": %u,\n"
         "  \"nightStartHour\": %u,\n"
         "  \"audioMuted\": %s,\n"
-        "  \"bgmEnabled\": %s\n"
+        "  \"bgmEnabled\": %s,\n"
+        "  \"backdropFxId\": \"%s\"\n"
         "}\n",
         clean.themeId.c_str(),
         static_cast<unsigned>(clean.darkModeOverride),
@@ -484,7 +487,8 @@ void SaveAuraSettings(const aura::AuraSettings& settings) {
         static_cast<unsigned>(clean.dayStartHour),
         static_cast<unsigned>(clean.nightStartHour),
         clean.audioMuted ? "true" : "false",
-        clean.bgmEnabled ? "true" : "false");
+        clean.bgmEnabled ? "true" : "false",
+        clean.backdropFxId.c_str());
     std::fclose(f);
     std::remove(dest);
     if (std::rename(part, dest) != 0) {

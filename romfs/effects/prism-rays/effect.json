@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "id": "prism-rays",
+  "name": "Prism Rays",
+  "description": "Soft grazing dispersion sheets refracting off the beveled glass case.",
+  "targets": ["n3ds", "o3ds"],
+  "dsFallback": "sakura-drift",
+  "layers": [
+    {
+      "kind": "gradient",
+      "primaryColor": "theme_bg",
+      "secondaryColor": "mix(theme,cover,0.32)",
+      "opacity": 0.92,
+      "tiers": {
+        "n3ds": { "count": 5, "opacityScale": 1.0 },
+        "o3ds": { "count": 3, "opacityScale": 0.9 },
+        "ds":   { "count": 0, "opacityScale": 0.0 }
+      }
+    },
+    {
+      "kind": "case_refraction",
+      "primaryColor": "cover_accent",
+      "secondaryColor": "theme_accent",
+      "opacity": 0.28,
+      "crestOpacity": 0.36,
+      "speed": 0.42,
+      "spread": 0.56,
+      "tiers": {
+        "n3ds": { "count": 5, "extraCaustic": true,  "opacityScale": 1.0 },
+        "o3ds": { "count": 3, "extraCaustic": false, "opacityScale": 0.85 },
+        "ds":   { "count": 0, "extraCaustic": false, "opacityScale": 0.0 }
+      }
+    }
+  ]
+}

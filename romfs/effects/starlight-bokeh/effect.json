@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "id": "starlight-bokeh",
+  "name": "Starlight Bokeh",
+  "description": "Soft radial-falloff additive depth orbs rising gently across three planes.",
+  "targets": ["n3ds", "o3ds", "ds"],
+  "dsFallback": "starlight-bokeh",
+  "layers": [
+    {
+      "kind": "gradient",
+      "primaryColor": "theme_bg",
+      "secondaryColor": "cover_accent",
+      "opacity": 0.90,
+      "tiers": {
+        "n3ds": { "count": 5, "opacityScale": 1.0 },
+        "o3ds": { "count": 3, "opacityScale": 0.9 },
+        "ds":   { "count": 3, "opacityScale": 0.85 }
+      }
+    },
+    {
+      "kind": "particles",
+      "shape": "bokeh_orb",
+      "primaryColor": "theme_accent",
+      "secondaryColor": "mix(theme,cover,0.50)",
+      "opacity": 0.24,
+      "speed": 0.45,
+      "amplitude": 6.0,
+      "gustReactivity": 0.35,
+      "tiers": {
+        "n3ds": { "count": 18, "opacityScale": 1.0 },
+        "o3ds": { "count": 10, "opacityScale": 0.9 },
+        "ds":   { "count": 8,  "opacityScale": 0.85 }
+      }
+    }
+  ]
+}

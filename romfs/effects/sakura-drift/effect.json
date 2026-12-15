@@ -1,0 +1,51 @@
+{
+  "schemaVersion": 1,
+  "id": "sakura-drift",
+  "name": "Sakura Drift",
+  "description": "Dual-plane drifting sakura petals with margin starlight glints and switch breeze.",
+  "targets": ["n3ds", "o3ds", "ds"],
+  "dsFallback": "sakura-drift",
+  "layers": [
+    {
+      "kind": "gradient",
+      "primaryColor": "theme_bg",
+      "secondaryColor": "cover_accent",
+      "opacity": 0.90,
+      "tiers": {
+        "n3ds": { "count": 5, "opacityScale": 1.0 },
+        "o3ds": { "count": 3, "opacityScale": 0.9 },
+        "ds":   { "count": 3, "opacityScale": 0.85 }
+      }
+    },
+    {
+      "kind": "particles",
+      "shape": "petal",
+      "primaryColor": "theme_accent",
+      "secondaryColor": "cover_accent",
+      "opacity": 0.60,
+      "speed": 0.62,
+      "amplitude": 14.0,
+      "gustReactivity": 1.0,
+      "tiers": {
+        "n3ds": { "count": 32, "amplitude": 14.0, "opacityScale": 1.0 },
+        "o3ds": { "count": 16, "amplitude": 11.0, "opacityScale": 0.92 },
+        "ds":   { "count": 12, "amplitude": 8.0,  "opacityScale": 0.85 }
+      }
+    },
+    {
+      "kind": "particles",
+      "shape": "starlight",
+      "primaryColor": "mix(theme,cover,0.45)",
+      "secondaryColor": "theme_accent",
+      "opacity": 0.34,
+      "speed": 0.38,
+      "amplitude": 4.0,
+      "gustReactivity": 0.25,
+      "tiers": {
+        "n3ds": { "count": 10, "opacityScale": 1.0 },
+        "o3ds": { "count": 6,  "opacityScale": 0.85 },
+        "ds":   { "count": 4,  "opacityScale": 0.80 }
+      }
+    }
+  ]
+}

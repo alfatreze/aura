@@ -1,4 +1,5 @@
 #include "aura3ds/audio_engine.hpp"
+#include "aura3ds/backdrop_fx_loader.hpp"
 #include "aura3ds/cia_installer.hpp"
 #include "aura3ds/icon_cache.hpp"
 #include "aura3ds/logger.hpp"
@@ -625,6 +626,112 @@ void TestTactileAudioShelvesSpotlightDayNightAndMemories() {
     ++gPassed;
 }
 
+void TestBackdropFxLoaderControllerAndPushV2() {
+    using namespace aura3ds;
+
+    const std::string pidStr = std::to_string(static_cast<unsigned>(getpid()));
+    const std::string sdRoot = "/tmp/aura_test_fx_" + pidStr;
+    const std::string customDir = sdRoot + "/neon-petals";
+    const std::string overrideDir = sdRoot + "/silk-wave";
+    mkdir(sdRoot.c_str(), 0777);
+    mkdir(customDir.c_str(), 0777);
+    mkdir(overrideDir.c_str(), 0777);
+
+    // 4x4 valid BMP sprite + 128x4 oversized BMP sprite
+    auto writeBmp = [](const std::string& p, int w, int h) {
+        size_t rowBytes = (static_cast<size_t>(w) * 3u + 3u) & ~3u;
+        std::vector<uint8_t> bmp(54 + rowBytes * static_cast<size_t>(h), 0);
+        bmp[0] = 'B'; bmp[1] = 'M';
+        bmp[10] = 54; bmp[14] = 40;
+        bmp[18] = static_cast<uint8_t>(w & 0xFF);
+        bmp[19] = static_cast<uint8_t>((w >> 8) & 0xFF);
+        bmp[22] = static_cast<uint8_t>(h & 0xFF);
+        bmp[26] = 1; bmp[28] = 24;
+        if (bmp.size() >= 57) { bmp[54] = 200; bmp[55] = 120; bmp[56] = 255; }
+        FILE* fp = std::fopen(p.c_str(), "wb");
+        if (fp) { std::fwrite(bmp.data(), 1, bmp.size(), fp); std::fclose(fp); }
+    };
+    writeBmp(customDir + "/petal.bmp", 4, 4);
+    writeBmp(overrideDir + "/huge.bmp", 128, 4);
+
+    auto writeText = [](const std::string& p, const char* s) {
+        FILE* fp = std::fopen(p.c_str(), "wb");
+        if (fp) { std::fwrite(s, 1, std::strlen(s), fp); std::fclose(fp); }
+    };
+    writeText((customDir + "/effect.json").c_str(), R"({
+      "schemaVersion": 1,
+      "id": "neon-petals",
+      "name": "Neon Petals",
+      "targets": ["n3ds", "o3ds"],
+      "dsFallback": "sakura-drift",
+      "layers": [
+        { "kind": "gradient", "primaryColor": "theme_bg", "secondaryColor": "cover_accent" },
+        { "kind": "particles", "shape": "sprite", "sprite": "petal.bmp", "tiers": { "n3ds": { "count": 99 } } }
+      ]
+    })");
+    writeText((overrideDir + "/effect.json").c_str(), R"({
+      "schemaVersion": 1,
+      "id": "silk-wave",
+      "name": "Silk Wave Custom",
+      "targets": ["n3ds", "o3ds", "ds"],
+      "layers": [
+        { "kind": "ribbons", "opacity": 0.06, "crestOpacity": 0.19, "tiers": { "n3ds": { "count": 3, "secondary": 48 } } },
+        { "kind": "particles", "shape": "sprite", "sprite": "huge.bmp", "tiers": { "n3ds": { "count": 8 } } }
+      ]
+    })");
+
+    auto fxList = ScanBackdropEffects("romfs/effects", sdRoot);
+    CHECK(fxList.size() == 7);  // 6 built-ins (with silk-wave overridden) + neon-petals drop-in
+
+    const LoadedBackdropEffect* customFx = nullptr;
+    const LoadedBackdropEffect* silkOverride = nullptr;
+    for (const auto& f : fxList) {
+        if (f.spec.id == "neon-petals") customFx = &f;
+        if (f.spec.id == "silk-wave") silkOverride = &f;
+    }
+    CHECK(customFx && !customFx->isBuiltIn && customFx->spriteW == 4 && customFx->spriteH == 4);
+    CHECK(customFx->spec.layers[1].n3ds.count <= 48);
+    CHECK(silkOverride && silkOverride->spec.name == "Silk Wave Custom" && silkOverride->spriteW == 0);
+
+    // Controller selection, Reduce Motion fallback, & breeze impulse
+    AuraController ctrl;
+    ctrl.InitDefaultDemoLibrary();
+    ctrl.SetBackdropEffects(fxList);
+    ctrl.SelectBackdropEffectByIndex(6);
+    CHECK(ctrl.ActiveBackdropEffect() && ctrl.ActiveBackdropEffect()->spec.id == "neon-petals");
+    ctrl.ToggleReducedMotion();
+    CHECK(ctrl.ActiveBackdropEffect() && ctrl.ActiveBackdropEffect()->spec.id == "calm");
+    ctrl.ToggleReducedMotion();
+    CHECK(ctrl.ActiveBackdropEffect() && ctrl.ActiveBackdropEffect()->spec.id == "neon-petals");
+
+    ctrl.MoveSelection(1);
+    CHECK(ctrl.State().switchGustVel < -0.5f);
+    ctrl.UpdateFrame(0.5f);
+    CHECK(std::fabs(ctrl.State().switchGustVel) < 0.6f);
+
+    // Push v2 effect pack wire header & destination mapping
+    PushV2Header h{};
+    h.kind = PushKind::EffectJson;
+    h.nameLen = 16;
+    h.payloadSize = 512;
+    uint8_t rawHdr[kPushV2HeaderSize]{};
+    CHECK(EncodePushV2Header(h, "neon-petals.json", "123456", rawHdr));
+    PushV2Header dec{};
+    CHECK(DecodePushV2Header(rawHdr, dec) && dec.kind == PushKind::EffectJson);
+    CHECK(VerifyPushV2Hmac(rawHdr, "neon-petals.json", "123456"));
+    CHECK(ResolvePushDestination(PushKind::EffectJson, "neon-petals.json") == "sdmc:/_aura/effects/neon-petals/effect.json");
+    CHECK(ResolvePushDestination(PushKind::EffectSprite, "neon-petals__petal.png") == "sdmc:/_aura/effects/neon-petals/petal.png");
+
+    std::remove((customDir + "/effect.json").c_str());
+    std::remove((customDir + "/petal.bmp").c_str());
+    std::remove((overrideDir + "/effect.json").c_str());
+    std::remove((overrideDir + "/huge.bmp").c_str());
+    rmdir(customDir.c_str());
+    rmdir(overrideDir.c_str());
+    rmdir(sdRoot.c_str());
+    ++gPassed;
+}
+
 }  // namespace
 
 int main() {
@@ -639,6 +746,7 @@ int main() {
     TestSmdhColorNotesActivityAndThemePagination();
     TestV03NonceGuardRibbonsGuestLockAndSaves();
     TestTactileAudioShelvesSpotlightDayNightAndMemories();
+    TestBackdropFxLoaderControllerAndPushV2();
 
     std::printf("=== Aura 3DS Host Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;

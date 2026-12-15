@@ -1,4 +1,5 @@
 #include "aura3ds/renderer.hpp"
+#include "aura/backdrop_fx.hpp"
 #include "aura/color.hpp"
 #include "aura/i18n.hpp"
 #include "aura/metadata.hpp"
@@ -211,6 +212,393 @@ void DrawGlassPrismCase(
     }
 }
 
+inline void ComputeHeroCaseGeometry(
+    const AuraAppState& st,
+    const aura::Parallax3DState& px,
+    float& outCx, float& outCy, float& outGw, float& outGh, bool& outVisible) {
+    outVisible = false;
+    if (st.filteredIndices.empty()) return;
+    if (st.view == AppView::CoverFlow) {
+        outCx = 200.0f + px.heroShiftX;
+        outCy = 92.0f + px.heroShiftY + (st.settings.reducedMotion ? 0.0f : std::sin(st.floatTimeSec * 2.2f) * 3.0f);
+        outGw = 98.0f;
+        outGh = 88.0f;
+        outVisible = true;
+        return;
+    }
+    if (st.view == AppView::GiftUnwrap) {
+        aura::GiftFrameState gf = st.giftSeq.Evaluate();
+        if (gf.beat == aura::GiftBeat::Reveal || gf.beat == aura::GiftBeat::Done) {
+            float sc = std::clamp(gf.revealScale, 0.25f, 1.2f);
+            outCx = 200.0f + px.heroShiftX;
+            outCy = 94.0f + px.heroShiftY;
+            outGw = 86.0f * sc + 10.0f;
+            outGh = 76.0f * sc + 10.0f;
+            outVisible = true;
+        }
+        return;
+    }
+    if (st.view == AppView::AuraInstaller || st.view == AppView::LibraryManager ||
+        st.view == AppView::ActivityLog || st.view == AppView::GameNotes ||
+        st.view == AppView::SystemSheet || st.view == AppView::Memories) {
+        return;
+    }
+    float bob = st.settings.reducedMotion ? 0.0f : (std::sin(st.floatTimeSec * 2.2f) * 3.5f);
+    outCx = 200.0f + px.heroShiftX;
+    outCy = 74.0f + bob + px.heroShiftY;
+    outGw = 94.0f;
+    outGh = 84.0f;
+    outVisible = true;
+}
+
+void DrawCaseRefractionLayer(
+    const aura::FxLayerSpec& layer,
+    const aura::FxTierCaps& caps,
+    const AuraAppState& st,
+    const aura::Parallax3DState& px,
+    aura::Rgb8 themeBg,
+    aura::Rgb8 themeAccent,
+    aura::Rgb8 coverAccent,
+    bool light) {
+
+    if (caps.count == 0) return;
+    float cx = 200.0f, cy = 74.0f, gw = 94.0f, gh = 84.0f;
+    bool hasCase = false;
+    ComputeHeroCaseGeometry(st, px, cx, cy, gw, gh, hasCase);
+    if (!hasCase) {
+        cx = 200.0f + px.heroShiftX;
+        cy = 96.0f + px.heroShiftY;
+        gw = 92.0f;
+        gh = 82.0f;
+    }
+
+    const float gx = cx - gw * 0.5f;
+    const float gy = cy - gh * 0.5f;
+    const aura::Rgb8 coreCol = aura::MixColor(layer.primaryColor.Resolve(themeBg, themeAccent, coverAccent),
+                                              aura::Rgb8(255, 255, 255), light ? 0.14f : 0.24f);
+    const aura::Rgb8 outerCol = layer.secondaryColor.Resolve(themeBg, themeAccent, coverAccent);
+
+    const float speed = st.settings.reducedMotion ? 0.0f : layer.speed;
+    const float tiltBias = st.tiltX * 0.20f + st.tiltY * 0.12f;
+    const float timeSweep = std::sin(st.floatTimeSec * (0.85f * speed + 0.05f)) * 0.10f;
+    const float lightAtten = light ? 0.72f : 1.0f;
+
+    // Soft theme-tinted grazing key-light catching top-left bevel of the glass case
+    {
+        u8 keyAlpha = static_cast<u8>(std::clamp(layer.opacity * caps.opacityScale * 140.0f * lightAtten, 10.0f, 92.0f));
+        u32 cApex = ToC2D(outerCol, 0);
+        u32 cBevel = ToC2D(aura::MixColor(outerCol, aura::Rgb8(255, 255, 255), 0.35f), keyAlpha);
+        C2D_DrawTriangle(
+            gx - 85.0f + px.bgShiftX, gy - 58.0f + px.bgShiftY, cApex,
+            gx + gw * 0.42f, gy + 1.0f, cBevel,
+            gx + 1.0f, gy + gh * 0.48f, cBevel,
+            0.5f);
+    }
+
+    // Exiting dispersion fan sheets from right & bottom bevels (Vercel "Rays -> Meshes" style)
+    const int sheetCount = std::clamp<int>(caps.count, 1, 6);
+    for (int i = 0; i < sheetCount; ++i) {
+        float frac = (sheetCount > 1)
+            ? (static_cast<float>(i) / static_cast<float>(sheetCount - 1))
+            : 0.0f;
+        // Core sheets carry cover color bleed; outer sheets dissolve smoothly into theme tint
+        aura::Rgb8 sheetCol = aura::MixColor(coreCol, outerCol, frac);
+        float baseAlphaF = (layer.opacity * caps.opacityScale) * (1.0f - frac * 0.34f) * lightAtten;
+        u8 aNear = static_cast<u8>(std::clamp(baseAlphaF * 255.0f, 8.0f, 118.0f));
+        u8 aMid = static_cast<u8>(aNear / 3);
+        u32 colOrigin0 = ToC2D(sheetCol, aNear);
+        u32 colOrigin1 = ToC2D(sheetCol, aMid);
+        u32 colTip = ToC2D(outerCol, 0);
+
+        // Anchor each sheet along the right/bottom bevel perimeter of the glass case
+        float anchorT = 0.14f + frac * 0.74f;
+        float ox0 = (i % 2 == 0) ? (gx + gw - 2.0f) : (gx + gw * (0.28f + anchorT * 0.65f));
+        float oy0 = (i % 2 == 0) ? (gy + gh * anchorT) : (gy + gh - 2.0f);
+        float ox1 = (i % 2 == 0) ? (ox0 - 1.5f) : (ox0 + 14.0f);
+        float oy1 = (i % 2 == 0) ? (oy0 + 14.0f) : (oy0 - 1.5f);
+
+        float ang = (0.18f + (frac - 0.5f) * (0.58f + layer.spread * 0.42f)) + tiltBias + timeSweep;
+        float len = 135.0f + (1.0f - frac) * 65.0f + (caps.extraCaustic ? 24.0f : 0.0f);
+        float halfFan = 18.0f + frac * 22.0f;
+
+        float tipX0 = ox0 + std::cos(ang - 0.08f) * len + px.bgShiftX * 0.7f;
+        float tipY0 = oy0 + std::sin(ang - 0.08f) * len + px.bgShiftY * 0.7f;
+        float tipX1 = ox1 + std::cos(ang + 0.08f) * (len + halfFan * 0.35f) + px.bgShiftX * 0.7f;
+        float tipY1 = oy1 + std::sin(ang + 0.08f) * (len + halfFan * 0.35f) + px.bgShiftY * 0.7f;
+
+        C2D_DrawTriangle(ox0, oy0, colOrigin0, tipX0, tipY0, colTip, tipX1, tipY1, colTip, 0.5f);
+        C2D_DrawTriangle(ox0, oy0, colOrigin0, ox1, oy1, colOrigin1, tipX1, tipY1, colTip, 0.5f);
+    }
+
+    // Subtle bevel caustic highlight on New 3DS tier
+    if (caps.extraCaustic) {
+        u8 cAlpha = static_cast<u8>(std::clamp(layer.crestOpacity * 210.0f * lightAtten, 18.0f, 128.0f));
+        u32 edgeGlow = ToC2D(aura::MixColor(coreCol, aura::Rgb8(255, 255, 255), 0.45f), cAlpha);
+        C2D_DrawLine(gx + gw - 1.0f, gy + 8.0f, edgeGlow, gx + gw - 1.0f, gy + gh - 8.0f, edgeGlow, 1.8f, 0.5f);
+        C2D_DrawLine(gx + 10.0f, gy + gh - 1.0f, edgeGlow, gx + gw - 8.0f, gy + gh - 1.0f, edgeGlow, 1.8f, 0.5f);
+    }
+}
+
+void DrawRibbonsLayer(
+    const aura::FxLayerSpec& layer,
+    const aura::FxTierCaps& caps,
+    const AuraAppState& st,
+    const aura::Parallax3DState& px,
+    aura::Rgb8 themeBg,
+    aura::Rgb8 themeAccent,
+    aura::Rgb8 coverAccent,
+    bool light) {
+
+    const int ribbonCount = std::clamp<int>(caps.count, 0, 4);
+    const int segs = std::clamp<int>(caps.secondary > 0 ? caps.secondary : 24, 8, 64);
+    if (ribbonCount == 0) return;
+
+    const float amp = std::clamp(caps.amplitude > 0.0f ? caps.amplitude : layer.amplitude, 2.0f, 18.0f);
+    const float t = st.settings.reducedMotion ? 0.0f : (st.floatTimeSec * std::max(0.05f, layer.speed));
+    const float lightScale = light ? 0.85f : 1.0f;
+
+    const aura::Rgb8 backCol = layer.primaryColor.Resolve(themeBg, themeAccent, coverAccent);
+    const aura::Rgb8 frontCol = layer.secondaryColor.Resolve(themeBg, themeAccent, coverAccent);
+
+    for (int r = 0; r < ribbonCount; ++r) {
+        float rf = (ribbonCount > 1) ? (static_cast<float>(r) / static_cast<float>(ribbonCount - 1)) : 0.0f;
+        aura::Rgb8 col = aura::MixColor(backCol, frontCol, rf);
+        float baseY = 166.0f + static_cast<float>(r) * 18.0f + px.bgShiftY * (0.4f + 0.35f * rf);
+        float xShift = px.bgShiftX * (0.4f + 0.35f * rf);
+
+        u8 fillA = static_cast<u8>(std::clamp(layer.opacity * caps.opacityScale * lightScale * 255.0f, 6.0f, 36.0f));
+        u8 crestA = static_cast<u8>(std::clamp(layer.crestOpacity * caps.opacityScale * lightScale * 255.0f, 16.0f, 76.0f));
+        u32 fillTop = ToC2D(col, fillA);
+        u32 fillBot = ToC2D(col, 0);
+        u32 crestClr = ToC2D(aura::MixColor(col, aura::Rgb8(255, 255, 255), 0.32f), crestA);
+
+        float prevX = 0.0f;
+        float prevY = baseY + std::sin(t + r * 1.4f) * amp;
+        const float dx = 400.0f / static_cast<float>(segs);
+
+        for (int s = 1; s <= segs; ++s) {
+            float x = static_cast<float>(s) * dx;
+            float phase = (static_cast<float>(s) / static_cast<float>(segs)) * 6.28318f * (1.25f + 0.25f * r);
+            float y = baseY + std::sin(phase + t * (0.9f + 0.2f * r) + r * 1.3f + xShift * 0.02f) * amp;
+            float botY = std::min(240.0f, y + 48.0f);
+            float prevBotY = std::min(240.0f, prevY + 48.0f);
+
+            C2D_DrawTriangle(prevX, prevY, fillTop, x, y, fillTop, x, botY, fillBot, 0.5f);
+            C2D_DrawTriangle(prevX, prevY, fillTop, x, botY, fillBot, prevX, prevBotY, fillBot, 0.5f);
+            C2D_DrawLine(prevX, prevY, crestClr, x, y, crestClr, 1.2f, 0.5f);
+
+            prevX = x;
+            prevY = y;
+        }
+    }
+}
+
+void DrawMeshGridLayer(
+    const aura::FxLayerSpec& layer,
+    const aura::FxTierCaps& caps,
+    const AuraAppState& st,
+    const aura::Parallax3DState& px,
+    aura::Rgb8 themeBg,
+    aura::Rgb8 themeAccent,
+    aura::Rgb8 coverAccent,
+    bool light) {
+
+    const int cols = std::clamp<int>(caps.count, 0, 10);
+    const int rows = std::clamp<int>(caps.secondary > 0 ? caps.secondary : 4, 0, 8);
+    if (cols < 2 || rows < 2) return;
+
+    const float t = st.settings.reducedMotion ? 0.0f : (st.floatTimeSec * std::max(0.05f, layer.speed));
+    const aura::Rgb8 c0 = layer.primaryColor.Resolve(themeBg, themeAccent, coverAccent);
+    const aura::Rgb8 c1 = layer.secondaryColor.Resolve(themeBg, themeAccent, coverAccent);
+    const float alphaScale = layer.opacity * caps.opacityScale * (light ? 0.72f : 1.0f);
+
+    float vx[11][9]{};
+    float vy[11][9]{};
+    u32 vc[11][9]{};
+
+    for (int gy = 0; gy <= rows; ++gy) {
+        float v = static_cast<float>(gy) / static_cast<float>(rows);
+        for (int gx = 0; gx <= cols; ++gx) {
+            float u = static_cast<float>(gx) / static_cast<float>(cols);
+            float orbitX = std::sin(t * 0.85f + u * 4.2f + v * 2.4f) * (layer.amplitude * 1.1f);
+            float orbitY = std::cos(t * 0.72f + v * 3.8f + u * 2.0f) * (layer.amplitude * 0.9f);
+            vx[gx][gy] = u * 400.0f + orbitX + px.bgShiftX * (0.3f + v * 0.4f);
+            vy[gx][gy] = v * 210.0f + orbitY + px.bgShiftY * 0.4f;
+
+            float wave = 0.5f + 0.5f * std::sin(t + u * 3.4f - v * 2.7f);
+            aura::Rgb8 rgb = aura::MixColor(c0, c1, wave);
+            float edgeFade = std::sin(v * 3.14159f) * (0.45f + 0.55f * std::sin(u * 3.14159f));
+            u8 a = static_cast<u8>(std::clamp(alphaScale * edgeFade * 255.0f, 0.0f, 110.0f));
+            vc[gx][gy] = ToC2D(rgb, a);
+        }
+    }
+
+    for (int gy = 0; gy < rows; ++gy) {
+        for (int gx = 0; gx < cols; ++gx) {
+            C2D_DrawTriangle(
+                vx[gx][gy], vy[gx][gy], vc[gx][gy],
+                vx[gx + 1][gy], vy[gx + 1][gy], vc[gx + 1][gy],
+                vx[gx + 1][gy + 1], vy[gx + 1][gy + 1], vc[gx + 1][gy + 1],
+                0.5f);
+            C2D_DrawTriangle(
+                vx[gx][gy], vy[gx][gy], vc[gx][gy],
+                vx[gx + 1][gy + 1], vy[gx + 1][gy + 1], vc[gx + 1][gy + 1],
+                vx[gx][gy + 1], vy[gx][gy + 1], vc[gx][gy + 1],
+                0.5f);
+        }
+    }
+}
+
+void DrawParticlesLayer(
+    const aura::FxLayerSpec& layer,
+    const aura::FxTierCaps& caps,
+    const LoadedBackdropEffect* fx,
+    const AuraAppState& st,
+    const aura::Parallax3DState& px,
+    aura::Rgb8 themeBg,
+    aura::Rgb8 themeAccent,
+    aura::Rgb8 coverAccent,
+    bool light,
+    GpuIconCache* iconCache) {
+
+    if (st.settings.reducedMotion || caps.count == 0) return;
+    const int count = static_cast<int>(caps.count);
+    const aura::Rgb8 c0 = layer.primaryColor.Resolve(themeBg, themeAccent, coverAccent);
+    const aura::Rgb8 c1 = layer.secondaryColor.Resolve(themeBg, themeAccent, coverAccent);
+    const float speed = std::max(0.08f, layer.speed);
+    const float amp = (caps.amplitude > 0.0f) ? caps.amplitude : layer.amplitude;
+    const float breeze = st.switchGustVel * 14.0f * layer.gustReactivity;
+
+    if (layer.shape == aura::FxParticleShape::Sprite && fx && fx->spriteW > 0 && fx->spriteH > 0 && iconCache) {
+        uint64_t key = 0x5350525400000000ULL;
+        for (char c : fx->spec.id) key = (key ^ static_cast<uint8_t>(c)) * 1099511628211ULL;
+        C2D_Image img{};
+        if (iconCache->GetOrUploadSprite64(key, fx->spriteRgba4444.data(), fx->spriteW, fx->spriteH, img)) {
+            for (int i = 0; i < count; ++i) {
+                bool nearPlane = (i % 2 == 1);
+                float planeScale = nearPlane ? 0.55f : 0.35f;
+                float y = std::fmod(st.floatTimeSec * (18.0f * speed + (i % 5) * 4.5f) + i * 37.0f, 256.0f) - 12.0f;
+                float x = std::fmod(22.0f + i * 43.0f + std::sin(st.floatTimeSec * speed + i) * amp + breeze * (nearPlane ? 1.0f : 0.5f) + 800.0f, 412.0f) - 6.0f;
+                float shiftX = nearPlane ? px.petalShiftX : px.bgShiftX;
+                float shiftY = nearPlane ? px.petalShiftY : px.bgShiftY;
+                C2D_DrawImageAt(img, x + shiftX, y + shiftY, 0.5f, nullptr, planeScale, planeScale);
+            }
+            return;
+        }
+    }
+
+    if (layer.shape == aura::FxParticleShape::BokehOrb) {
+        for (int i = 0; i < count; ++i) {
+            int plane = i % 3;
+            float riseRate = (12.0f + plane * 7.0f) * speed;
+            float y = 252.0f - std::fmod(st.floatTimeSec * riseRate + i * 31.0f, 268.0f);
+            float baseX = std::fmod(24.0f + i * 49.0f + std::sin(st.floatTimeSec * 0.6f + i * 0.7f) * amp + breeze * 0.4f + 800.0f, 396.0f);
+            float shiftX = (plane == 0) ? px.bgShiftX : ((plane == 1) ? px.petalShiftX * 0.6f : px.petalShiftX);
+            float shiftY = (plane == 0) ? px.bgShiftY : px.petalShiftY * 0.6f;
+            float rad = (plane == 0) ? 7.0f : ((plane == 1) ? 11.0f : 16.0f);
+            aura::Rgb8 col = (i % 3 == 0) ? c1 : c0;
+            float aScale = (layer.opacity * caps.opacityScale) * (light ? 0.68f : 1.0f);
+            u8 aOuter = static_cast<u8>(std::clamp(aScale * 95.0f, 6.0f, 52.0f));
+            u8 aInner = static_cast<u8>(std::clamp(aScale * 180.0f, 12.0f, 92.0f));
+            C2D_DrawCircleSolid(baseX + shiftX, y + shiftY, 0.5f, rad, ToC2D(col, aOuter / 2));
+            C2D_DrawCircleSolid(baseX + shiftX, y + shiftY, 0.5f, rad * 0.65f, ToC2D(col, aOuter));
+            C2D_DrawCircleSolid(baseX + shiftX, y + shiftY, 0.5f, rad * 0.30f, ToC2D(aura::MixColor(col, aura::Rgb8(255, 255, 255), 0.35f), aInner));
+        }
+        return;
+    }
+
+    if (layer.shape == aura::FxParticleShape::Starlight) {
+        for (int i = 0; i < count; ++i) {
+            bool leftSide = (i % 2 == 0);
+            float mx = leftSide ? (14.0f + (i * 19) % 62) : (324.0f + (i * 23) % 62);
+            float my = 28.0f + std::fmod(i * 39.0f + st.floatTimeSec * 4.0f * speed, 188.0f);
+            float pulse = 0.45f + 0.55f * std::sin(st.floatTimeSec * 2.1f + i * 1.7f);
+            float arm = 2.6f + pulse * 3.0f;
+            u8 a = static_cast<u8>(std::clamp(layer.opacity * caps.opacityScale * pulse * 255.0f, 16.0f, 175.0f));
+            u32 clr = ToC2D(aura::MixColor(c0, aura::Rgb8(255, 255, 255), 0.40f), a);
+            float sx = mx + px.bgShiftX * 0.6f + breeze * 0.2f;
+            float sy = my + px.bgShiftY * 0.6f;
+            C2D_DrawLine(sx - arm, sy, clr, sx + arm, sy, clr, 1.1f, 0.5f);
+            C2D_DrawLine(sx, sy - arm, clr, sx, sy + arm, clr, 1.1f, 0.5f);
+        }
+        return;
+    }
+
+    // Default: Dual stereoscopic Z-plane drifting sakura petals
+    aura::Rgb8 petalLight = light ? aura::Rgb8(224, 82, 136) : c0;
+    aura::Rgb8 petalAlt = light ? aura::MixColor(c1, aura::Rgb8(236, 98, 154), 0.45f) : c1;
+    for (int i = 0; i < count; ++i) {
+        bool nearPlane = (i % 3 == 0);
+        float y = std::fmod(st.floatTimeSec * ((nearPlane ? 28.0f : 18.0f) * speed + (i % 5) * 3.2f) + i * 31.0f, 252.0f) - 6.0f;
+        float x = std::fmod(18.0f + i * 37.0f + std::sin(st.floatTimeSec * speed + i * 0.8f) * amp + breeze * (nearPlane ? 1.1f : 0.65f) + 800.0f, 404.0f) - 2.0f;
+        float shiftX = nearPlane ? px.petalShiftX : px.bgShiftX;
+        float shiftY = nearPlane ? px.petalShiftY : px.bgShiftY;
+        float w = nearPlane ? 7.0f : 4.8f;
+        float h = nearPlane ? 4.0f : 2.8f;
+        u8 a = static_cast<u8>(std::clamp(layer.opacity * caps.opacityScale * (nearPlane ? 220.0f : 145.0f), 20.0f, 210.0f));
+        aura::Rgb8 pCol = (i % 4 == 0) ? petalAlt : petalLight;
+        C2D_DrawEllipseSolid(x + shiftX, y + shiftY, 0.5f, w, h, ToC2D(pCol, a));
+    }
+}
+
+void DrawBackdropFxForEye(
+    const AuraController& controller,
+    const aura::Parallax3DState& px,
+    aura::Rgb8 bg0,
+    aura::Rgb8 bg1,
+    aura::Rgb8 themeAccent,
+    aura::Rgb8 coverGlow,
+    bool light,
+    GpuIconCache* iconCache) {
+
+    const auto& st = controller.State();
+    const LoadedBackdropEffect* fx = controller.ActiveBackdropEffect();
+    const aura::FxTarget target = st.hw.isNew3ds ? aura::FxTarget::N3ds : aura::FxTarget::O3ds;
+
+    if (!fx || fx->spec.layers.empty()) {
+        C2D_DrawRectangle(0, 0, 0.5f, 400, 240, ToC2D(bg0), ToC2D(bg0), ToC2D(bg1), ToC2D(bg1));
+        DrawRadialGlow(200.0f + px.bgShiftX, 102.0f + px.bgShiftY, 136.0f, coverGlow, light ? 80 : 112, st.hw.glowRings);
+        return;
+    }
+
+    bool drewGradient = false;
+    for (const auto& layer : fx->spec.layers) {
+        const aura::FxTierCaps& caps = layer.CapsFor(target);
+        if (layer.kind == aura::FxLayerKind::Gradient) {
+            C2D_DrawRectangle(0, 0, 0.5f, 400, 240, ToC2D(bg0), ToC2D(bg0), ToC2D(bg1), ToC2D(bg1));
+            aura::Rgb8 bloom = layer.secondaryColor.Resolve(bg0, themeAccent, coverGlow);
+            int rings = std::max<int>(2, std::min<int>(caps.count > 0 ? caps.count : st.hw.glowRings, st.hw.glowRings));
+            u8 glowA = static_cast<u8>(std::clamp((light ? 84.0f : 116.0f) * caps.opacityScale, 20.0f, 135.0f));
+            DrawRadialGlow(200.0f + px.bgShiftX, 102.0f + px.bgShiftY, 136.0f, bloom, glowA, rings);
+            drewGradient = true;
+            break;
+        }
+    }
+    if (!drewGradient) {
+        C2D_DrawRectangle(0, 0, 0.5f, 400, 240, ToC2D(bg0), ToC2D(bg0), ToC2D(bg1), ToC2D(bg1));
+    }
+
+    for (const auto& layer : fx->spec.layers) {
+        const aura::FxTierCaps& caps = layer.CapsFor(target);
+        switch (layer.kind) {
+            case aura::FxLayerKind::Gradient:
+                break;
+            case aura::FxLayerKind::MeshGrid:
+                DrawMeshGridLayer(layer, caps, st, px, bg0, themeAccent, coverGlow, light);
+                break;
+            case aura::FxLayerKind::Ribbons:
+                DrawRibbonsLayer(layer, caps, st, px, bg0, themeAccent, coverGlow, light);
+                break;
+            case aura::FxLayerKind::CaseRefraction:
+                DrawCaseRefractionLayer(layer, caps, st, px, bg0, themeAccent, coverGlow, light);
+                break;
+            case aura::FxLayerKind::Particles:
+                DrawParticlesLayer(layer, caps, fx, st, px, bg0, themeAccent, coverGlow, light, iconCache);
+                break;
+        }
+    }
+}
+
 void DrawTopScreenForEye(
     const AuraController& controller,
     float eyeSign,  // -1.0 left eye, +1.0 right eye, 0.0 2D
@@ -238,21 +626,8 @@ void DrawTopScreenForEye(
     const float slider01 = static_cast<float>(st.settings.depth3dPercent) / 100.0f * st.slider3d;
     const aura::Parallax3DState px = aura::SolveParallax3D(slider01, st.tiltX + eyeSign * 0.45f, st.tiltY);
 
-    // Z-Plane 0: Vertical gradient backdrop + radial adaptive glow
-    C2D_DrawRectangle(0, 0, 0.5f, 400, 240, ToC2D(bg0), ToC2D(bg0), ToC2D(bg1), ToC2D(bg1));
-    DrawRadialGlow(200.0f + px.bgShiftX, 102.0f + px.bgShiftY, 136.0f, coverGlow, light ? 80 : 112, st.hw.glowRings);
-
-    // Z-Plane 1: Floating sakura petals (disabled automatically under Reduced Motion)
-    if (st.settings.petalDensity > 0 && !st.settings.reducedMotion) {
-        aura::Rgb8 petalCol = light ? aura::Rgb8(224, 82, 136) : aura::Rgb8(255, 155, 194);
-        int pCount = (st.settings.petalDensity == 3) ? 8 : ((st.settings.petalDensity == 2) ? 5 : 3);
-        pCount = std::min<int>(pCount, st.hw.maxPetals);
-        for (int i = 0; i < pCount; ++i) {
-            float y = std::fmod(st.floatTimeSec * (24.0f + i * 5.0f) + i * 47.0f, 248.0f) - 4.0f;
-            float x = std::fmod(36.0f + i * 53.0f + std::sin(st.floatTimeSec + i) * 14.0f, 384.0f);
-            C2D_DrawEllipseSolid(x + px.petalShiftX, y + px.petalShiftY, 0.5f, 6.0f, 3.5f, ToC2D(petalCol, 155));
-        }
-    }
+    // Z-Plane 0 & 1: Modular Backdrop FX (Gradient / Case Refraction / Ribbons / Mesh / Particles)
+    DrawBackdropFxForEye(controller, px, bg0, bg1, st.theme.primaryColor, coverGlow, light, iconCache);
 
     // Status bar (y=0..24)
     char headerTitle[48];
@@ -1015,12 +1390,14 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             C2D_DrawCircleSolid(sx, 221.0f, 0.5f, 9.0f, kPenCols[c]);
         }
     } else if (st.view == AppView::DisplayStudio) {
-        DrawRoundedRect(12, 8, 92, 22, 11, st.studioTab == StudioTab::Themes ? ToC2D(accInk) : pillBg);
-        DrawTextC2D(buf, font, 58, 12, 0.38f, st.studioTab == StudioTab::Themes ? ToC2D(onAcc) : ToC2D(sub), C2D_AlignCenter, "Themes (10)");
-        DrawRoundedRect(110, 8, 92, 22, 11, st.studioTab == StudioTab::Motion3D ? ToC2D(accInk) : pillBg);
-        DrawTextC2D(buf, font, 156, 12, 0.38f, st.studioTab == StudioTab::Motion3D ? ToC2D(onAcc) : ToC2D(sub), C2D_AlignCenter, "3D & Luma");
-        DrawRoundedRect(258, 8, 50, 22, 11, pillBg);
-        DrawTextC2D(buf, font, 283, 12, 0.38f, ToC2D(txt), C2D_AlignCenter, "Done");
+        DrawRoundedRect(10, 8, 74, 22, 11, st.studioTab == StudioTab::Themes ? ToC2D(accInk) : pillBg);
+        DrawTextC2D(buf, font, 47, 12, 0.35f, st.studioTab == StudioTab::Themes ? ToC2D(onAcc) : ToC2D(sub), C2D_AlignCenter, "Themes");
+        DrawRoundedRect(88, 8, 86, 22, 11, st.studioTab == StudioTab::BackdropFx ? ToC2D(accInk) : pillBg);
+        DrawTextC2D(buf, font, 131, 12, 0.35f, st.studioTab == StudioTab::BackdropFx ? ToC2D(onAcc) : ToC2D(sub), C2D_AlignCenter, "Backdrop FX");
+        DrawRoundedRect(178, 8, 72, 22, 11, st.studioTab == StudioTab::Motion3D ? ToC2D(accInk) : pillBg);
+        DrawTextC2D(buf, font, 214, 12, 0.35f, st.studioTab == StudioTab::Motion3D ? ToC2D(onAcc) : ToC2D(sub), C2D_AlignCenter, "3D & UI");
+        DrawRoundedRect(256, 8, 54, 22, 11, pillBg);
+        DrawTextC2D(buf, font, 283, 12, 0.35f, ToC2D(txt), C2D_AlignCenter, "Done");
 
         if (st.studioTab == StudioTab::Themes) {
             const auto& themes = aura::CanonicalThemes();
@@ -1039,6 +1416,32 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             DrawTextC2D(buf, font, 60, 213, 0.36f, ToC2D(txt), C2D_AlignCenter, "< Prev");
             char pInfo[16];
             std::snprintf(pInfo, sizeof(pInfo), "Page %zu/3", st.studioThemePage + 1);
+            DrawTextC2D(buf, font, 160, 213, 0.36f, ToC2D(sub), C2D_AlignCenter, pInfo);
+            DrawRoundedRect(212, 210, 96, 22, 11, pillBg);
+            DrawTextC2D(buf, font, 260, 213, 0.36f, ToC2D(txt), C2D_AlignCenter, "Next >");
+        } else if (st.studioTab == StudioTab::BackdropFx) {
+            const auto* resolvedFx = controller.ActiveBackdropEffect();
+            size_t totalFx = st.backdropEffects.size();
+            size_t totalPages = std::max<size_t>(1, (totalFx + 3) / 4);
+            size_t startIdx = st.studioFxPage * 4;
+            for (size_t row = 0; row < 4 && (startIdx + row) < totalFx; ++row) {
+                const auto& fx = st.backdropEffects[startIdx + row];
+                bool selected = (fx.spec.id == st.settings.backdropFxId);
+                bool activeNow = (resolvedFx && resolvedFx->spec.id == fx.spec.id);
+                float ry = 36.0f + row * 43.0f;
+                DrawRoundedRect(12, ry, 296, 38, 10, (selected || activeNow) ? ToC2D(accInk, 48) : cardBg);
+                if (selected) DrawRoundedOutline(12, ry, 296, 38, 10, 1.5f, ToC2D(accInk));
+                C2D_DrawCircleSolid(28, ry + 19, 0.5f, 6.0f, ToC2D(selected ? accInk : st.theme.primaryColor, 225));
+                DrawTextC2D(buf, font, 42, ry + 5, 0.39f, ToC2D(txt), C2D_AlignLeft, fx.spec.name.c_str());
+                std::string meta = std::string(fx.isBuiltIn ? "Built-in" : "SD Drop-in") +
+                    " · " + std::to_string(fx.spec.layers.size()) + "L" +
+                    (st.settings.reducedMotion && fx.spec.id != "calm" && selected ? " (Paused)" : "");
+                DrawTextC2D(buf, font, 42, ry + 21, 0.30f, ToC2D(sub), C2D_AlignLeft, meta.c_str());
+            }
+            DrawRoundedRect(12, 210, 96, 22, 11, pillBg);
+            DrawTextC2D(buf, font, 60, 213, 0.36f, ToC2D(txt), C2D_AlignCenter, "< Prev");
+            char pInfo[24];
+            std::snprintf(pInfo, sizeof(pInfo), "FX %zu/%zu", st.studioFxPage + 1, totalPages);
             DrawTextC2D(buf, font, 160, 213, 0.36f, ToC2D(sub), C2D_AlignCenter, pInfo);
             DrawRoundedRect(212, 210, 96, 22, 11, pillBg);
             DrawTextC2D(buf, font, 260, 213, 0.36f, ToC2D(txt), C2D_AlignCenter, "Next >");
@@ -1477,8 +1880,9 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
         }
     } else if (st.view == AppView::DisplayStudio) {
         if (ty <= 34) {
-            if (tx >= 12 && tx <= 104) { controller.State().studioTab = StudioTab::Themes; return; }
-            if (tx >= 110 && tx <= 202) { controller.State().studioTab = StudioTab::Motion3D; return; }
+            if (tx >= 10 && tx <= 84) { controller.State().studioTab = StudioTab::Themes; return; }
+            if (tx >= 88 && tx <= 174) { controller.State().studioTab = StudioTab::BackdropFx; return; }
+            if (tx >= 178 && tx <= 250) { controller.State().studioTab = StudioTab::Motion3D; return; }
             if (tx >= 256) { controller.GoBack(); return; }
         }
         if (st.studioTab == StudioTab::Themes) {
@@ -1491,6 +1895,17 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
             for (size_t row = 0; row < 4; ++row) {
                 float ry = 36.0f + row * 43.0f;
                 if (ty >= ry && ty <= ry + 38) { controller.SelectThemeByIndex(startIdx + row); return; }
+            }
+        } else if (st.studioTab == StudioTab::BackdropFx) {
+            if (ty >= 208) {
+                if (tx <= 112) controller.StepStudioFxPage(-1);
+                else if (tx >= 208) controller.StepStudioFxPage(1);
+                return;
+            }
+            size_t startIdx = st.studioFxPage * 4;
+            for (size_t row = 0; row < 4; ++row) {
+                float ry = 36.0f + row * 43.0f;
+                if (ty >= ry && ty <= ry + 38) { controller.SelectBackdropEffectByIndex(startIdx + row); return; }
             }
         } else {
             if (ty >= 38 && ty <= 64) { controller.ToggleDarkMode(); return; }

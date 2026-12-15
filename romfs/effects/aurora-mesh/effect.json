@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "id": "aurora-mesh",
+  "name": "Aurora Mesh",
+  "description": "Slow-orbiting Gouraud vertex-colored mesh curtains blending theme and cover tones.",
+  "targets": ["n3ds", "o3ds"],
+  "dsFallback": "sakura-drift",
+  "layers": [
+    {
+      "kind": "gradient",
+      "primaryColor": "theme_bg",
+      "secondaryColor": "cover_accent",
+      "opacity": 0.88,
+      "tiers": {
+        "n3ds": { "count": 5, "opacityScale": 1.0 },
+        "o3ds": { "count": 3, "opacityScale": 0.9 },
+        "ds":   { "count": 0, "opacityScale": 0.0 }
+      }
+    },
+    {
+      "kind": "mesh_grid",
+      "primaryColor": "theme_accent",
+      "secondaryColor": "cover_accent",
+      "opacity": 0.24,
+      "speed": 0.28,
+      "amplitude": 10.0,
+      "tiers": {
+        "n3ds": { "count": 8, "secondary": 6, "opacityScale": 1.0 },
+        "o3ds": { "count": 6, "secondary": 4, "opacityScale": 0.88 },
+        "ds":   { "count": 0, "secondary": 0, "opacityScale": 0.0 }
+      }
+    }
+  ]
+}

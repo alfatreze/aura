@@ -183,6 +183,11 @@ void AuraController::MoveSelection(int delta) {
     if (next < 0) next += n;
     _state.selectedFilteredIdx = static_cast<size_t>(next);
 
+    // Gentle breeze impulse on selection switch (for Sakura Drift / Particle gusts).
+    _state.switchGustVel = std::clamp(
+        _state.switchGustVel + (delta >= 0 ? -1.4f : 1.4f),
+        -2.4f, 2.4f);
+
     // Ensure selected row stays visible inside scroller.
     size_t row = _state.selectedFilteredIdx / 4;
     float rowY = static_cast<float>(row * 58);
@@ -523,6 +528,50 @@ void AuraController::StepStudioThemePage(int delta) {
     _state.studioThemePage = static_cast<size_t>(next);
 }
 
+void AuraController::SetBackdropEffects(std::vector<LoadedBackdropEffect> effects) {
+    _state.backdropEffects = std::move(effects);
+    if (_state.backdropEffects.empty()) {
+        _state.backdropEffects = ScanBackdropEffects("", "");
+    }
+    size_t maxPage = (_state.backdropEffects.size() + 3) / 4;
+    if (maxPage > 0 && _state.studioFxPage >= maxPage) {
+        _state.studioFxPage = maxPage - 1;
+    }
+}
+
+const LoadedBackdropEffect* AuraController::ActiveBackdropEffect() const {
+    if (_state.backdropEffects.empty()) return nullptr;
+    std::vector<aura::BackdropEffectSpec> specs;
+    specs.reserve(_state.backdropEffects.size());
+    for (const auto& fx : _state.backdropEffects) {
+        specs.push_back(fx.spec);
+    }
+    const aura::FxTarget target = _state.hw.isNew3ds ? aura::FxTarget::N3ds : aura::FxTarget::O3ds;
+    const aura::BackdropEffectSpec* resolved = aura::ResolveEffectForTarget(
+        specs, _state.settings.backdropFxId, target, _state.settings.reducedMotion);
+    if (!resolved) return &_state.backdropEffects[0];
+    for (const auto& fx : _state.backdropEffects) {
+        if (fx.spec.id == resolved->id) return &fx;
+    }
+    return &_state.backdropEffects[0];
+}
+
+bool AuraController::SelectBackdropEffectByIndex(size_t idx) {
+    if (idx >= _state.backdropEffects.size()) return false;
+    _state.settings.backdropFxId = _state.backdropEffects[idx].spec.id;
+    ShowToast("Backdrop FX: " + _state.backdropEffects[idx].spec.name);
+    return true;
+}
+
+void AuraController::StepStudioFxPage(int delta) {
+    size_t total = _state.backdropEffects.size();
+    size_t maxPage = (total + 3) / 4;
+    if (maxPage == 0) return;
+    int next = (static_cast<int>(_state.studioFxPage) + delta) % static_cast<int>(maxPage);
+    if (next < 0) next += static_cast<int>(maxPage);
+    _state.studioFxPage = static_cast<size_t>(next);
+}
+
 void AuraController::ToggleHighContrast() {
     _state.settings.highContrast = !_state.settings.highContrast;
     ShowToast(_state.settings.highContrast ? "High Contrast: ON" : "High Contrast: OFF");
@@ -714,6 +763,12 @@ void AuraController::UpdateFrame(float dtSec) {
     _state.floatTimeSec += dtSec;
     _state.scroller.UpdateFrame();
     _state.giftSeq.Advance(dtSec);
+    if (std::fabs(_state.switchGustVel) > 0.005f) {
+        _state.switchGustVel *= std::exp(-3.2f * dtSec);
+        if (std::fabs(_state.switchGustVel) < 0.01f) {
+            _state.switchGustVel = 0.0f;
+        }
+    }
     if (_state.toastFrames > 0) {
         --_state.toastFrames;
         if (_state.toastFrames == 0) {

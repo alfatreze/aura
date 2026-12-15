@@ -27,9 +27,10 @@ void EnsurePushParentDirs(PushKind kind, const std::string& destPath) {
     mkdir("sdmc:/roms/nds", 0777);
     mkdir("sdmc:/_aura", 0777);
     mkdir("sdmc:/_aura/themes", 0777);
+    mkdir("sdmc:/_aura/effects", 0777);
     mkdir("sdmc:/_aura/covers", 0777);
     mkdir("sdmc:/_aura/covers/nds", 0777);
-    if (kind == PushKind::ThemeJson) {
+    if (kind == PushKind::ThemeJson || kind == PushKind::EffectJson || kind == PushKind::EffectSprite) {
         size_t slash = destPath.find_last_of('/');
         if (slash != std::string::npos) {
             mkdir(destPath.substr(0, slash).c_str(), 0777);
@@ -181,9 +182,10 @@ bool AuraLensPushServer::ApprovePendingPush() {
     _partPath = _pending.destPath + ".part";
     _activeDestPath = _pending.destPath;
 
-    // Refuse silent overwrite of an existing destination even at commit/open boundary.
+    // Refuse silent overwrite of existing packages/titles at commit/open boundary.
+    const bool allowReplace = (_pending.kind == PushKind::EffectJson || _pending.kind == PushKind::EffectSprite);
     struct stat existing{};
-    if (stat(_activeDestPath.c_str(), &existing) == 0) {
+    if (!allowReplace && stat(_activeDestPath.c_str(), &existing) == 0) {
         CloseClient("ERR:File already exists\n");
         return false;
     }
@@ -281,8 +283,9 @@ bool AuraLensPushServer::PollIncomingPush(ReceivedPush& outPush, InstallProgress
                 }
 
                 std::string destPath = ResolvePushDestination(_header.kind, safeName);
+                const bool allowReplace = (_header.kind == PushKind::EffectJson || _header.kind == PushKind::EffectSprite);
                 struct stat existing{};
-                if (stat(destPath.c_str(), &existing) == 0) {
+                if (!allowReplace && stat(destPath.c_str(), &existing) == 0) {
                     CloseClient("ERR:File already exists\n");
                     return false;
                 }
@@ -355,7 +358,8 @@ bool AuraLensPushServer::PollIncomingPush(ReceivedPush& outPush, InstallProgress
                 }
 
                 std::string commitErr;
-                if (!SafeCommitPartFile(_partPath, _activeDestPath, commitErr)) {
+                const bool allowReplace = (_header.kind == PushKind::EffectJson || _header.kind == PushKind::EffectSprite);
+                if (!SafeCommitPartFile(_partPath, _activeDestPath, commitErr, allowReplace)) {
                     CloseClient("ERR:Failed finalizing file\n");
                     outProgress.active = false;
                     outProgress.failed = true;

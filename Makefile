@@ -20,6 +20,7 @@ MAKEROM		:= $(ECO_TOOLS)/makerom
 TARGET			:= Aura
 BUILD			:= build
 ROMFS_BIN		:= $(BUILD)/romfs.bin
+ROMFS_FILES		:= romfs/cacert.pem $(wildcard romfs/effects/*/effect.json)
 APP_TITLE		:= Aura
 APP_DESCRIPTION	:= Unified 3DS & DS Aura Launcher + CIA Installer
 APP_AUTHOR		:= Abel Santos
@@ -72,7 +73,7 @@ $(TARGET).3dsx: $(TARGET).elf $(TARGET).smdh $(ROMFS_BIN)
 	@echo "  3DSX    $@"
 	@$(_3DSXTOOL) $(TARGET).elf $@ --smdh=$(TARGET).smdh --romfs=$(ROMFS_BIN)
 
-$(ROMFS_BIN): romfs/cacert.pem | $(BUILD)
+$(ROMFS_BIN): $(ROMFS_FILES) | $(BUILD)
 	@echo "  ROMFS   $@"
 	@$(MKROMFS) romfs $@
 
@@ -80,7 +81,7 @@ $(BUILD)/banner.bin: $(BANNER_PNG) $(BANNER_WAV) | $(BUILD)
 	@echo "  BANNER  $@"
 	@$(BANNERTOOL) makebanner -i $(BANNER_PNG) -a $(BANNER_WAV) -o $@
 
-$(TARGET).cia: $(TARGET).elf $(TARGET).smdh $(BUILD)/banner.bin romfs/cacert.pem $(RSF)
+$(TARGET).cia: $(TARGET).elf $(TARGET).smdh $(BUILD)/banner.bin $(ROMFS_FILES) $(RSF)
 	@echo "  CIA     $@"
 	@$(MAKEROM) -f cia -o $@ -elf $(TARGET).elf -rsf $(RSF) -icon $(TARGET).smdh -banner $(BUILD)/banner.bin
 

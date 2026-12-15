@@ -122,6 +122,7 @@ enum class LibraryTab : uint8_t {
 
 enum class StudioTab : uint8_t {
     Themes = 0,
+    BackdropFx,
     Motion3D,
 };
 

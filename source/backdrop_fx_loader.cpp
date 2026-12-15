@@ -1,0 +1,289 @@
+#include "aura3ds/backdrop_fx_loader.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+#include <dirent.h>
+
+#ifdef __3DS__
+#include <png.h>
+#endif
+
+namespace aura3ds {
+namespace {
+
+constexpr size_t kMaxEffectJsonBytes = 32 * 1024;
+constexpr size_t kMaxSpriteFileBytes = 64 * 1024;
+
+inline uint16_t PackRgba4444(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    return static_cast<uint16_t>(
+        ((static_cast<uint16_t>(r >> 4) & 0xFu) << 12) |
+        ((static_cast<uint16_t>(g >> 4) & 0xFu) << 8) |
+        ((static_cast<uint16_t>(b >> 4) & 0xFu) << 4) |
+        (static_cast<uint16_t>(a >> 4) & 0xFu));
+}
+
+bool EndsWithInsensitive(std::string_view s, std::string_view suffix) {
+    if (s.size() < suffix.size()) return false;
+    size_t off = s.size() - suffix.size();
+    for (size_t i = 0; i < suffix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[off + i])) !=
+            std::tolower(static_cast<unsigned char>(suffix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string ReadSmallFile(const std::string& path, size_t maxBytes) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return {};
+    std::string out;
+    out.resize(maxBytes);
+    size_t n = std::fread(out.data(), 1, maxBytes, f);
+    std::fclose(f);
+    out.resize(n);
+    return out;
+}
+
+uint16_t ReadU16Le(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+uint32_t ReadU32Le(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+int32_t ReadS32Le(const uint8_t* p) {
+    return static_cast<int32_t>(ReadU32Le(p));
+}
+
+bool DecodeBmpRgba4444(const std::string& path, int& outW, int& outH, std::vector<uint16_t>& outPixels) {
+    std::string raw = ReadSmallFile(path, kMaxSpriteFileBytes);
+    if (raw.size() < 54) return false;
+    const uint8_t* d = reinterpret_cast<const uint8_t*>(raw.data());
+    if (d[0] != 'B' || d[1] != 'M') return false;
+
+    uint32_t pixelOff = ReadU32Le(d + 10);
+    uint32_t dibSz = ReadU32Le(d + 14);
+    if (dibSz < 40 || pixelOff >= raw.size()) return false;
+
+    int32_t w = ReadS32Le(d + 18);
+    int32_t hSigned = ReadS32Le(d + 22);
+    bool topDown = (hSigned < 0);
+    int32_t h = topDown ? -hSigned : hSigned;
+    uint16_t bpp = ReadU16Le(d + 28);
+    uint32_t comp = ReadU32Le(d + 30);
+
+    if (w <= 0 || h <= 0 ||
+        w > aura::BackdropEffectSpec::kMaxSpriteDim ||
+        h > aura::BackdropEffectSpec::kMaxSpriteDim) {
+        return false;
+    }
+    if ((bpp != 24 && bpp != 32) || (comp != 0 && comp != 3)) {
+        return false;
+    }
+
+    size_t rowBytes = (bpp == 24)
+        ? ((static_cast<size_t>(w) * 3u + 3u) & ~3u)
+        : (static_cast<size_t>(w) * 4u);
+    if (pixelOff + rowBytes * static_cast<size_t>(h) > raw.size()) {
+        return false;
+    }
+
+    outW = w;
+    outH = h;
+    outPixels.resize(static_cast<size_t>(w) * static_cast<size_t>(h));
+    for (int y = 0; y < h; ++y) {
+        int srcY = topDown ? y : (h - 1 - y);
+        const uint8_t* row = d + pixelOff + static_cast<size_t>(srcY) * rowBytes;
+        for (int x = 0; x < w; ++x) {
+            uint8_t b = row[x * (bpp / 8) + 0];
+            uint8_t g = row[x * (bpp / 8) + 1];
+            uint8_t r = row[x * (bpp / 8) + 2];
+            uint8_t a = (bpp == 32) ? row[x * 4 + 3] : ((r == 255 && g == 0 && b == 255) ? 0 : 255);
+            outPixels[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)] =
+                PackRgba4444(r, g, b, a);
+        }
+    }
+    return true;
+}
+
+#ifdef __3DS__
+bool DecodePngRgba4444(const std::string& path, int& outW, int& outH, std::vector<uint16_t>& outPixels) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    uint8_t sig[8]{};
+    if (std::fread(sig, 1, 8, f) != 8 || png_sig_cmp(sig, 0, 8) != 0) {
+        std::fclose(f);
+        return false;
+    }
+    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    if (!png) {
+        std::fclose(f);
+        return false;
+    }
+    png_infop info = png_create_info_struct(png);
+    if (!info) {
+        png_destroy_read_struct(&png, nullptr, nullptr);
+        std::fclose(f);
+        return false;
+    }
+    if (setjmp(png_jmpbuf(png))) {
+        png_destroy_read_struct(&png, &info, nullptr);
+        std::fclose(f);
+        return false;
+    }
+    png_init_io(png, f);
+    png_set_sig_bytes(png, 8);
+    png_read_info(png, info);
+
+    int w = static_cast<int>(png_get_image_width(png, info));
+    int h = static_cast<int>(png_get_image_height(png, info));
+    if (w <= 0 || h <= 0 ||
+        w > aura::BackdropEffectSpec::kMaxSpriteDim ||
+        h > aura::BackdropEffectSpec::kMaxSpriteDim) {
+        png_destroy_read_struct(&png, &info, nullptr);
+        std::fclose(f);
+        return false;
+    }
+
+    png_byte colorType = png_get_color_type(png, info);
+    png_byte bitDepth = png_get_bit_depth(png, info);
+    if (bitDepth == 16) png_set_strip_16(png);
+    if (colorType == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(png);
+    if (colorType == PNG_COLOR_TYPE_GRAY && bitDepth < 8) png_set_expand_gray_1_2_4_to_8(png);
+    if (png_get_valid(png, info, PNG_INFO_tRNS)) png_set_tRNS_to_alpha(png);
+    if (colorType == PNG_COLOR_TYPE_RGB || colorType == PNG_COLOR_TYPE_GRAY || colorType == PNG_COLOR_TYPE_PALETTE) {
+        png_set_filler(png, 0xFF, PNG_FILLER_AFTER);
+    }
+    if (colorType == PNG_COLOR_TYPE_GRAY || colorType == PNG_COLOR_TYPE_GRAY_ALPHA) {
+        png_set_gray_to_rgb(png);
+    }
+    png_read_update_info(png, info);
+
+    std::vector<uint8_t> rgba(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+    std::vector<png_bytep> rows(static_cast<size_t>(h));
+    for (int y = 0; y < h; ++y) {
+        rows[static_cast<size_t>(y)] = rgba.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u;
+    }
+    png_read_image(png, rows.data());
+    png_destroy_read_struct(&png, &info, nullptr);
+    std::fclose(f);
+
+    outW = w;
+    outH = h;
+    outPixels.resize(static_cast<size_t>(w) * static_cast<size_t>(h));
+    for (size_t i = 0; i < outPixels.size(); ++i) {
+        outPixels[i] = PackRgba4444(rgba[i * 4 + 0], rgba[i * 4 + 1], rgba[i * 4 + 2], rgba[i * 4 + 3]);
+    }
+    return true;
+}
+#endif
+
+void TryLoadPackSprite(LoadedBackdropEffect& fx) {
+    if (fx.dirPath.empty()) return;
+    for (const auto& layer : fx.spec.layers) {
+        if (layer.kind != aura::FxLayerKind::Particles || layer.spriteFile.empty()) continue;
+        std::string spPath = fx.dirPath + "/" + layer.spriteFile;
+        int w = 0, h = 0;
+        std::vector<uint16_t> px;
+        if (LoadSpriteRgba4444(spPath, w, h, px)) {
+            fx.spriteW = w;
+            fx.spriteH = h;
+            fx.spriteRgba4444 = std::move(px);
+            return;
+        }
+    }
+}
+
+void ScanDirectoryPacks(
+    std::string_view rootDir,
+    bool isBuiltIn,
+    std::vector<LoadedBackdropEffect>& out) {
+
+    if (rootDir.empty()) return;
+    std::string rootStr(rootDir);
+    DIR* dir = opendir(rootStr.c_str());
+    if (!dir) return;
+
+    std::vector<std::string> subdirs;
+    struct dirent* ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+        if (ent->d_name[0] == '.') continue;
+        subdirs.emplace_back(ent->d_name);
+    }
+    closedir(dir);
+    std::sort(subdirs.begin(), subdirs.end());
+
+    for (const auto& sub : subdirs) {
+        std::string packDir = rootStr + "/" + sub;
+        std::string jsonPath = packDir + "/effect.json";
+        std::string raw = ReadSmallFile(jsonPath, kMaxEffectJsonBytes);
+        if (raw.empty()) continue;
+
+        aura::BackdropEffectSpec spec;
+        if (!aura::ParseBackdropEffectJson(raw, sub, spec)) continue;
+
+        LoadedBackdropEffect fx;
+        fx.spec = std::move(spec);
+        fx.isBuiltIn = isBuiltIn;
+        fx.dirPath = std::move(packDir);
+        TryLoadPackSprite(fx);
+
+        bool replaced = false;
+        for (auto& existing : out) {
+            if (existing.spec.id == fx.spec.id) {
+                existing = std::move(fx);
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            out.push_back(std::move(fx));
+        }
+    }
+}
+
+}  // namespace
+
+bool LoadSpriteRgba4444(const std::string& path, int& outW, int& outH, std::vector<uint16_t>& outPixels) {
+    outW = 0;
+    outH = 0;
+    outPixels.clear();
+    if (EndsWithInsensitive(path, ".bmp")) {
+        return DecodeBmpRgba4444(path, outW, outH, outPixels);
+    }
+#ifdef __3DS__
+    if (EndsWithInsensitive(path, ".png")) {
+        return DecodePngRgba4444(path, outW, outH, outPixels);
+    }
+#endif
+    return false;
+}
+
+std::vector<LoadedBackdropEffect> ScanBackdropEffects(std::string_view romfsRoot, std::string_view sdRoot) {
+    std::vector<LoadedBackdropEffect> out;
+
+    // Seed built-ins in canonical display order first (overridable by romfs/SD files).
+    for (auto& b : aura::LoadBuiltInBackdropEffects()) {
+        LoadedBackdropEffect fx;
+        fx.spec = std::move(b);
+        fx.isBuiltIn = true;
+        if (!romfsRoot.empty()) {
+            fx.dirPath = std::string(romfsRoot) + "/" + fx.spec.id;
+            TryLoadPackSprite(fx);
+        }
+        out.push_back(std::move(fx));
+    }
+
+    ScanDirectoryPacks(romfsRoot, true, out);
+    ScanDirectoryPacks(sdRoot, false, out);
+    return out;
+}
+
+}  // namespace aura3ds

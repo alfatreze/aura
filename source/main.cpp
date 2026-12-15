@@ -122,6 +122,7 @@ int main(int, char**) {
         std::string("Boot: ") + (isNew3ds ? "N3DS 804MHz" : "O3DS") +
             (controller.State().hasHbldr ? " + hb:ldr" : ""));
     aura3ds::LoadAuraSettings(controller.State().settings);
+    controller.SetBackdropEffects(aura3ds::ScanBackdropEffects("romfs:/effects", "sdmc:/_aura/effects"));
     if (auto th = aura::FindCanonicalTheme(controller.State().settings.themeId)) {
         controller.State().theme = *th;
     }
@@ -449,6 +450,12 @@ int main(int, char**) {
                     controller.State().pendingCiaInstallPath = rxPush.savedPath;
                     // Delete-after-install is strictly receiver-owned!
                     controller.State().deleteCiaAfterInstall = controller.State().receiverDeleteCiaAfterInstall;
+                } else if (rxPush.kind == aura3ds::PushKind::EffectJson ||
+                           rxPush.kind == aura3ds::PushKind::EffectSprite) {
+                    controller.State().requestReloadEffects = true;
+                    controller.ShowToast("Installed Backdrop FX: " + rxPush.filename);
+                    controller.State().installProgress.active = false;
+                    controller.State().installProgress.done = true;
                 } else {
                     ReloadLibraryAndIndex(controller);
                     controller.ShowToast("Received " + rxPush.filename + " (SHA-256 OK)");
@@ -519,6 +526,11 @@ int main(int, char**) {
             ReloadLibraryAndIndex(controller);
             aura3ds::AuraLog(aura3ds::LogLevel::Info, "Rebuilt binary library_index.bin");
             controller.ShowToast("Rebuilt library cache (" + std::to_string(controller.State().library.size()) + " titles)");
+        }
+        if (controller.State().requestReloadEffects) {
+            controller.State().requestReloadEffects = false;
+            controller.SetBackdropEffects(aura3ds::ScanBackdropEffects("romfs:/effects", "sdmc:/_aura/effects"));
+            aura3ds::AuraLog(aura3ds::LogLevel::Info, "Reloaded backdrop effects catalog");
         }
 
         // Crash-recovery pending title clear (user tap)

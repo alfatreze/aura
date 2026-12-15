@@ -6,6 +6,7 @@
 #include "aura/physics.hpp"
 #include "aura/shelves.hpp"
 #include "aura/theme.hpp"
+#include "aura3ds/backdrop_fx_loader.hpp"
 #include "aura3ds/cia_installer.hpp"
 #include "aura3ds/memories.hpp"
 #include "aura3ds/net_receiver.hpp"
@@ -39,6 +40,10 @@ struct AuraAppState {
     LibraryTab libraryTab = LibraryTab::Titles;
     StudioTab studioTab = StudioTab::Themes;
     size_t studioThemePage = 0;
+    size_t studioFxPage = 0;
+    std::vector<LoadedBackdropEffect> backdropEffects = []() { return ScanBackdropEffects("", ""); }();
+    float switchGustVel = 0.0f;
+    bool requestReloadEffects = false;
     bool showTechIds = false;
 
     // 8-page Dot-Grid Game Notes state
@@ -168,6 +173,10 @@ public:
     void SelectThemeByIndex(size_t idx);
     void CycleTheme();
     void StepStudioThemePage(int delta);
+    void SetBackdropEffects(std::vector<LoadedBackdropEffect> effects);
+    const LoadedBackdropEffect* ActiveBackdropEffect() const;
+    bool SelectBackdropEffectByIndex(size_t idx);
+    void StepStudioFxPage(int delta);
     void ToggleDarkMode();
     void StepDepth3D(int deltaPct);
     void ToggleHighContrast();

@@ -17,6 +17,8 @@ enum class PushKind : uint8_t {
     NdsRom = 2,
     ThemeJson = 3,
     CoverBmp = 4,
+    EffectJson = 5,
+    EffectSprite = 6,
 };
 
 constexpr uint8_t kPushProtocolVersion = 2;
@@ -244,7 +246,7 @@ inline bool EncodePushV2Header(
     uint8_t out[kPushV2HeaderSize]) {
 
     if (h.version != kPushProtocolVersion) return false;
-    if (static_cast<uint8_t>(h.kind) < 1 || static_cast<uint8_t>(h.kind) > 4) return false;
+    if (static_cast<uint8_t>(h.kind) < 1 || static_cast<uint8_t>(h.kind) > 6) return false;
     if (h.nameLen == 0 || h.nameLen > 128 || h.nameLen != safeName.size()) return false;
     if (h.payloadSize == 0 || h.payloadSize > kPushMaxPayloadBytes) return false;
     if (!IsValidPairingCode(pairingCode)) return false;
@@ -275,7 +277,7 @@ inline bool DecodePushV2Header(const uint8_t in[kPushV2HeaderSize], PushV2Header
     if (in[0] != 'A' || in[1] != 'U' || in[2] != 'R' || in[3] != 'A') return false;
     if (in[4] != kPushProtocolVersion) return false;
     uint8_t k = in[5];
-    if (k < 1 || k > 4) return false;
+    if (k < 1 || k > 6) return false;
 
     uint16_t nameLen = static_cast<uint16_t>((static_cast<uint16_t>(in[6]) << 8) | in[7]);
     if (nameLen == 0 || nameLen > 128) return false;
@@ -354,6 +356,22 @@ inline bool SanitizePushFilename(std::string_view raw, std::string& outSafe) {
     return true;
 }
 
+inline std::string SanitizeEffectIdSlug(std::string_view raw) {
+    std::string out;
+    out.reserve(std::min<size_t>(raw.size(), 40));
+    for (char c : raw) {
+        if (out.size() >= 40) break;
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (std::isalnum(uc)) {
+            out.push_back(static_cast<char>(std::tolower(uc)));
+        } else if ((c == '-' || c == '_') && !out.empty()) {
+            out.push_back(c);
+        }
+    }
+    while (!out.empty() && (out.back() == '-' || out.back() == '_')) out.pop_back();
+    return out.empty() ? std::string("custom") : out;
+}
+
 inline std::string ResolvePushDestination(PushKind kind, std::string_view safeName) {
     switch (kind) {
         case PushKind::Cia:
@@ -369,17 +387,43 @@ inline std::string ResolvePushDestination(PushKind kind, std::string_view safeNa
         }
         case PushKind::CoverBmp:
             return std::string("sdmc:/_aura/covers/nds/") + std::string(safeName);
+        case PushKind::EffectJson: {
+            std::string stem(safeName);
+            size_t dot = stem.find_last_of('.');
+            if (dot != std::string::npos) stem = stem.substr(0, dot);
+            size_t sep = stem.find("__");
+            if (sep != std::string::npos) stem = stem.substr(0, sep);
+            return std::string("sdmc:/_aura/effects/") + SanitizeEffectIdSlug(stem) + "/effect.json";
+        }
+        case PushKind::EffectSprite: {
+            size_t sep = safeName.find("__");
+            std::string idSlug = (sep != std::string_view::npos)
+                ? SanitizeEffectIdSlug(safeName.substr(0, sep))
+                : std::string("custom");
+            std::string filePart = (sep != std::string_view::npos)
+                ? std::string(safeName.substr(sep + 2))
+                : std::string(safeName);
+            if (filePart.empty()) filePart = "sprite.png";
+            return std::string("sdmc:/_aura/effects/") + idSlug + "/" + filePart;
+        }
         default:
             return {};
     }
 }
 
-/// @brief Commits a verified .part file to destPath only if destPath does not already exist.
-inline bool SafeCommitPartFile(const std::string& partPath, const std::string& destPath, std::string& outError) {
+/// @brief Commits a verified .part file to destPath; refuses silent overwrite unless allowReplace is true (approved packs).
+inline bool SafeCommitPartFile(
+    const std::string& partPath,
+    const std::string& destPath,
+    std::string& outError,
+    bool allowReplace = false) {
     struct stat st{};
     if (stat(destPath.c_str(), &st) == 0) {
-        outError = "Destination file already exists (refusing overwrite)";
-        return false;
+        if (!allowReplace) {
+            outError = "Destination file already exists (refusing overwrite)";
+            return false;
+        }
+        std::remove(destPath.c_str());
     }
     if (std::rename(partPath.c_str(), destPath.c_str()) != 0) {
         outError = "Failed committing .part file";
