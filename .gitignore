@@ -1,4 +1,7 @@
 build/
+twl-bridge/build/
+twl-bridge/*.elf
+twl-bridge/*.map
 tests/build/
 *.elf
 *.map

@@ -1,5 +1,6 @@
 #include "aura3ds/cia_installer.hpp"
 #include "aura3ds/icon_cache.hpp"
+#include "aura3ds/logger.hpp"
 #include "aura3ds/push_protocol.hpp"
 #include "aura3ds/qr_scanner.hpp"
 #include "aura3ds/state.hpp"
@@ -329,6 +330,8 @@ void TestHardwareScalingAndBinaryIndex() {
     AuraController ctrl;
     ctrl.InitDefaultDemoLibrary();
     ctrl.State().library[0].smdhIcon48.assign(48 * 48 * 2, 0x17);
+    ctrl.State().library[0].homebrewPath = "/3ds/Checkpoint/Checkpoint.3dsx";
+    ctrl.State().library[4].ndsBannerRaw.assign(0x240, 0x22);
 
     std::string idxPath = "/tmp/aura_test_idx_" + std::to_string(static_cast<unsigned>(getpid())) + ".bin";
     std::remove(idxPath.c_str());
@@ -340,7 +343,26 @@ void TestHardwareScalingAndBinaryIndex() {
     CHECK(loaded.size() == ctrl.State().library.size());
     CHECK(loaded[0].name == ctrl.State().library[0].name);
     CHECK(loaded[0].smdhIcon48.size() == 48 * 48 * 2);
+    CHECK(loaded[0].homebrewPath == "/3ds/Checkpoint/Checkpoint.3dsx");
+    CHECK(loaded[4].ndsBannerRaw.size() == 0x240);
     std::remove(idxPath.c_str());
+
+    // Accessibility + localization toggles & rotating file logger
+    CHECK(ctrl.CurrentLocale() == aura::Locale::En);
+    ctrl.CycleLocale();
+    CHECK(ctrl.CurrentLocale() == aura::Locale::Es);
+    ctrl.ToggleHighContrast();
+    ctrl.ToggleReducedMotion();
+    CHECK(ctrl.State().settings.highContrast && ctrl.State().settings.reducedMotion);
+
+    std::string logPath = "/tmp/aura_test_log_" + std::to_string(static_cast<unsigned>(getpid())) + ".log";
+    std::remove(logPath.c_str());
+    AuraLogSetPathForTests(logPath);
+    AuraLog(LogLevel::Info, "Boot check");
+    AuraLog(LogLevel::Warn, "Orphan audit complete");
+    auto lines = AuraLogRecentLines();
+    CHECK(lines.size() == 2 && lines[0].find("Boot check") != std::string::npos);
+    std::remove(logPath.c_str());
     ++gPassed;
 }
 

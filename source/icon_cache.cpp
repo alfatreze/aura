@@ -120,6 +120,61 @@ bool GpuIconCache::GetOrUpload(uint64_t titleId, const std::vector<uint8_t>& smd
     return true;
 }
 
+bool GpuIconCache::GetOrUploadRgb565_32(uint64_t cacheKey, const uint16_t* linearPixels32, C2D_Image& outImg) {
+    if (!linearPixels32) return false;
+
+    ++_useCounter;
+    for (auto& e : _entries) {
+        if (e.valid && e.titleId == cacheKey) {
+            e.lastUsedTick = _useCounter;
+            outImg.tex = &e.tex;
+            outImg.subtex = &e.subtex;
+            return true;
+        }
+    }
+
+    EvictLruIfNeeded(_maxEntries > 0 ? _maxEntries - 1 : 0);
+
+    Entry entry;
+    entry.titleId = cacheKey;
+    entry.lastUsedTick = _useCounter;
+    if (!C3D_TexInit(&entry.tex, 64, 64, GPU_RGB565)) {
+        return false;
+    }
+    C3D_TexSetFilter(&entry.tex, GPU_LINEAR, GPU_LINEAR);
+    std::memset(entry.tex.data, 0, entry.tex.size);
+
+    // Pack 32x32 linear RGB565 pixels into top-left 4x4 PICA200 8x8 Morton tiles.
+    u16* dst = static_cast<u16*>(entry.tex.data);
+    for (int ty = 0; ty < 4; ++ty) {
+        for (int tx = 0; tx < 4; ++tx) {
+            u16* dTile = dst + (ty * 8 + tx) * 64;
+            for (int py = 0; py < 8; ++py) {
+                for (int px = 0; px < 8; ++px) {
+                    int m = (px & 1) | ((py & 1) << 1) | ((px & 2) << 1) | ((py & 2) << 2) |
+                            ((px & 4) << 2) | ((py & 4) << 3);
+                    dTile[m] = linearPixels32[(ty * 8 + py) * 32 + (tx * 8 + px)];
+                }
+            }
+        }
+    }
+    GSPGPU_FlushDataCache(entry.tex.data, entry.tex.size);
+
+    entry.subtex.width = 32;
+    entry.subtex.height = 32;
+    entry.subtex.left = 0.0f;
+    entry.subtex.top = 1.0f;
+    entry.subtex.right = 0.5f;
+    entry.subtex.bottom = 0.5f;
+    entry.valid = true;
+
+    _entries.push_back(std::move(entry));
+    Entry& stored = _entries.back();
+    outImg.tex = &stored.tex;
+    outImg.subtex = &stored.subtex;
+    return true;
+}
+
 void GpuIconCache::Clear() {
     for (auto& e : _entries) {
         if (e.valid) C3D_TexDelete(&e.tex);

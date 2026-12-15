@@ -5,9 +5,9 @@ CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined
 
 all: test
 
-tests/build/aura_3ds_tests: tests/aura_3ds_host_tests.cpp source/state.cpp source/qr_scanner.cpp source/icon_cache.cpp source/cia_installer.cpp source/title_scanner.cpp include/aura3ds/*.hpp
+tests/build/aura_3ds_tests: tests/aura_3ds_host_tests.cpp source/state.cpp source/qr_scanner.cpp source/icon_cache.cpp source/cia_installer.cpp source/title_scanner.cpp source/logger.cpp include/aura3ds/*.hpp
 	@mkdir -p tests/build
-	$(CXX) $(CXXFLAGS) source/state.cpp source/qr_scanner.cpp source/icon_cache.cpp source/cia_installer.cpp source/title_scanner.cpp tests/aura_3ds_host_tests.cpp -o $@
+	$(CXX) $(CXXFLAGS) source/state.cpp source/qr_scanner.cpp source/icon_cache.cpp source/cia_installer.cpp source/title_scanner.cpp source/logger.cpp tests/aura_3ds_host_tests.cpp -o $@
 
 test: tests/build/aura_3ds_tests
 	./tests/build/aura_3ds_tests

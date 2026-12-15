@@ -6,7 +6,10 @@
 
 namespace aura3ds {
 
-/// @brief Prepares aptSetChainloader / nds-bootstrap.ini and requests launch.
+/// @brief Probes Luma3DS Rosalina `hb:ldr` service availability for direct .3dsx launching.
+bool DetectLumaHbldr();
+
+/// @brief Prepares aptSetChainloader / hb:ldr / isolated /_aura/nds-bootstrap.ini launch.
 /// @return true if the OS launch transition was armed and the main loop should exit cleanly.
 bool PrepareLaunchTitle(const TitleEntry& entry, std::string& outError);
 

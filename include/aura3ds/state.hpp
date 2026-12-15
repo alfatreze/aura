@@ -1,6 +1,7 @@
 #pragma once
 
 #include "aura/gift_unwrap.hpp"
+#include "aura/i18n.hpp"
 #include "aura/metadata.hpp"
 #include "aura/physics.hpp"
 #include "aura/theme.hpp"
@@ -79,6 +80,9 @@ struct AuraAppState {
 
     // Live hardware telemetry & Old/New 3DS scaling profile
     HardwareProfile hw = HardwareProfile::ForHardware(false);
+    bool hasHbldr = false;
+    uint32_t sdClusterSize = 0;
+    bool requestReloadLibrary = false;
     float slider3d = 0.8f;
     uint8_t batteryLevel = 4;
     bool isCharging = false;
@@ -126,6 +130,10 @@ public:
     void StepStudioThemePage(int delta);
     void ToggleDarkMode();
     void StepDepth3D(int deltaPct);
+    void ToggleHighContrast();
+    void ToggleReducedMotion();
+    void CycleLocale();
+    aura::Locale CurrentLocale() const;
     const TitleEntry* SurpriseMe(uint32_t seedOverride = 0);
 
     // Game Notes & Activity Log

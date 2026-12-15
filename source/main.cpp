@@ -1,5 +1,6 @@
 #include "aura3ds/cia_installer.hpp"
 #include "aura3ds/launcher.hpp"
+#include "aura3ds/logger.hpp"
 #include "aura3ds/net_receiver.hpp"
 #include "aura3ds/qr_scanner.hpp"
 #include "aura3ds/renderer.hpp"
@@ -39,6 +40,13 @@ void RefreshHardwareTelemetry1Hz(aura3ds::AuraAppState& st) {
     if (tmNow) {
         st.clockHour = tmNow->tm_hour;
         st.clockMin = tmNow->tm_min;
+    }
+
+    FS_ArchiveResource sdRes{};
+    if (R_SUCCEEDED(FSUSER_GetArchiveResource(&sdRes, SYSTEM_MEDIATYPE_SD))) {
+        st.sdClusterSize = sdRes.clusterSize;
+        st.storage.totalBytes = static_cast<uint64_t>(sdRes.clusterSize) * static_cast<uint64_t>(sdRes.totalClusters);
+        st.storage.freeBytes = static_cast<uint64_t>(sdRes.clusterSize) * static_cast<uint64_t>(sdRes.freeClusters);
     }
 }
 
@@ -90,6 +98,11 @@ int main(int, char**) {
 
     aura3ds::AuraController controller;
     controller.State().hw = hw;
+    controller.State().hasHbldr = aura3ds::DetectLumaHbldr();
+    aura3ds::AuraLog(
+        aura3ds::LogLevel::Info,
+        std::string("Boot: ") + (isNew3ds ? "N3DS 804MHz" : "O3DS") +
+            (controller.State().hasHbldr ? " + hb:ldr" : ""));
     aura3ds::LoadAuraSettings(controller.State().settings);
     if (auto th = aura::FindCanonicalTheme(controller.State().settings.themeId)) {
         controller.State().theme = *th;
@@ -418,12 +431,22 @@ int main(int, char**) {
             installWorker.Snapshot(controller.State().installProgress);
             if (installOk) {
                 ReloadLibraryAndIndex(controller);
+                aura3ds::AuraLog(aura3ds::LogLevel::Info, "CIA worker completed install");
                 controller.ShowToast("Installed! Ready to unwrap");
             } else {
                 controller.State().installProgress.failed = true;
                 controller.State().installProgress.active = false;
+                aura3ds::AuraLog(aura3ds::LogLevel::Error, "CIA worker failed: " + installErr);
                 controller.ShowToast(installErr.empty() ? "Install failed" : installErr);
             }
+        }
+
+        // Manual library cache rebuild (System Sheet)
+        if (controller.State().requestReloadLibrary) {
+            controller.State().requestReloadLibrary = false;
+            ReloadLibraryAndIndex(controller);
+            aura3ds::AuraLog(aura3ds::LogLevel::Info, "Rebuilt binary library_index.bin");
+            controller.ShowToast("Rebuilt library cache (" + std::to_string(controller.State().library.size()) + " titles)");
         }
 
         // Crash-recovery pending title clear (user tap)

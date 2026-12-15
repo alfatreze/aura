@@ -49,6 +49,7 @@ AccessControlInfo:
     - dsp::DSP
     - fs:USER
     - gsp::Gpu
+    - hb:ldr
     - hid:USER
     - http:C
     - ir:rst

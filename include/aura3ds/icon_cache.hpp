@@ -12,11 +12,11 @@
 
 namespace aura3ds {
 
-/// @brief Extracts a vibrant cover accent from a 48x48 SMDH RGB565 icon (host-testable).
+/// @brief Extracts a vibrant cover accent from a linear or tiled RGB565 icon (host-testable).
 aura::Rgb8 ExtractDominantAccentFromRgb565(const uint16_t* pixels, size_t count);
 
 #ifdef __3DS__
-/// @brief True LRU bounded PICA200 GPU texture cache for native 48x48 SMDH Morton-tiled icons.
+/// @brief True LRU bounded PICA200 GPU texture cache for 48x48 SMDH and 32x32 DS icons.
 class GpuIconCache {
 public:
     GpuIconCache() = default;
@@ -27,6 +27,9 @@ public:
 
     /// @brief Uploads or fetches an LRU-cached 48x48 SMDH icon as a hardware C2D_Image.
     bool GetOrUpload(uint64_t titleId, const std::vector<uint8_t>& smdhTiled48, C2D_Image& outImg);
+
+    /// @brief Uploads or fetches a linear 32x32 RGB565 DS/DSi icon frame (keyed by banner + frameIdx).
+    bool GetOrUploadRgb565_32(uint64_t cacheKey, const uint16_t* linearPixels32, C2D_Image& outImg);
 
     void Clear();
 

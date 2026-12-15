@@ -45,6 +45,8 @@ struct TitleEntry {
     bool giftWrapped = false;
     aura::Rgb8 coverAccent{255, 141, 184};
     std::vector<uint8_t> smdhIcon48;
+    std::string homebrewPath;
+    std::vector<uint8_t> ndsBannerRaw;
 };
 
 struct CiaFileEntry {
@@ -85,6 +87,7 @@ enum class AppView : uint8_t {
     DisplayStudio,
     ActivityLog,
     GameNotes,
+    SystemSheet,
 };
 
 struct NoteStroke {

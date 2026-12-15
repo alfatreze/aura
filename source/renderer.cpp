@@ -1,8 +1,11 @@
 #include "aura3ds/renderer.hpp"
 #include "aura/color.hpp"
+#include "aura/i18n.hpp"
 #include "aura/metadata.hpp"
+#include "aura/nds_banner.hpp"
 #include "aura/physics.hpp"
 #include "aura/theme.hpp"
+#include "aura3ds/logger.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -72,14 +75,55 @@ void DrawHeartGlyph(float cx, float cy, float r, u32 clr) {
         0.5f);
 }
 
+struct CachedNdsAnim {
+    const TitleEntry* owner = nullptr;
+    size_t rawSize = 0;
+    aura::NdsBannerAnim anim{};
+};
+
+static CachedNdsAnim sNdsAnimCache[8]{};
+static size_t sNdsAnimCursor = 0;
+
+const aura::NdsBannerAnim* LookupOrDecodeNdsBanner(const TitleEntry& item) {
+    if (item.ndsBannerRaw.size() < 0x0240) return nullptr;
+    for (const auto& c : sNdsAnimCache) {
+        if (c.owner == &item && c.rawSize == item.ndsBannerRaw.size() && c.anim.valid) {
+            return &c.anim;
+        }
+    }
+    CachedNdsAnim& slot = sNdsAnimCache[sNdsAnimCursor % 8];
+    ++sNdsAnimCursor;
+    slot.owner = &item;
+    slot.rawSize = item.ndsBannerRaw.size();
+    if (!aura::DecodeNdsBanner32(item.ndsBannerRaw.data(), item.ndsBannerRaw.size(), slot.anim)) {
+        slot.anim.valid = false;
+        return nullptr;
+    }
+    return &slot.anim;
+}
+
 void DrawIconTileContent(const TitleEntry& item, float x, float y, float sz,
-                         GpuIconCache* iconCache, C2D_TextBuf buf, C2D_Font font) {
+                         GpuIconCache* iconCache, C2D_TextBuf buf, C2D_Font font, float floatTimeSec = 0.0f) {
     if (iconCache && !item.smdhIcon48.empty()) {
         C2D_Image img{};
         if (iconCache->GetOrUpload(item.titleId, item.smdhIcon48, img)) {
             float sc = sz / 48.0f;
             C2D_DrawImageAt(img, x, y, 0.5f, nullptr, sc, sc);
             return;
+        }
+    }
+    if (iconCache && !item.ndsBannerRaw.empty()) {
+        if (const aura::NdsBannerAnim* anim = LookupOrDecodeNdsBanner(item)) {
+            uint32_t tick = static_cast<uint32_t>(floatTimeSec * 60.0f);
+            uint8_t frameIdx = anim->FrameIndexAtTick(tick);
+            uint64_t hash = 14695981039346656037ULL ^ (static_cast<uint64_t>(frameIdx) << 56);
+            for (char c : item.ndsPath) hash = (hash ^ static_cast<uint8_t>(c)) * 1099511628211ULL;
+            C2D_Image img{};
+            if (iconCache->GetOrUploadRgb565_32(hash, anim->frames[frameIdx].data(), img)) {
+                float sc = sz / 32.0f;
+                C2D_DrawImageAt(img, x, y, 0.5f, nullptr, sc, sc);
+                return;
+            }
         }
     }
     aura::Rgb8 topC = aura::MixColor(item.coverAccent, aura::Rgb8(255, 255, 255), 0.12f);
@@ -158,7 +202,7 @@ void DrawGlassPrismCase(
     // Center monogram emblem inside jewel case
     float artCx = is3ds ? (ix + (caseW - spineW) * 0.5f) : (ix + spineW + (caseW - spineW) * 0.5f);
     float artSz = std::min(caseW, caseH) * 0.52f;
-    DrawIconTileContent(item, artCx - artSz * 0.5f, cy - artSz * 0.5f, artSz, iconCache, buf, font);
+    DrawIconTileContent(item, artCx - artSz * 0.5f, cy - artSz * 0.5f, artSz, iconCache, buf, font, floatTimeSec);
 
     // Sweeping specular sheen across inner acrylic face
     float sheenX = ix + std::fmod(floatTimeSec * 28.0f, caseW + 30.0f) - 18.0f;
@@ -182,8 +226,13 @@ void DrawTopScreenForEye(
     const aura::Rgb8 sub = st.theme.TextSecondary();
     const aura::Rgb8 accInk = controller.EffectiveAccentInk();
     const aura::Rgb8 coverGlow = controller.EffectiveAccent();
-    const u32 cardBg = light ? C2D_Color32(255, 255, 255, 218) : C2D_Color32(36, 27, 56, 198);
-    const u32 cardBorder = light ? C2D_Color32(120, 72, 102, 54) : C2D_Color32(255, 255, 255, 42);
+    const bool hc = st.settings.highContrast;
+    const u32 cardBg = hc
+        ? (light ? C2D_Color32(255, 255, 255, 252) : C2D_Color32(14, 10, 22, 248))
+        : (light ? C2D_Color32(255, 255, 255, 218) : C2D_Color32(36, 27, 56, 198));
+    const u32 cardBorder = hc
+        ? ToC2D(accInk, 235)
+        : (light ? C2D_Color32(120, 72, 102, 54) : C2D_Color32(255, 255, 255, 42));
     const u32 pillBg = light ? C2D_Color32(110, 62, 92, 28) : C2D_Color32(255, 255, 255, 28);
 
     const float slider01 = static_cast<float>(st.settings.depth3dPercent) / 100.0f * st.slider3d;
@@ -193,8 +242,8 @@ void DrawTopScreenForEye(
     C2D_DrawRectangle(0, 0, 0.5f, 400, 240, ToC2D(bg0), ToC2D(bg0), ToC2D(bg1), ToC2D(bg1));
     DrawRadialGlow(200.0f + px.bgShiftX, 102.0f + px.bgShiftY, 136.0f, coverGlow, light ? 80 : 112, st.hw.glowRings);
 
-    // Z-Plane 1: Floating sakura petals & starlight glints (scaled by Old vs New 3DS budget)
-    if (st.settings.petalDensity > 0) {
+    // Z-Plane 1: Floating sakura petals (disabled automatically under Reduced Motion)
+    if (st.settings.petalDensity > 0 && !st.settings.reducedMotion) {
         aura::Rgb8 petalCol = light ? aura::Rgb8(224, 82, 136) : aura::Rgb8(255, 155, 194);
         int pCount = (st.settings.petalDensity == 3) ? 8 : ((st.settings.petalDensity == 2) ? 5 : 3);
         pCount = std::min<int>(pCount, st.hw.maxPetals);
@@ -436,14 +485,41 @@ void DrawTopScreenForEye(
             DrawTextC2D(buf, font, 200, 168, 0.52f, ToC2D(txt), C2D_AlignCenter, "A New Gift Awaits!");
             DrawTextC2D(buf, font, 200, 192, 0.40f, ToC2D(sub), C2D_AlignCenter, "Tap below to unwrap with Aura particles");
         }
+    } else if (st.view == AppView::SystemSheet) {
+        DrawRoundedRect(24, 38, 352, 184, 16, cardBg);
+        DrawRoundedOutline(24, 38, 352, 184, 16, 1.2f, cardBorder);
+        DrawTextC2D(buf, font, 40, 48, 0.48f, ToC2D(txt), C2D_AlignLeft, aura::Tr(controller.CurrentLocale(), aura::UiStr::System));
+
+        std::string modelLine = std::string("Hardware: ") +
+            (st.hw.isNew3ds ? "New 3DS / 2DS XL (804 MHz)" : "Old 3DS / 2DS (268 MHz)") +
+            " · Icons LRU " + std::to_string(st.hw.iconCacheBudget);
+        DrawTextC2D(buf, font, 40, 76, 0.36f, ToC2D(accInk), C2D_AlignLeft, modelLine.c_str());
+
+        std::string pwrLine = "Power: " + std::to_string(st.batteryLevel) + "/4" +
+            (st.isCharging ? " (Charging)" : " (Battery)") +
+            " · Wi-Fi: " + (st.wifiConnected ? st.localIp : "Offline");
+        DrawTextC2D(buf, font, 40, 100, 0.36f, ToC2D(sub), C2D_AlignLeft, pwrLine.c_str());
+
+        std::string sdLine = "SD Card: Free " + AuraController::FormatBytesHuman(st.storage.freeBytes) +
+            " / " + AuraController::FormatBytesHuman(st.storage.totalBytes) +
+            (st.sdClusterSize > 0 ? (" · Cluster " + std::to_string(st.sdClusterSize / 1024) + "K") : "");
+        DrawTextC2D(buf, font, 40, 124, 0.36f, ToC2D(sub), C2D_AlignLeft, sdLine.c_str());
+
+        std::string cfwLine = std::string("CFW / Loader: ") +
+            (st.hasHbldr ? "Luma3DS hb:ldr Active (.3dsx Ready)" : "APT Chainloader Only (hb:ldr inactive)");
+        DrawTextC2D(buf, font, 40, 148, 0.36f, ToC2D(sub), C2D_AlignLeft, cfwLine.c_str());
+
+        std::string titleLine = "Library Cache: " + std::to_string(st.library.size()) +
+            " titles · Orphans: " + std::to_string(st.lastOrphanReport.orphanUserTickets);
+        DrawTextC2D(buf, font, 40, 172, 0.36f, ToC2D(sub), C2D_AlignLeft, titleLine.c_str());
     } else if (sel) {
         // Default Hero Stage: Floating Glass Prism Case + Frosted Widescreen Metadata Card
-        float bob = std::sin(st.floatTimeSec * 2.2f) * 3.5f;
+        float bob = st.settings.reducedMotion ? 0.0f : (std::sin(st.floatTimeSec * 2.2f) * 3.5f);
         DrawGlassPrismCase(*sel, 200.0f + px.heroShiftX, 74.0f + bob + px.heroShiftY, 84.0f, 74.0f, light, st.floatTimeSec, st.tiltX, st.tiltY, true, iconCache, buf, font);
 
         DrawRoundedRect(24, 146, 352, 74, 14, cardBg);
-        DrawRoundedOutline(24, 146, 352, 74, 14, 1.0f, cardBorder);
-        DrawIconTileContent(*sel, 36, 160, 46, iconCache, buf, font);
+        DrawRoundedOutline(24, 146, 352, 74, 14, hc ? 1.8f : 1.0f, cardBorder);
+        DrawIconTileContent(*sel, 36, 160, 46, iconCache, buf, font, st.floatTimeSec);
 
         DrawTextC2D(buf, font, 94, 154, 0.50f, ToC2D(txt), C2D_AlignLeft, sel->name.c_str());
         DrawRoundedRect(326, 154, 38, 16, 8, ToC2D(accInk, 45));
@@ -488,14 +564,15 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
     C2D_DrawRectangle(0, 0, 0.5f, 320, 240, ToC2D(bg0), ToC2D(bg0), ToC2D(bg1), ToC2D(bg1));
     const TitleEntry* sel = controller.SelectedTitle();
 
+    const aura::Locale loc = controller.CurrentLocale();
     auto drawBottomDock = [&]() {
-        const char* cta = (sel && sel->giftWrapped) ? "Unwrap Gift" : "Launch";
+        const char* cta = (sel && sel->giftWrapped) ? "Unwrap Gift" : aura::Tr(loc, aura::UiStr::Launch);
         DrawRoundedRect(12, 206, 202, 26, 13, ToC2D(accInk));
         DrawTextC2D(buf, font, 113, 211, 0.44f, ToC2D(onAcc), C2D_AlignCenter, cta);
 
         DrawRoundedRect(222, 206, 86, 26, 13, cardBg);
-        DrawRoundedOutline(222, 206, 86, 26, 13, 1.0f, cardBorder);
-        DrawTextC2D(buf, font, 265, 211, 0.42f, ToC2D(txt), C2D_AlignCenter, "Options · Y");
+        DrawRoundedOutline(222, 206, 86, 26, 13, st.settings.highContrast ? 1.8f : 1.0f, cardBorder);
+        DrawTextC2D(buf, font, 265, 211, 0.40f, ToC2D(txt), C2D_AlignCenter, aura::Tr(loc, aura::UiStr::Options));
     };
 
     if (st.view == AppView::HomeGrid) {
@@ -536,7 +613,7 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
                 C2D_DrawRectSolid(ix + 19, iy, 0.5f, 8, 46, C2D_Color32(255, 111, 168, 255));
                 C2D_DrawRectSolid(ix, iy + 19, 0.5f, 46, 8, C2D_Color32(255, 111, 168, 255));
             } else {
-                DrawIconTileContent(item, ix, iy, 46, iconCache, buf, font);
+                DrawIconTileContent(item, ix, iy, 46, iconCache, buf, font, st.floatTimeSec);
             }
             if (item.favorite) {
                 C2D_DrawCircleSolid(ix + 39, iy + 39, 0.5f, 6.5f, ToC2D(bg1, 245));
@@ -566,7 +643,7 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             float ry = 10.0f + r * 47.0f;
             DrawRoundedRect(12, ry, 296, 42, 11, focused ? ToC2D(accInk, 48) : cardBg);
             if (focused) DrawRoundedOutline(12, ry, 296, 42, 11, 1.5f, ToC2D(accInk));
-            DrawIconTileContent(item, 18, ry + 5, 32, iconCache, buf, font);
+            DrawIconTileContent(item, 18, ry + 5, 32, iconCache, buf, font, st.floatTimeSec);
             DrawTextC2D(buf, font, 58, ry + 6, 0.44f, ToC2D(txt), C2D_AlignLeft, item.name.c_str());
             DrawTextC2D(buf, font, 58, ry + 24, 0.36f, ToC2D(sub), C2D_AlignLeft, item.publisher.c_str());
             DrawTextC2D(buf, font, 296, ry + 14, 0.36f, ToC2D(accInk), C2D_AlignRight, PlatformLabel(item.platform));
@@ -751,6 +828,8 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
         DrawTextC2D(buf, font, 160, 202, 0.40f, ToC2D(txt), C2D_AlignCenter, "Return to Home (B)");
     } else if (st.view == AppView::ToolsHub) {
         DrawTextC2D(buf, font, 16, 12, 0.48f, ToC2D(txt), C2D_AlignLeft, "Utilities Hub");
+        DrawRoundedRect(184, 10, 64, 20, 10, ToC2D(accInk, 48));
+        DrawTextC2D(buf, font, 216, 13, 0.36f, ToC2D(accInk), C2D_AlignCenter, aura::Tr(loc, aura::UiStr::System));
         DrawRoundedRect(256, 10, 52, 20, 10, pillBg);
         DrawTextC2D(buf, font, 282, 13, 0.38f, ToC2D(sub), C2D_AlignCenter, "Close");
 
@@ -782,7 +861,7 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             const auto& item = st.library[ranked[r]];
             float ry = 36.0f + r * 43.0f;
             DrawRoundedRect(12, ry, 296, 38, 10, cardBg);
-            DrawIconTileContent(item, 18, ry + 5, 28, iconCache, buf, font);
+            DrawIconTileContent(item, 18, ry + 5, 28, iconCache, buf, font, st.floatTimeSec);
             DrawTextC2D(buf, font, 52, ry + 5, 0.40f, ToC2D(txt), C2D_AlignLeft, item.name.c_str());
             DrawTextC2D(buf, font, 52, ry + 21, 0.34f, ToC2D(sub), C2D_AlignLeft,
                 (AuraController::FormatPlayHours(item.playMinutes) + " · " + std::to_string(item.playCount) + "x").c_str());
@@ -864,15 +943,50 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             DrawRoundedRect(212, 210, 96, 22, 11, pillBg);
             DrawTextC2D(buf, font, 260, 213, 0.36f, ToC2D(txt), C2D_AlignCenter, "Next >");
         } else {
-            DrawRoundedRect(16, 46, 288, 34, 12, cardBg);
-            DrawTextC2D(buf, font, 28, 54, 0.42f, ToC2D(txt), C2D_AlignLeft, "Toggle Light / Dark Mode");
-            DrawRoundedRect(16, 88, 288, 34, 12, cardBg);
+            DrawRoundedRect(16, 40, 288, 32, 11, cardBg);
+            DrawTextC2D(buf, font, 28, 48, 0.40f, ToC2D(txt), C2D_AlignLeft, "Toggle Light / Dark Mode");
+
+            DrawRoundedRect(16, 78, 288, 32, 11, cardBg);
             char dStr[48];
             std::snprintf(dStr, sizeof(dStr), "3D Depth Scale: %u%% (Tap to step)", static_cast<unsigned>(st.settings.depth3dPercent));
-            DrawTextC2D(buf, font, 28, 96, 0.42f, ToC2D(txt), C2D_AlignLeft, dStr);
-            DrawRoundedRect(16, 130, 288, 34, 12, cardBg);
-            DrawTextC2D(buf, font, 28, 138, 0.42f, ToC2D(txt), C2D_AlignLeft, "Glass Prism Hero: Active");
+            DrawTextC2D(buf, font, 28, 86, 0.40f, ToC2D(txt), C2D_AlignLeft, dStr);
+
+            DrawRoundedRect(16, 116, 288, 32, 11, st.settings.highContrast ? ToC2D(accInk, 48) : cardBg);
+            std::string hcStr = std::string(aura::Tr(loc, aura::UiStr::HighContrast)) + ": " +
+                (st.settings.highContrast ? "ON" : "OFF");
+            DrawTextC2D(buf, font, 28, 124, 0.40f, ToC2D(txt), C2D_AlignLeft, hcStr.c_str());
+
+            DrawRoundedRect(16, 154, 288, 32, 11, st.settings.reducedMotion ? ToC2D(accInk, 48) : cardBg);
+            std::string rmStr = std::string(aura::Tr(loc, aura::UiStr::ReducedMotion)) + ": " +
+                (st.settings.reducedMotion ? "ON" : "OFF");
+            DrawTextC2D(buf, font, 28, 162, 0.40f, ToC2D(txt), C2D_AlignLeft, rmStr.c_str());
+
+            DrawRoundedRect(16, 192, 288, 32, 11, cardBg);
+            std::string langStr = std::string(aura::Tr(loc, aura::UiStr::Language)) + ": " +
+                aura::LocaleDisplayName(loc);
+            DrawTextC2D(buf, font, 28, 200, 0.40f, ToC2D(accInk), C2D_AlignLeft, langStr.c_str());
         }
+    } else if (st.view == AppView::SystemSheet) {
+        DrawTextC2D(buf, font, 16, 10, 0.46f, ToC2D(txt), C2D_AlignLeft, "System & Diagnostics");
+        DrawRoundedRect(256, 8, 52, 20, 10, pillBg);
+        DrawTextC2D(buf, font, 282, 11, 0.36f, ToC2D(sub), C2D_AlignCenter, aura::Tr(loc, aura::UiStr::Back));
+
+        DrawRoundedRect(12, 36, 296, 134, 12, cardBg);
+        DrawTextC2D(buf, font, 22, 42, 0.36f, ToC2D(accInk), C2D_AlignLeft, "Recent /_aura/logs/aura.log");
+        auto logs = AuraLogRecentLines();
+        if (logs.empty()) {
+            DrawTextC2D(buf, font, 22, 66, 0.34f, ToC2D(sub), C2D_AlignLeft, "No runtime log entries yet.");
+        } else {
+            size_t start = logs.size() > 5 ? (logs.size() - 5) : 0;
+            for (size_t i = start; i < logs.size(); ++i) {
+                float ly = 64.0f + static_cast<float>(i - start) * 20.0f;
+                DrawTextC2D(buf, font, 22, ly, 0.31f, ToC2D(txt), C2D_AlignLeft, logs[i].c_str());
+            }
+        }
+        DrawRoundedRect(12, 178, 184, 24, 12, ToC2D(accInk));
+        DrawTextC2D(buf, font, 104, 182, 0.36f, ToC2D(onAcc), C2D_AlignCenter, "Rebuild Library Index");
+        DrawRoundedRect(204, 178, 104, 24, 12, pillBg);
+        DrawTextC2D(buf, font, 256, 182, 0.36f, ToC2D(txt), C2D_AlignCenter, aura::Tr(loc, aura::UiStr::Done));
     }
 }
 #endif
@@ -1117,6 +1231,7 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
         if (ty >= 88 && ty <= 140 && tx >= 48 && tx <= 272) { controller.TriggerGiftUnwrap(); return; }
         if (ty >= 194) { controller.GoBack(); return; }
     } else if (st.view == AppView::ToolsHub) {
+        if (tx >= 182 && tx <= 248 && ty <= 34) { controller.OpenView(AppView::SystemSheet); return; }
         if (tx >= 252 && ty <= 34) { controller.GoBack(); return; }
         for (int i = 0; i < 6; ++i) {
             int col = i % 3;
@@ -1171,8 +1286,17 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
                 if (ty >= ry && ty <= ry + 38) { controller.SelectThemeByIndex(startIdx + row); return; }
             }
         } else {
-            if (ty >= 46 && ty <= 80) { controller.ToggleDarkMode(); return; }
-            if (ty >= 88 && ty <= 122) { controller.StepDepth3D(20); return; }
+            if (ty >= 40 && ty <= 72) { controller.ToggleDarkMode(); return; }
+            if (ty >= 78 && ty <= 110) { controller.StepDepth3D(20); return; }
+            if (ty >= 116 && ty <= 148) { controller.ToggleHighContrast(); return; }
+            if (ty >= 154 && ty <= 186) { controller.ToggleReducedMotion(); return; }
+            if (ty >= 192 && ty <= 224) { controller.CycleLocale(); return; }
+        }
+    } else if (st.view == AppView::SystemSheet) {
+        if (tx >= 252 && ty <= 32) { controller.GoBack(); return; }
+        if (ty >= 174 && ty <= 206) {
+            if (tx >= 12 && tx <= 198) { controller.State().requestReloadLibrary = true; return; }
+            if (tx >= 202) { controller.GoBack(); return; }
         }
     }
 }

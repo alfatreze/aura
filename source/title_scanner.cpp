@@ -1,6 +1,7 @@
 #include "aura3ds/title_scanner.hpp"
 #include "aura3ds/icon_cache.hpp"
 #include "aura/metadata.hpp"
+#include "aura/nds_banner.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -136,20 +137,106 @@ void ScanNdsDir(const char* dirPath, std::vector<TitleEntry>& out, uint64_t& out
         e.publisher = "DS · nds-bootstrap";
         e.productCode = "NTR-NDS";
 
+        uint64_t hash = 14695981039346656037ULL;
+        for (char c : e.ndsPath) hash = (hash ^ static_cast<uint8_t>(c)) * 1099511628211ULL;
+        e.coverAccent = AccentFromSeed(hash);
+
         FILE* f = std::fopen(fullPath.c_str(), "rb");
         if (f) {
-            char hdr[16] = {};
-            if (std::fread(hdr, 1, 16, f) == 16) {
+            u8 hdr[0x6C]{};
+            if (std::fread(hdr, 1, sizeof(hdr), f) == sizeof(hdr)) {
                 char code[8] = {};
-                aura::CopyGameCode4(code, sizeof(code), hdr + 12);
+                aura::CopyGameCode4(code, sizeof(code), reinterpret_cast<const char*>(hdr + 12));
                 if (code[0] != 0) e.productCode = std::string("NTR-") + code;
+
+                u32 bannerOff = static_cast<u32>(hdr[0x68]) |
+                                (static_cast<u32>(hdr[0x69]) << 8) |
+                                (static_cast<u32>(hdr[0x6A]) << 16) |
+                                (static_cast<u32>(hdr[0x6B]) << 24);
+                if (bannerOff >= 0x160 && static_cast<uint64_t>(bannerOff) + 0x0240ULL <= e.sizeBytes) {
+                    if (std::fseek(f, static_cast<long>(bannerOff), SEEK_SET) == 0) {
+                        std::vector<u8> raw(0x23C0, 0);
+                        size_t got = std::fread(raw.data(), 1, raw.size(), f);
+                        if (got >= 0x0240) {
+                            raw.resize(got);
+                            aura::NdsBannerAnim decoded;
+                            if (aura::DecodeNdsBanner32(raw.data(), raw.size(), decoded)) {
+                                e.coverAccent = ExtractDominantAccentFromRgb565(decoded.frames[0].data(), 32 * 32);
+                                e.ndsBannerRaw = std::move(raw);
+                            }
+                        }
+                    }
+                }
             }
             std::fclose(f);
         }
 
+        out.push_back(std::move(e));
+    }
+    closedir(dir);
+}
+
+void TryLoad3dsxSmdh(const std::string& fullPath, std::string& outName, std::string& outPub,
+                     std::vector<uint8_t>& outIcon48, aura::Rgb8& outAccent) {
+    FILE* f = std::fopen(fullPath.c_str(), "rb");
+    if (!f) return;
+    u8 hdr[44]{};
+    if (std::fread(hdr, 1, sizeof(hdr), f) == sizeof(hdr) &&
+        hdr[0] == '3' && hdr[1] == 'D' && hdr[2] == 'S' && hdr[3] == 'X') {
+        u16 hdrSize = static_cast<u16>(hdr[4] | (hdr[5] << 8));
+        if (hdrSize >= 44) {
+            u32 smdhOff = static_cast<u32>(hdr[32]) | (static_cast<u32>(hdr[33]) << 8) |
+                          (static_cast<u32>(hdr[34]) << 16) | (static_cast<u32>(hdr[35]) << 24);
+            u32 smdhSz = static_cast<u32>(hdr[36]) | (static_cast<u32>(hdr[37]) << 8) |
+                         (static_cast<u32>(hdr[38]) << 16) | (static_cast<u32>(hdr[39]) << 24);
+            if (smdhOff >= hdrSize && smdhSz >= 0x24C0 && std::fseek(f, static_cast<long>(smdhOff), SEEK_SET) == 0) {
+                std::vector<u8> smdh(std::min<u32>(smdhSz, 0x36C0), 0);
+                size_t got = std::fread(smdh.data(), 1, smdh.size(), f);
+                if (got >= 0x1000 && smdh[0] == 'S' && smdh[1] == 'M' && smdh[2] == 'D' && smdh[3] == 'H') {
+                    std::string n = Utf16LeToAscii(reinterpret_cast<const uint16_t*>(smdh.data() + 0x208), 0x40);
+                    std::string p = Utf16LeToAscii(reinterpret_cast<const uint16_t*>(smdh.data() + 0x208 + 0x180), 0x40);
+                    if (!n.empty()) outName = n;
+                    if (!p.empty()) outPub = p + " · 3DSX";
+                    if (got >= 0x24C0 + 4608) {
+                        outIcon48.assign(smdh.begin() + 0x24C0, smdh.begin() + 0x24C0 + 4608);
+                        outAccent = ExtractDominantAccentFromRgb565(
+                            reinterpret_cast<const uint16_t*>(outIcon48.data()), 48 * 48);
+                    }
+                }
+            }
+        }
+    }
+    std::fclose(f);
+}
+
+void Scan3dsxDir(const char* dirPath, std::vector<TitleEntry>& out, int depth = 0) {
+    DIR* dir = opendir(dirPath);
+    if (!dir) return;
+    struct dirent* ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+        if (ent->d_name[0] == '.') continue;
+        std::string fname = ent->d_name;
+        std::string fullPath = std::string(dirPath) + "/" + fname;
+        struct stat st{};
+        if (stat(fullPath.c_str(), &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (depth == 0) Scan3dsxDir(fullPath.c_str(), out, depth + 1);
+            continue;
+        }
+        if (!EndsWithCaseInsensitive(fname, ".3dsx")) continue;
+
+        TitleEntry e;
+        e.platform = PlatformKind::Homebrew;
+        e.mediaType = 1;
+        e.homebrewPath = fullPath.rfind("sdmc:", 0) == 0 ? fullPath.substr(5) : fullPath;
+        e.sizeBytes = static_cast<uint64_t>(st.st_size);
+        e.name = CleanFilenameDisplay(fname);
+        e.publisher = "Homebrew · .3dsx (hb:ldr)";
+        e.productCode = "CTR-3DSX";
         uint64_t hash = 14695981039346656037ULL;
-        for (char c : e.ndsPath) hash = (hash ^ static_cast<uint8_t>(c)) * 1099511628211ULL;
+        for (char c : e.homebrewPath) hash = (hash ^ static_cast<uint8_t>(c)) * 1099511628211ULL;
         e.coverAccent = AccentFromSeed(hash);
+        TryLoad3dsxSmdh(fullPath, e.name, e.publisher, e.smdhIcon48, e.coverAccent);
         out.push_back(std::move(e));
     }
     closedir(dir);
@@ -248,9 +335,10 @@ std::vector<TitleEntry> ScanInstalledTitles(StorageSummary& outStorage) {
         }
     }
 
-    // 3. Scan SD .nds ROMs for unified DS launching via nds-bootstrap.
+    // 3. Scan SD .nds ROMs and /3ds/*.3dsx homebrew executables.
     ScanNdsDir("sdmc:/roms/nds", out, outStorage.ndsBytes);
     ScanNdsDir("sdmc:/nds", out, outStorage.ndsBytes);
+    Scan3dsxDir("sdmc:/3ds", out);
 #endif
 
     outStorage.installedCount = static_cast<uint32_t>(out.size());
@@ -309,6 +397,10 @@ void LoadAuraSettings(aura::AuraSettings& outSettings) {
     outSettings.depth3dPercent = static_cast<uint8_t>(extractInt("depth3dPercent", outSettings.depth3dPercent));
     outSettings.glassPrismHero = extractInt("glassPrismHero", outSettings.glassPrismHero ? 1 : 0) != 0;
     outSettings.lumaAutoboot = extractInt("lumaAutoboot", outSettings.lumaAutoboot ? 1 : 0) != 0;
+    std::string loc = extractStr("locale");
+    if (!loc.empty()) outSettings.locale = loc;
+    outSettings.highContrast = extractInt("highContrast", outSettings.highContrast ? 1 : 0) != 0;
+    outSettings.reducedMotion = extractInt("reducedMotion", outSettings.reducedMotion ? 1 : 0) != 0;
     outSettings.Clamp();
 }
 
@@ -316,7 +408,9 @@ void SaveAuraSettings(const aura::AuraSettings& settings) {
 #ifdef __3DS__
     mkdir("sdmc:/_aura", 0777);
 #endif
-    FILE* f = std::fopen("sdmc:/_aura/settings.json", "wb");
+    const char* part = "sdmc:/_aura/settings.json.part";
+    const char* dest = "sdmc:/_aura/settings.json";
+    FILE* f = std::fopen(part, "wb");
     if (!f) return;
     std::fprintf(f,
         "{\n"
@@ -324,14 +418,24 @@ void SaveAuraSettings(const aura::AuraSettings& settings) {
         "  \"darkModeOverride\": %u,\n"
         "  \"depth3dPercent\": %u,\n"
         "  \"glassPrismHero\": %d,\n"
-        "  \"lumaAutoboot\": %d\n"
+        "  \"lumaAutoboot\": %d,\n"
+        "  \"locale\": \"%s\",\n"
+        "  \"highContrast\": %d,\n"
+        "  \"reducedMotion\": %d\n"
         "}\n",
         settings.themeId.c_str(),
         static_cast<unsigned>(settings.darkModeOverride),
         static_cast<unsigned>(settings.depth3dPercent),
         settings.glassPrismHero ? 1 : 0,
-        settings.lumaAutoboot ? 1 : 0);
+        settings.lumaAutoboot ? 1 : 0,
+        settings.locale.c_str(),
+        settings.highContrast ? 1 : 0,
+        settings.reducedMotion ? 1 : 0);
     std::fclose(f);
+    std::remove(dest);
+    if (std::rename(part, dest) != 0) {
+        std::remove(part);
+    }
 }
 
 void ApplySavedFavorites(std::vector<TitleEntry>& titles) {
@@ -414,7 +518,7 @@ bool SaveLibraryIndex(const std::string& path, uint32_t signature, const std::ve
     };
 
     bool ok = (std::fwrite("AIDX", 1, 4, f) == 4) &&
-              writeU32(1u) &&
+              writeU32(2u) &&
               writeU32(signature) &&
               writeU32(static_cast<uint32_t>(titles.size()));
 
@@ -422,6 +526,7 @@ bool SaveLibraryIndex(const std::string& path, uint32_t signature, const std::ve
         const auto& t = titles[i];
         uint8_t flags = (t.favorite ? 1u : 0u) | (t.lumaPatchOrWide ? 2u : 0u) | (t.giftWrapped ? 4u : 0u);
         uint32_t iconLen = static_cast<uint32_t>(std::min<size_t>(t.smdhIcon48.size(), 16384));
+        uint32_t banLen = static_cast<uint32_t>(std::min<size_t>(t.ndsBannerRaw.size(), 0x23C0));
         ok = writeU64(t.titleId) &&
              writeU8(t.mediaType) &&
              writeU8(static_cast<uint8_t>(t.platform)) &&
@@ -437,8 +542,11 @@ bool SaveLibraryIndex(const std::string& path, uint32_t signature, const std::ve
              writeStr(t.publisher) &&
              writeStr(t.ndsPath) &&
              writeStr(t.productCode) &&
+             writeStr(t.homebrewPath) &&
              writeU32(iconLen) &&
-             (iconLen == 0 || std::fwrite(t.smdhIcon48.data(), 1, iconLen, f) == iconLen);
+             (iconLen == 0 || std::fwrite(t.smdhIcon48.data(), 1, iconLen, f) == iconLen) &&
+             writeU32(banLen) &&
+             (banLen == 0 || std::fwrite(t.ndsBannerRaw.data(), 1, banLen, f) == banLen);
     }
 
     std::fclose(f);
@@ -472,7 +580,7 @@ bool LoadLibraryIndex(const std::string& path, uint32_t expectedSignature, std::
     char magic[4]{};
     uint32_t version = 0, sig = 0, count = 0;
     if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "AIDX", 4) != 0 ||
-        !readU32(version) || version != 1u ||
+        !readU32(version) || version != 2u ||
         !readU32(sig) || sig != expectedSignature ||
         !readU32(count) || count > 4096) {
         std::fclose(f);
@@ -483,7 +591,7 @@ bool LoadLibraryIndex(const std::string& path, uint32_t expectedSignature, std::
     for (uint32_t i = 0; i < count; ++i) {
         TitleEntry t;
         uint8_t plat = 0, flags = 0;
-        uint32_t iconLen = 0;
+        uint32_t iconLen = 0, banLen = 0;
         if (!readU64(t.titleId) ||
             !readU8(t.mediaType) ||
             !readU8(plat) ||
@@ -499,6 +607,7 @@ bool LoadLibraryIndex(const std::string& path, uint32_t expectedSignature, std::
             !readStr(t.publisher) ||
             !readStr(t.ndsPath) ||
             !readStr(t.productCode) ||
+            !readStr(t.homebrewPath) ||
             !readU32(iconLen) ||
             iconLen > 16384) {
             outTitles.clear();
@@ -512,6 +621,19 @@ bool LoadLibraryIndex(const std::string& path, uint32_t expectedSignature, std::
         if (iconLen > 0) {
             t.smdhIcon48.resize(iconLen);
             if (std::fread(t.smdhIcon48.data(), 1, iconLen, f) != iconLen) {
+                outTitles.clear();
+                std::fclose(f);
+                return false;
+            }
+        }
+        if (!readU32(banLen) || banLen > 0x23C0) {
+            outTitles.clear();
+            std::fclose(f);
+            return false;
+        }
+        if (banLen > 0) {
+            t.ndsBannerRaw.resize(banLen);
+            if (std::fread(t.ndsBannerRaw.data(), 1, banLen, f) != banLen) {
                 outTitles.clear();
                 std::fclose(f);
                 return false;
