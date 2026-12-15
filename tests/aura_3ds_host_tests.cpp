@@ -752,7 +752,7 @@ void TestMultiProfilesPinThemesSaveTransferAndSharedBadge() {
     AuraController singleCtrl;
     singleCtrl.InitDefaultDemoLibrary();
     aura::ProfilesManifest missingManifest;
-    CHECK(!LoadProfilesManifest(sdRoot, missingManifest));
+    CHECK(LoadProfilesManifest(sdRoot, missingManifest) == aura::ManifestLoadStatus::Missing);
     CHECK(missingManifest.profiles.size() == 1);
     CHECK(missingManifest.profiles[0].isOwner);
     singleCtrl.LoadProfiles(missingManifest);
@@ -772,7 +772,7 @@ void TestMultiProfilesPinThemesSaveTransferAndSharedBadge() {
 
     CHECK(SaveProfilesManifest(sdRoot, ctrl.State().profilesManifest));
     aura::ProfilesManifest reloaded;
-    CHECK(LoadProfilesManifest(sdRoot, reloaded));
+    CHECK(LoadProfilesManifest(sdRoot, reloaded) == aura::ManifestLoadStatus::Loaded);
     CHECK(reloaded.profiles.size() == 2);
     CHECK(reloaded.profiles[1].uid8 == p2Uid);
     CHECK(reloaded.profiles[1].pinCombo == "UDLR");
@@ -1507,6 +1507,366 @@ void Test3dsSwapWave2RecoveryAndPreLaunchGuards() {
     ++gPassed;
 }
 
+void TestWave3SelectionModalsSafeguardsConsentAndManifestGuard() {
+    using namespace aura3ds;
+
+    const std::string pidStr = std::to_string(static_cast<unsigned>(getpid()));
+
+    // 1. P0-05 & P1-16 & P3-03: Selection safety, modal blocking & immutable target invalidation
+    {
+        AuraController ctrl;
+        std::vector<TitleEntry> lib20;
+        for (int i = 0; i < 20; ++i) {
+            TitleEntry t;
+            t.titleId = 0x0004000000200000ULL + static_cast<uint64_t>(i);
+            t.mediaType = 1;
+            t.platform = PlatformKind::Ctr3ds;
+            t.name = "Game " + std::to_string(i);
+            lib20.push_back(std::move(t));
+        }
+        ctrl.SetLibrary(lib20);
+        ctrl.SelectFilteredIndex(15);
+        CHECK(ctrl.SelectedTitle() && ctrl.SelectedTitle()->name == "Game 15");
+
+        // Shrink library sharply; SetLibrary must not read stale filteredIndices out-of-bounds
+        std::vector<TitleEntry> lib3(lib20.begin(), lib20.begin() + 3);
+        ctrl.SetLibrary(std::move(lib3));
+        CHECK(ctrl.SelectedTitle() && ctrl.SelectedTitle()->name == "Game 0");
+
+        // Preserve matching DS ROM by ndsPath when titleId==0 across SetLibrary reorder
+        TitleEntry dsA{};
+        dsA.titleId = 0;
+        dsA.mediaType = 1;
+        dsA.platform = PlatformKind::NdsSd;
+        dsA.name = "Chrono";
+        dsA.ndsPath = "/roms/nds/chrono_a.nds";
+        TitleEntry dsB = dsA;
+        dsB.ndsPath = "/roms/nds/chrono_b.nds";
+        ctrl.SetLibrary({dsA, dsB});
+        ctrl.SelectFilteredIndex(1);
+        CHECK(ctrl.SelectedTitle() && ctrl.SelectedTitle()->ndsPath == "/roms/nds/chrono_b.nds");
+        ctrl.SetLibrary({dsB, dsA});
+        CHECK(ctrl.SelectedTitle() && ctrl.SelectedTitle()->ndsPath == "/roms/nds/chrono_b.nds");
+
+        // Bounds checks defend against corrupted filteredIndices directly
+        ctrl.State().filteredIndices.push_back(999);
+        ctrl.State().selectedFilteredIdx = ctrl.State().filteredIndices.size() - 1;
+        CHECK(ctrl.SelectedTitle() == nullptr);
+        CHECK(ctrl.SelectedTitleMutable() == nullptr);
+        ctrl.SetLibrary({dsA, dsB});
+
+        // HasBlockingModal & invalidation across navigation/filter/search
+        CHECK(!ctrl.State().HasBlockingModal());
+        AuraAppState::PendingUninstallTarget uTgt;
+        uTgt.titleId = 0;
+        uTgt.mediaType = 1;
+        uTgt.platform = PlatformKind::NdsSd;
+        uTgt.name = dsA.name;
+        uTgt.ndsPath = dsA.ndsPath;
+        ctrl.State().pendingUninstallConfirm = uTgt;
+        RestorePreview rp;
+        rp.valid = true;
+        ctrl.State().pendingRestoreConfirm = rp;
+        CHECK(ctrl.State().HasBlockingModal());
+        CHECK(!ctrl.RequestLaunchSelected());  // Must refuse launch while blocking modal is active
+
+        ctrl.MoveSelection(1);
+        CHECK(!ctrl.State().pendingUninstallConfirm.has_value());
+        CHECK(!ctrl.State().pendingRestoreConfirm.has_value());
+
+        ctrl.State().pendingUninstallConfirm = uTgt;
+        ctrl.State().pendingRestoreConfirm = rp;
+        ctrl.SetFilter(FilterMode::OnlyDs);
+        CHECK(!ctrl.State().pendingUninstallConfirm.has_value());
+        CHECK(!ctrl.State().pendingRestoreConfirm.has_value());
+
+        ctrl.State().pendingUninstallConfirm = uTgt;
+        ctrl.State().pendingRestoreConfirm = rp;
+        ctrl.SetSearchQuery("chrono");
+        CHECK(!ctrl.State().pendingUninstallConfirm.has_value());
+        CHECK(!ctrl.State().pendingRestoreConfirm.has_value());
+
+        ctrl.State().pendingSharedLaunchConsent = PendingSharedLaunchConsent{dsA, "Owner", "Shared"};
+        CHECK(ctrl.State().HasBlockingModal());
+        ctrl.GoBack();
+        CHECK(!ctrl.State().pendingSharedLaunchConsent.has_value());
+    }
+
+    // 2. P0-06: ListSaveBackupsForDir filtering, manifest verification & safe restore safeguards
+    {
+        const std::string sdRoot = "/tmp/aura_test_p006_" + pidStr;
+        aura::swap_detail::RemoveDirRecursive(sdRoot);
+        aura::swap_detail::EnsureDirTree(sdRoot);
+
+        // Skip *.part, *.bak, *.incoming, and ._* in ListSaveBackupsForDir
+        const std::string listRoot = sdRoot + "/backups";
+        aura::swap_detail::EnsureDirTree(listRoot + "/20261215_real");
+        aura::swap_detail::EnsureDirTree(listRoot + "/20261215_real.part");
+        aura::swap_detail::EnsureDirTree(listRoot + "/20261215_real.bak");
+        aura::swap_detail::EnsureDirTree(listRoot + "/20261215_real.incoming");
+        aura::swap_detail::EnsureDirTree(listRoot + "/._hidden");
+        CHECK(aura_atomic_write_bytes((listRoot + "/20261215_real/main.dat").c_str(), "OK", 2));
+        CHECK(aura_atomic_write_bytes((listRoot + "/20261215_real.part/main.dat").c_str(), "PART", 4));
+        CHECK(aura_atomic_write_bytes((listRoot + "/20261215_real.bak/main.dat").c_str(), "BAK", 3));
+        CHECK(aura_atomic_write_bytes((listRoot + "/20261215_real.incoming/main.dat").c_str(), "INC", 3));
+        auto listed = ListSaveBackupsForDir(listRoot, false);
+        CHECK(listed.size() == 1 && listed[0].snapshotName == "20261215_real");
+
+        const uint64_t tid = 0x00040000000EC300ULL;
+        const std::string tidHex = aura::FormatTitleId16Hex(tid);
+        TitleEntry ctrEntry{};
+        ctrEntry.titleId = tid;
+        ctrEntry.mediaType = 1;
+        ctrEntry.platform = PlatformKind::Ctr3ds;
+        ctrEntry.name = "Zelda ALBW";
+
+        const std::vector<aura::SaveFileEntry> snapFiles{{"/main.dat", MakeBytes("BACKUP_V1")}};
+        const std::vector<aura::SaveFileEntry> liveOldFiles{{"/main.dat", MakeBytes("LIVE_BEFORE")}};
+        const std::string snapSha = aura::ComputeSaveFingerprint(snapFiles);
+        const std::string snapDir = sdRoot + "/snap_good";
+        const std::string snapMeta = snapDir + ".meta.json";
+        std::string writeErr;
+        CHECK(aura::WriteSnapshotWithManifestAtomic(snapDir, snapMeta, tidHex, snapFiles, snapSha, writeErr));
+
+        RestorePreview goodPrev = BuildRestorePreviewFromDir(ctrEntry, snapDir, false, "alice002", false);
+        CHECK(goodPrev.valid);
+        CHECK(goodPrev.targetTitleId == tid);
+        CHECK(goodPrev.targetMediaType == 1);
+        CHECK(goodPrev.targetProfileUid == "alice002");
+        CHECK(!goodPrev.targetProfileIsOwner);
+        CHECK(goodPrev.expectedSha256 == snapSha);
+
+        // Corrupt .meta.json must reject preview
+        const std::string savedMeta = aura::swap_detail::ReadTextFile(snapMeta);
+        CHECK(aura_atomic_write_bytes(snapMeta.c_str(), "{corrupt", 8));
+        RestorePreview badMetaPrev = BuildRestorePreviewFromDir(ctrEntry, snapDir, false, "alice002", false);
+        CHECK(!badMetaPrev.valid);
+        CHECK(aura_atomic_write_bytes(snapMeta.c_str(), savedMeta.data(), savedMeta.size()));
+
+        // ExtData preview rejected
+        RestorePreview extPrev = BuildRestorePreviewFromDir(ctrEntry, snapDir, true, "alice002", false);
+        CHECK(!extPrev.valid);
+
+        Mock3dsSaveSwapHost host;
+        host.archives.push_back({tid, {true, true, liveOldFiles}});
+
+        std::string safetyOut, rstErr;
+        const std::string safetyDir = sdRoot + "/safety_auto";
+
+        // Reject immutable target mismatch
+        TitleEntry otherEntry = ctrEntry;
+        otherEntry.titleId = 0x0004000000086300ULL;
+        CHECK(!RestoreTitleSaveWithSafetyBackupHost(sdRoot, host, otherEntry, goodPrev, safetyDir, safetyOut, rstErr));
+
+        // Reject Slot-1 cart / MEDIATYPE_GAME_CARD
+        TitleEntry cartEntry = ctrEntry;
+        cartEntry.platform = PlatformKind::Slot1Cart;
+        cartEntry.mediaType = 2;
+        RestorePreview cartPrev = BuildRestorePreviewFromDir(cartEntry, snapDir, false, "owner001", true);
+        CHECK(!RestoreTitleSaveWithSafetyBackupHost(sdRoot, host, cartEntry, cartPrev, safetyDir, safetyOut, rstErr));
+
+        // Reject duplicateData == false
+        host.Find(tid)->duplicateData = false;
+        CHECK(!RestoreTitleSaveWithSafetyBackupHost(sdRoot, host, ctrEntry, goodPrev, safetyDir, safetyOut, rstErr));
+        host.Find(tid)->duplicateData = true;
+
+        // Reject uninitialized save archive
+        host.Find(tid)->initialized = false;
+        CHECK(!RestoreTitleSaveWithSafetyBackupHost(sdRoot, host, ctrEntry, goodPrev, safetyDir, safetyOut, rstErr));
+        host.Find(tid)->initialized = true;
+
+        // Full verified restore: safety backup + single commit + live SHA verify + secure value delete + owner update
+        const int secBefore = host.deleteSecureValueCalls;
+        CHECK(RestoreTitleSaveWithSafetyBackupHost(sdRoot, host, ctrEntry, goodPrev, safetyDir, safetyOut, rstErr));
+        CHECK(safetyOut == safetyDir);
+        CHECK(host.Find(tid)->files.size() == 1 && host.Find(tid)->files[0].data == MakeBytes("BACKUP_V1"));
+        CHECK(host.deleteSecureValueCalls == secBefore + 1);
+        auto ownerRec = LookupActive3dsSaveOwner(sdRoot, tid);
+        CHECK(ownerRec.has_value() && ownerRec->ownerUid == "alice002" && ownerRec->sha256Hex == snapSha);
+        std::vector<aura::SaveFileEntry> safetyCollected;
+        CHECK(aura::CollectSdSaveTree(safetyDir, "", safetyCollected));
+        CHECK(aura::ComputeSaveFingerprint(safetyCollected) == aura::ComputeSaveFingerprint(liveOldFiles));
+
+        // NdsSd non-owner restore uses targetProfileUid & targetProfileIsOwner
+        TitleEntry dsEntry{};
+        dsEntry.platform = PlatformKind::NdsSd;
+        dsEntry.mediaType = 1;
+        dsEntry.name = "Chrono DS";
+        dsEntry.productCode = "NTR-YQUE";
+        dsEntry.ndsPath = "/roms/nds/Chrono.nds";
+        char ownerSavRel[192]{}, aliceSavRel[192]{};
+        CHECK(aura_resolve_effective_ds_sav_path(true, "owner001", "NTR-YQUE", dsEntry.ndsPath.c_str(), ownerSavRel, sizeof(ownerSavRel)));
+        CHECK(aura_resolve_effective_ds_sav_path(false, "alice002", "NTR-YQUE", dsEntry.ndsPath.c_str(), aliceSavRel, sizeof(aliceSavRel)));
+        const std::string ownerSavPath = JoinProfileSdPath(sdRoot, ownerSavRel);
+        const std::string aliceSavPath = JoinProfileSdPath(sdRoot, aliceSavRel);
+        aura::swap_detail::EnsureDirTree(ownerSavPath.substr(0, ownerSavPath.find_last_of('/')));
+        aura::swap_detail::EnsureDirTree(aliceSavPath.substr(0, aliceSavPath.find_last_of('/')));
+        CHECK(aura_atomic_write_bytes(ownerSavPath.c_str(), "OWNER_DS", 8));
+        CHECK(aura_atomic_write_bytes(aliceSavPath.c_str(), "ALICE_DS_OLD", 12));
+
+        const std::string dsSnapDir = sdRoot + "/ds_snap";
+        aura::swap_detail::EnsureDirTree(dsSnapDir);
+        CHECK(aura_atomic_write_bytes((dsSnapDir + "/game.sav").c_str(), "ALICE_DS_NEW", 12));
+        RestorePreview dsPrev = BuildRestorePreviewFromDir(dsEntry, dsSnapDir, false, "alice002", false);
+        CHECK(dsPrev.valid);
+        std::string dsSafetyOut, dsErr;
+        CHECK(RestoreTitleSaveWithSafetyBackupHost(sdRoot, host, dsEntry, dsPrev, sdRoot + "/ds_safety", dsSafetyOut, dsErr));
+        CHECK(aura::swap_detail::ReadTextFile(aliceSavPath) == "ALICE_DS_NEW");
+        CHECK(aura::swap_detail::ReadTextFile(ownerSavPath) == "OWNER_DS");
+
+        aura::swap_detail::RemoveDirRecursive(sdRoot);
+    }
+
+    // 3. P1-02, P3-02, P1-01: Eligibility separation, informed shared-save consent & launch session arming
+    {
+        const std::string sdRoot = "/tmp/aura_test_p102_" + pidStr;
+        aura::swap_detail::RemoveDirRecursive(sdRoot);
+
+        class DetailedProbeHost final : public aura::ISaveSwapHost {
+        public:
+            bool returnStorageError = false;
+            bool returnUninitialized = false;
+            bool duplicateData = true;
+            std::vector<aura::SaveFileEntry> files{{"/save.bin", MakeBytes("DATA")}};
+
+            bool CheckTitleEligibleAndDuplicateData(
+                uint64_t, uint8_t, bool& outDup, std::string& outErr) override {
+                outDup = false;
+                if (returnStorageError) {
+                    outErr = "Save archive access error (0xC9204400)";
+                    return false;
+                }
+                if (returnUninitialized) {
+                    outErr = "Title has no initialized User SaveData archive";
+                    return false;
+                }
+                outDup = duplicateData;
+                return true;
+            }
+            bool ExportLiveSaveFiles(uint64_t, uint8_t, std::vector<aura::SaveFileEntry>& out, std::string&) override {
+                out = files;
+                return true;
+            }
+            bool WriteAndCommitLiveSaveFiles(uint64_t, uint8_t, const std::vector<aura::SaveFileEntry>& f, std::string&) override {
+                files = f;
+                return true;
+            }
+            bool DeleteSdSecureValue(uint64_t, std::string&) override { return true; }
+        } probeHost;
+
+        aura::ProfilesManifest manifest;
+        manifest.profiles.push_back(aura::DefaultOwnerProfile());
+        aura::UserProfile alice = aura::DefaultOwnerProfile();
+        alice.uid8 = "alice002";
+        alice.displayName = "Alice";
+        alice.isOwner = false;
+        manifest.profiles.push_back(alice);
+        manifest.activeUid = "alice002";
+
+        TitleEntry sdCtr{};
+        sdCtr.titleId = 0x00040000000EC300ULL;
+        sdCtr.mediaType = 1;
+        sdCtr.platform = PlatformKind::Ctr3ds;
+        sdCtr.name = "Test CTR";
+
+        // AccessOrStorageError vs UninitializedSave separation & hard-block
+        probeHost.returnStorageError = true;
+        CHECK(QuerySelectedCtrSaveInfo(sdRoot, &probeHost, sdCtr, manifest).status == CtrSaveSwapStatus::AccessOrStorageError);
+        aura::SwapResult sr;
+        bool bq = false, nsc = false;
+        std::string ownerDisp, reason, err;
+        CHECK(!PrepareCtr3dsSaveBeforeLaunch(sdRoot, probeHost, sdCtr, manifest, "20261215_140000", true, sr, bq, nsc, ownerDisp, reason, err));
+        CHECK(!nsc);  // Hard-block even with sharedLaunchConsented=true!
+        probeHost.returnStorageError = false;
+
+        // UninitializedSave -> needs consent for non-owner, allowed once consented
+        probeHost.returnUninitialized = true;
+        CHECK(QuerySelectedCtrSaveInfo(sdRoot, &probeHost, sdCtr, manifest).status == CtrSaveSwapStatus::UninitializedSave);
+        CHECK(!PrepareCtr3dsSaveBeforeLaunch(sdRoot, probeHost, sdCtr, manifest, "20261215_140000", false, sr, bq, nsc, ownerDisp, reason, err));
+        CHECK(nsc && ownerDisp == "Owner" && !reason.empty());
+        CHECK(PrepareCtr3dsSaveBeforeLaunch(sdRoot, probeHost, sdCtr, manifest, "20261215_140000", true, sr, bq, nsc, ownerDisp, reason, err));
+        probeHost.returnUninitialized = false;
+
+        // DuplicateUnsupported -> needs consent for non-owner, allowed once consented
+        probeHost.duplicateData = false;
+        CHECK(QuerySelectedCtrSaveInfo(sdRoot, &probeHost, sdCtr, manifest).status == CtrSaveSwapStatus::DuplicateUnsupported);
+        CHECK(!PrepareCtr3dsSaveBeforeLaunch(sdRoot, probeHost, sdCtr, manifest, "20261215_140000", false, sr, bq, nsc, ownerDisp, reason, err));
+        CHECK(nsc && ownerDisp == "Owner" && reason.find("duplicateData") != std::string::npos);
+        CHECK(PrepareCtr3dsSaveBeforeLaunch(sdRoot, probeHost, sdCtr, manifest, "20261215_140000", true, sr, bq, nsc, ownerDisp, reason, err));
+        probeHost.duplicateData = true;
+
+        // Cart / NAND / Homebrew require shared consent for non-owner, allowed when consented or Owner
+        TitleEntry cart{};
+        cart.titleId = 0x000400000011C500ULL;
+        cart.mediaType = 2;
+        cart.platform = PlatformKind::Slot1Cart;
+        CHECK(!PrepareCtr3dsSaveBeforeLaunch(sdRoot, probeHost, cart, manifest, "20261215_140000", false, sr, bq, nsc, ownerDisp, reason, err));
+        CHECK(nsc && ownerDisp == "Owner" && !reason.empty());
+        CHECK(PrepareCtr3dsSaveBeforeLaunch(sdRoot, probeHost, cart, manifest, "20261215_140000", true, sr, bq, nsc, ownerDisp, reason, err));
+        manifest.activeUid = "owner001";
+        CHECK(PrepareCtr3dsSaveBeforeLaunch(sdRoot, probeHost, cart, manifest, "20261215_140000", false, sr, bq, nsc, ownerDisp, reason, err));
+        manifest.activeUid = "alice002";
+
+        // P1-01: Unarmed CTR launch session is NOT trusted; armed session with matching previousSha256 IS trusted
+        const std::string tidHex = aura::FormatTitleId16Hex(sdCtr.titleId);
+        const std::string sha1 = aura::ComputeSaveFingerprint(probeHost.files);
+        CHECK(aura::SaveActiveSaveOwners(aura::ActiveSaveOwnersFile(sdRoot), {{tidHex, "alice002", sha1}}));
+        CHECK(aura::RecordAuraCtrLaunchSession(sdRoot, sdCtr.titleId, "alice002", sha1, 1765800000ULL, false));
+        probeHost.files = {{"/save.bin", MakeBytes("UNARMED_CHANGE")}};
+        CHECK(!aura::ConsumeAndTrustPendingCtrLaunchSession(sdRoot, probeHost));
+        CHECK(LookupActive3dsSaveOwner(sdRoot, sdCtr.titleId)->sha256Hex == sha1);
+
+        CHECK(aura::RecordAuraCtrLaunchSession(sdRoot, sdCtr.titleId, "alice002", sha1, 1765800000ULL, false));
+        CHECK(aura::ArmAuraCtrLaunchSession(sdRoot, sdCtr.titleId));
+        probeHost.files = {{"/save.bin", MakeBytes("ARMED_CHANGE")}};
+        CHECK(aura::ConsumeAndTrustPendingCtrLaunchSession(sdRoot, probeHost));
+        CHECK(LookupActive3dsSaveOwner(sdRoot, sdCtr.titleId)->sha256Hex == aura::ComputeSaveFingerprint(probeHost.files));
+
+        aura::swap_detail::RemoveDirRecursive(sdRoot);
+    }
+
+    // 4. P1-09: Corrupt profiles.json manifest returns CorruptOrUnsupported & preserves evidence untouched
+    {
+        const std::string sdRoot = "/tmp/aura_test_p109_" + pidStr;
+        aura::swap_detail::RemoveDirRecursive(sdRoot);
+        const std::string mPath = JoinProfileSdPath(sdRoot, aura::ProfilePaths::ManifestPath());
+        aura::swap_detail::EnsureDirTree(mPath.substr(0, mPath.find_last_of('/')));
+
+        const std::string corruptBytes = "{ \"schemaVersion\": 1, \"profiles\": [ BROKEN ";
+        CHECK(aura_atomic_write_bytes(mPath.c_str(), corruptBytes.data(), corruptBytes.size()));
+
+        aura::ProfilesManifest loaded;
+        CHECK(LoadProfilesManifest(sdRoot, loaded) == aura::ManifestLoadStatus::CorruptOrUnsupported);
+        CHECK(loaded.profiles.size() == 1 && loaded.profiles[0].isOwner);
+        CHECK(aura::swap_detail::ReadTextFile(mPath) == corruptBytes);
+
+        // Valid .bak beside truncated primary recovers cleanly as Loaded
+        aura::ProfilesManifest validManifest;
+        validManifest.profiles.push_back(aura::DefaultOwnerProfile());
+        aura::UserProfile bob = aura::DefaultOwnerProfile();
+        bob.uid8 = "bob00002";
+        bob.displayName = "Bob";
+        bob.isOwner = false;
+        validManifest.profiles.push_back(bob);
+        validManifest.activeUid = "owner001";
+        const std::string validJson = aura::SerializeProfilesManifestJson(validManifest);
+        {
+            std::ofstream ofsBak(mPath + ".bak", std::ios::binary | std::ios::trunc);
+            ofsBak.write(validJson.data(), static_cast<std::streamsize>(validJson.size()));
+            std::ofstream ofsTrunc(mPath, std::ios::binary | std::ios::trunc);
+            ofsTrunc << "{trunc";
+        }
+
+        aura::ProfilesManifest recovered;
+        CHECK(LoadProfilesManifest(sdRoot, recovered) == aura::ManifestLoadStatus::Loaded);
+        CHECK(recovered.profiles.size() == 2 && recovered.profiles[1].uid8 == "bob00002");
+
+        aura::swap_detail::RemoveDirRecursive(sdRoot);
+    }
+
+    ++gPassed;
+}
+
 }  // namespace
 
 int main() {
@@ -1526,6 +1886,7 @@ int main() {
     Test3dsSaveProfileSwapAndRecovery();
     TestValidatedAtomicRecoveryAndSaves();
     Test3dsSwapWave2RecoveryAndPreLaunchGuards();
+    TestWave3SelectionModalsSafeguardsConsentAndManifestGuard();
 
     std::printf("=== Aura 3DS Host Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;

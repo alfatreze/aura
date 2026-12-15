@@ -24,6 +24,20 @@
 
 namespace aura3ds {
 
+struct PendingUninstallTarget {
+    uint64_t titleId = 0;
+    uint8_t mediaType = 0;
+    PlatformKind platform = PlatformKind::Ctr3ds;
+    std::string name;
+    std::string ndsPath;
+};
+
+struct PendingSharedLaunchConsent {
+    TitleEntry target;
+    std::string ownerDisplay;
+    std::string reason;
+};
+
 struct AuraAppState {
     aura::AuraSettings settings;
     aura::AuraTheme theme = aura::CanonicalThemes()[0];
@@ -95,11 +109,16 @@ struct AuraAppState {
     bool requestOpenMemories = false;
     int requestStepMemory = 0;
     bool requestMuteToggle = false;
+    using PendingUninstallTarget = aura3ds::PendingUninstallTarget;
+    using PendingSharedLaunchConsent = aura3ds::PendingSharedLaunchConsent;
+
     bool requestPrepareRestore = false;
     std::optional<RestorePreview> pendingRestoreConfirm;
     bool requestConfirmRestore = false;
-    bool requestUninstallConfirm = false;
+    std::optional<PendingUninstallTarget> pendingUninstallConfirm;
     bool requestUninstallSelected = false;
+    std::optional<PendingSharedLaunchConsent> pendingSharedLaunchConsent;
+    bool sharedLaunchConsented = false;
     std::vector<uint64_t> pendingRecoveryTitles;
     bool requestClearPendingRecovery = false;
 
@@ -150,11 +169,21 @@ struct AuraAppState {
     bool requestRefreshCtrSaveInfo = false;
     bool swapRecoveryBlocked = false;
     std::string swapRecoveryError;
+    bool profilesManifestCorrupt = false;
 #ifdef __3DS__
     std::string profileSdRoot = "sdmc:";
 #else
     std::string profileSdRoot;
 #endif
+
+    bool HasBlockingModal() const {
+        return pendingRestoreConfirm.has_value() ||
+               pendingUninstallConfirm.has_value() ||
+               pendingSharedLaunchConsent.has_value() ||
+               pendingPushConfirm.has_value() ||
+               pendingQrConfirm.has_value() ||
+               cartSpotlight.has_value();
+    }
 };
 
 /// @brief Pure platform-independent controller driving all views, filters, settings, and launch state.

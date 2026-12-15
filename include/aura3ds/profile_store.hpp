@@ -14,8 +14,8 @@ std::string JoinProfileSdPath(const std::string& sdRoot, const std::string& relP
 /// @brief Recursively creates directories for a full path (supports "sdmc:/..." and "/...").
 void EnsureDirRecursive(const std::string& dirPath);
 
-/// @brief Loads /_aura/profiles/profiles.json with crash recovery; defaults to single Owner profile if missing/corrupt.
-bool LoadProfilesManifest(const std::string& sdRoot, aura::ProfilesManifest& outManifest);
+/// @brief Loads /_aura/profiles/profiles.json with validated crash recovery; distinguishes Missing vs CorruptOrUnsupported.
+aura::ManifestLoadStatus LoadProfilesManifest(const std::string& sdRoot, aura::ProfilesManifest& outManifest);
 
 /// @brief Atomically saves /_aura/profiles/profiles.json and ensures per-profile directories exist.
 bool SaveProfilesManifest(const std::string& sdRoot, const aura::ProfilesManifest& manifest);

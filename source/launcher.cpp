@@ -5,6 +5,7 @@
 #include "aura/save_swap_engine.hpp"
 #include "aura3ds/logger.hpp"
 #include "aura3ds/profile_store.hpp"
+#include "aura3ds/save_profile_swap.hpp"
 #include "aura3ds/state.hpp"
 
 #include <cstdio>
@@ -22,6 +23,7 @@ namespace {
 bool gHasArmedApt = false;
 u64 gArmedTitleId = 0;
 u8 gArmedMediaType = 0;
+bool gArmedCtrSession = false;
 
 #ifdef __3DS__
 bool HbldrSetTargetAndArgv(Handle hbldrHandle, const std::string& fullSdmcPath) {
@@ -57,9 +59,15 @@ bool DetectLumaHbldr() {
 
 bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& activeProfile, std::string& outError) {
 #ifdef __3DS__
+    gHasArmedApt = false;
+    gArmedTitleId = 0;
+    gArmedMediaType = 0;
+    gArmedCtrSession = false;
+
     if (entry.platform == PlatformKind::Homebrew && !entry.homebrewPath.empty()) {
         Handle hbldr = 0;
         if (R_FAILED(srvGetServiceHandle(&hbldr, "hb:ldr"))) {
+            aura::ClearAuraCtrLaunchSession("sdmc:");
             AuraLog(LogLevel::Warn, "hb:ldr unavailable for " + entry.homebrewPath);
             outError = "Luma3DS hb:ldr unavailable — run from Homebrew Launcher";
             return false;
@@ -70,6 +78,7 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
         bool setOk = HbldrSetTargetAndArgv(hbldr, fullPath);
         svcCloseHandle(hbldr);
         if (!setOk) {
+            aura::ClearAuraCtrLaunchSession("sdmc:");
             AuraLog(LogLevel::Error, "hb:ldr SetTarget failed for " + fullPath);
             outError = "Failed configuring Luma hb:ldr target";
             return false;
@@ -85,6 +94,7 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
     }
 
     if (entry.platform == PlatformKind::NdsSd) {
+        aura::ClearAuraCtrLaunchSession("sdmc:");
         EnsureDirRecursive("sdmc:/_aura/saves");
         EnsureDirRecursive("sdmc:/_aura/state");
         if (!activeProfile.isOwner) {
@@ -124,15 +134,26 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
     }
 
     if (entry.titleId == 0) {
+        aura::ClearAuraCtrLaunchSession("sdmc:");
         outError = "Demo entry only — install a 3DS title or .cia to launch";
         return false;
     }
 
     if ((entry.platform == PlatformKind::Ctr3ds || entry.platform == PlatformKind::VirtualConsole) &&
         entry.mediaType == MEDIATYPE_SD) {
-        if (!aura::RecordAuraCtrLaunchSession("sdmc:", entry.titleId, activeProfile.uid8)) {
-            AuraLog(LogLevel::Warn, "Failed recording Aura CTR launch session");
+        std::string prevSha;
+        if (auto rec = LookupActive3dsSaveOwner("sdmc:", entry.titleId)) {
+            prevSha = rec->sha256Hex;
         }
+        const uint64_t launchedAtUtc = static_cast<uint64_t>(std::time(nullptr));
+        if (!aura::RecordAuraCtrLaunchSession(
+                "sdmc:", entry.titleId, activeProfile.uid8, prevSha, launchedAtUtc, false)) {
+            AuraLog(LogLevel::Warn, "Failed recording Aura CTR launch session");
+        } else {
+            gArmedCtrSession = true;
+        }
+    } else {
+        aura::ClearAuraCtrLaunchSession("sdmc:");
     }
 
     gHasArmedApt = true;
@@ -151,8 +172,12 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
 bool ExecuteArmedLaunch() {
 #ifdef __3DS__
     if (!gHasArmedApt) return false;
+    if (gArmedCtrSession && gArmedMediaType == MEDIATYPE_SD && gArmedTitleId != 0) {
+        aura::ArmAuraCtrLaunchSession("sdmc:", gArmedTitleId);
+    }
     aptSetChainloader(gArmedTitleId, gArmedMediaType);
     gHasArmedApt = false;
+    gArmedCtrSession = false;
     return true;
 #else
     return false;

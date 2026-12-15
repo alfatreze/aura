@@ -41,6 +41,39 @@ bool IsCtrSdEligibleKind(const TitleEntry& entry) {
            entry.mediaType == 1 && entry.titleId != 0;
 }
 
+bool ActiveProfileIsOwner(const aura::ProfilesManifest& manifest) {
+    const std::string cleanActive = aura::SanitizeProfileUid8(manifest.activeUid);
+    for (const auto& p : manifest.profiles) {
+        if (p.uid8 == cleanActive) return p.isOwner;
+    }
+    return true;
+}
+
+bool ContainsAsciiInsensitive(std::string_view hay, std::string_view needle) {
+    if (needle.empty()) return true;
+    auto it = std::search(hay.begin(), hay.end(), needle.begin(), needle.end(), [](char a, char b) {
+        return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
+    });
+    return it != hay.end();
+}
+
+CtrSaveSwapStatus ClassifyProbeFailureStatus(const std::string& err) {
+    if (ContainsAsciiInsensitive(err, "uninitialized") ||
+        ContainsAsciiInsensitive(err, "no initialized") ||
+        ContainsAsciiInsensitive(err, "not found")) {
+        return CtrSaveSwapStatus::UninitializedSave;
+    }
+    return CtrSaveSwapStatus::AccessOrStorageError;
+}
+
+bool HasPendingSwapJournalFile(const std::string& sdRoot) {
+    if (sdRoot.empty()) return false;
+    const std::string j = aura::SwapJournalFile(sdRoot);
+    return aura_fs_file_exists(j.c_str()) ||
+           aura_fs_file_exists((j + ".bak").c_str()) ||
+           aura_fs_file_exists((j + ".part").c_str());
+}
+
 bool ParseHex16(const std::string& s, uint64_t& outTid) {
     if (s.size() != 16) return false;
     uint64_t tid = 0;
@@ -347,13 +380,13 @@ bool EnsureArchiveParentDirs(
 }  // namespace
 
 #ifdef __3DS__
-bool Ctr3dsSaveSwapHost::CheckTitleEligibleAndDuplicateData(
+CtrArchiveProbeResult Ctr3dsSaveSwapHost::ProbeTitleEligibility(
     uint64_t titleId, uint8_t mediaType, bool& outDuplicateData, std::string& outError) {
 
     outDuplicateData = false;
     if (titleId == 0 || mediaType != MEDIATYPE_SD) {
         outError = "Only installed SD digital 3DS titles support save profile swapping";
-        return false;
+        return CtrArchiveProbeResult::IneligibleTitle;
     }
 
     u32 archivePathData[3]{};
@@ -363,8 +396,14 @@ bool Ctr3dsSaveSwapHost::CheckTitleEligibleAndDuplicateData(
     ArchiveGuard arch;
     Result openRc = FSUSER_OpenArchive(&arch.handle, ARCHIVE_USER_SAVEDATA, archPath);
     if (R_FAILED(openRc)) {
-        outError = "Title has no initialized User SaveData archive";
-        return false;
+        if (R_SUMMARY(openRc) == RS_NOTFOUND) {
+            outError = "Title save data is uninitialized (no initialized User SaveData archive)";
+            return CtrArchiveProbeResult::UninitializedSave;
+        }
+        char buf[80]{};
+        std::snprintf(buf, sizeof(buf), "Save archive access error (0x%08X)", static_cast<unsigned>(openRc));
+        outError = buf;
+        return CtrArchiveProbeResult::AccessOrStorageError;
     }
     arch.open = true;
 
@@ -374,15 +413,29 @@ bool Ctr3dsSaveSwapHost::CheckTitleEligibleAndDuplicateData(
     bool dup = false;
     Result fmtRc = FSUSER_GetFormatInfo(&totalSize, &dirs, &files, &dup, ARCHIVE_USER_SAVEDATA, archPath);
     if (R_FAILED(fmtRc)) {
-        outError = "FSUSER_GetFormatInfo failed";
-        return false;
+        if (R_SUMMARY(fmtRc) == RS_NOTFOUND) {
+            outError = "Title save data is uninitialized";
+            return CtrArchiveProbeResult::UninitializedSave;
+        }
+        char buf[80]{};
+        std::snprintf(buf, sizeof(buf), "Save format query failed (0x%08X)", static_cast<unsigned>(fmtRc));
+        outError = buf;
+        return CtrArchiveProbeResult::AccessOrStorageError;
     }
 
     outDuplicateData = dup;
     if (!dup) {
         outError = "Title SaveData archive has duplicateData=false";
+        return CtrArchiveProbeResult::DuplicateUnsupported;
     }
-    return true;
+    return CtrArchiveProbeResult::Eligible;
+}
+
+bool Ctr3dsSaveSwapHost::CheckTitleEligibleAndDuplicateData(
+    uint64_t titleId, uint8_t mediaType, bool& outDuplicateData, std::string& outError) {
+
+    CtrArchiveProbeResult probe = ProbeTitleEligibility(titleId, mediaType, outDuplicateData, outError);
+    return probe == CtrArchiveProbeResult::Eligible || probe == CtrArchiveProbeResult::DuplicateUnsupported;
 }
 
 bool Ctr3dsSaveSwapHost::ExportLiveSaveFiles(
@@ -649,12 +702,14 @@ std::vector<QuarantinedSaveEntry> ScanQuarantinedSaves(const std::string& sdRoot
 
 bool ResolveQuarantinedSaveOn3ds(
     const std::string& sdRoot,
+    aura::ISaveSwapHost* hostOrNull,
     const std::string& quarantineDir,
     uint64_t titleId,
     const std::string& assignedUid,
     std::string& outError) {
 
-    bool ok = aura::ResolveQuarantinedSave(sdRoot, quarantineDir, titleId, assignedUid, outError);
+    bool ok = aura::ResolveQuarantinedSaveEx(
+        sdRoot, hostOrNull, quarantineDir, titleId, assignedUid, true, true, outError, nullptr);
     if (ok) {
         AuraLog(LogLevel::Info,
             "Resolved quarantine " + aura::FormatTitleId16Hex(titleId) + " -> " +
@@ -664,6 +719,21 @@ bool ResolveQuarantinedSaveOn3ds(
             "Failed resolving quarantine " + aura::FormatTitleId16Hex(titleId) + ": " + outError);
     }
     return ok;
+}
+
+bool ResolveQuarantinedSaveOn3ds(
+    const std::string& sdRoot,
+    const std::string& quarantineDir,
+    uint64_t titleId,
+    const std::string& assignedUid,
+    std::string& outError) {
+
+#ifdef __3DS__
+    Ctr3dsSaveSwapHost host;
+    return ResolveQuarantinedSaveOn3ds(sdRoot, &host, quarantineDir, titleId, assignedUid, outError);
+#else
+    return ResolveQuarantinedSaveOn3ds(sdRoot, nullptr, quarantineDir, titleId, assignedUid, outError);
+#endif
 }
 
 SelectedCtrSaveInfo QuerySelectedCtrSaveInfo(
@@ -676,10 +746,15 @@ SelectedCtrSaveInfo QuerySelectedCtrSaveInfo(
     info.titleId = entry.titleId;
     info.mediaType = entry.mediaType;
 
+    const std::string ownerFallbackUid = ResolveOwnerFallbackUid(manifest);
+    const std::string ownerFallbackDisp = ResolveProfileDisplayName(manifest, ownerFallbackUid);
+
     if (entry.platform == PlatformKind::Slot1Cart || entry.mediaType == 2 ||
         ((entry.platform == PlatformKind::Ctr3ds || entry.platform == PlatformKind::VirtualConsole) &&
          entry.mediaType == 0)) {
         info.status = CtrSaveSwapStatus::CartOrSharedSave;
+        info.ownerUid = ownerFallbackUid;
+        info.ownerDisplay = ownerFallbackDisp;
         return info;
     }
 
@@ -688,18 +763,41 @@ SelectedCtrSaveInfo QuerySelectedCtrSaveInfo(
         return info;
     }
 
+    if (HasPendingSwapJournalFile(sdRoot)) {
+        info.status = CtrSaveSwapStatus::RecoveryPending;
+        info.ownerUid = ownerFallbackUid;
+        info.ownerDisplay = ownerFallbackDisp;
+        return info;
+    }
+    for (const auto& q : ScanQuarantinedSaves(sdRoot)) {
+        if (q.titleId == entry.titleId) {
+            info.status = CtrSaveSwapStatus::RecoveryPending;
+            info.ownerUid = ownerFallbackUid;
+            info.ownerDisplay = ownerFallbackDisp;
+            return info;
+        }
+    }
+
     if (host) {
         bool dup = false;
         std::string err;
-        if (!host->CheckTitleEligibleAndDuplicateData(entry.titleId, entry.mediaType, dup, err) || !dup) {
+        if (!host->CheckTitleEligibleAndDuplicateData(entry.titleId, entry.mediaType, dup, err)) {
+            info.status = ClassifyProbeFailureStatus(err);
+            info.ownerUid = ownerFallbackUid;
+            info.ownerDisplay = ownerFallbackDisp;
+            return info;
+        }
+        if (!dup) {
             info.status = CtrSaveSwapStatus::DuplicateUnsupported;
+            info.ownerUid = ownerFallbackUid;
+            info.ownerDisplay = ownerFallbackDisp;
             return info;
         }
     }
 
     info.status = CtrSaveSwapStatus::Eligible;
     auto rec = LookupActive3dsSaveOwner(sdRoot, entry.titleId);
-    info.ownerUid = rec ? rec->ownerUid : ResolveOwnerFallbackUid(manifest);
+    info.ownerUid = rec ? rec->ownerUid : ownerFallbackUid;
     info.ownerDisplay = ResolveProfileDisplayName(manifest, info.ownerUid);
     return info;
 }
@@ -710,13 +808,55 @@ bool PrepareCtr3dsSaveBeforeLaunch(
     const TitleEntry& entry,
     const aura::ProfilesManifest& manifest,
     const std::string& timestamp,
+    bool sharedLaunchConsented,
     aura::SwapResult& outSwapResult,
     bool& outBlockedByQuarantine,
+    bool& outNeedsSharedConsent,
+    std::string& outSharedOwnerDisplay,
+    std::string& outSharedReason,
     std::string& outError) {
 
     outBlockedByQuarantine = false;
+    outNeedsSharedConsent = false;
+    outSharedOwnerDisplay.clear();
+    outSharedReason.clear();
     outSwapResult = aura::SwapResult{};
     outError.clear();
+
+    const bool activeIsOwner = ActiveProfileIsOwner(manifest);
+    const std::string ownerFallbackUid = ResolveOwnerFallbackUid(manifest);
+    const std::string ownerFallbackDisp = ResolveProfileDisplayName(manifest, ownerFallbackUid);
+
+    if (entry.platform == PlatformKind::NdsSd) {
+        return true;
+    }
+
+    const bool isSharedNonSdCtr =
+        entry.platform == PlatformKind::Slot1Cart ||
+        entry.mediaType == 2 ||
+        entry.platform == PlatformKind::Homebrew ||
+        ((entry.platform == PlatformKind::Ctr3ds || entry.platform == PlatformKind::VirtualConsole) &&
+         entry.mediaType == 0);
+
+    if (isSharedNonSdCtr) {
+        if (!activeIsOwner && !sharedLaunchConsented) {
+            outNeedsSharedConsent = true;
+            outSharedOwnerDisplay = ownerFallbackDisp;
+            if (entry.platform == PlatformKind::Slot1Cart || entry.mediaType == 2) {
+                outSharedReason = "Slot-1 cartridge save is stored on the cart and shared with " +
+                                  ownerFallbackDisp + ".";
+            } else if (entry.platform == PlatformKind::Homebrew) {
+                outSharedReason = "Homebrew app writes directly to SD and shares data with " +
+                                  ownerFallbackDisp + ".";
+            } else {
+                outSharedReason = "NAND title save is shared with " + ownerFallbackDisp +
+                                  " and cannot be swapped per profile.";
+            }
+            outError = outSharedReason;
+            return false;
+        }
+        return true;
+    }
 
     if (!IsCtrSdEligibleKind(entry)) {
         return true;
@@ -744,13 +884,40 @@ bool PrepareCtr3dsSaveBeforeLaunch(
 
     bool duplicateData = false;
     std::string checkErr;
-    if (!host.CheckTitleEligibleAndDuplicateData(entry.titleId, entry.mediaType, duplicateData, checkErr) ||
-        !duplicateData) {
+    if (!host.CheckTitleEligibleAndDuplicateData(entry.titleId, entry.mediaType, duplicateData, checkErr)) {
+        const CtrSaveSwapStatus failStatus = ClassifyProbeFailureStatus(checkErr);
+        if (failStatus == CtrSaveSwapStatus::AccessOrStorageError) {
+            // Hard-block on storage/access errors; NEVER bypass with shared consent!
+            outError = checkErr.empty() ? "Save archive access error — launch blocked" : checkErr;
+            outSwapResult.outcome = aura::SwapOutcome::StepFailed;
+            outSwapResult.titleIdHex = aura::FormatTitleId16Hex(entry.titleId);
+            outSwapResult.error = outError;
+            return false;
+        }
+        if (!activeIsOwner && !sharedLaunchConsented) {
+            outNeedsSharedConsent = true;
+            outSharedOwnerDisplay = ownerFallbackDisp;
+            outSharedReason = "Save data is uninitialized. Launching creates an initial save shared with " +
+                              ownerFallbackDisp + ".";
+            outError = outSharedReason;
+            return false;
+        }
+        return true;
+    }
+
+    if (!duplicateData) {
+        if (!activeIsOwner && !sharedLaunchConsented) {
+            outNeedsSharedConsent = true;
+            outSharedOwnerDisplay = ownerFallbackDisp;
+            outSharedReason = "Save duplication is disabled (duplicateData=false) — live save is shared with " +
+                              ownerFallbackDisp + ".";
+            outError = outSharedReason;
+            return false;
+        }
         return true;
     }
 
     const std::string activeUid = aura::SanitizeProfileUid8(manifest.activeUid);
-    const std::string ownerFallbackUid = ResolveOwnerFallbackUid(manifest);
     const auto ownerRec = LookupActive3dsSaveOwner(sdRoot, entry.titleId);
     const std::string outgoingUid = ownerRec ? ownerRec->ownerUid : ownerFallbackUid;
 
@@ -774,6 +941,16 @@ bool PrepareCtr3dsSaveBeforeLaunch(
     switch (outSwapResult.outcome) {
         case aura::SwapOutcome::Swapped:
         case aura::SwapOutcome::NoOpSameProfile:
+            return true;
+        case aura::SwapOutcome::DuplicateDataUnsupported:
+            if (!activeIsOwner && !sharedLaunchConsented) {
+                outNeedsSharedConsent = true;
+                outSharedOwnerDisplay = ownerFallbackDisp;
+                outSharedReason = "Save duplication is disabled (duplicateData=false) — live save is shared with " +
+                                  ownerFallbackDisp + ".";
+                outError = outSharedReason;
+                return false;
+            }
             return true;
         case aura::SwapOutcome::QuarantinedNeedsOwnerChoice:
             outBlockedByQuarantine = true;
@@ -803,6 +980,34 @@ bool PrepareCtr3dsSaveBeforeLaunch(
     }
 }
 
+bool PrepareCtr3dsSaveBeforeLaunch(
+    const std::string& sdRoot,
+    aura::ISaveSwapHost& host,
+    const TitleEntry& entry,
+    const aura::ProfilesManifest& manifest,
+    const std::string& timestamp,
+    aura::SwapResult& outSwapResult,
+    bool& outBlockedByQuarantine,
+    std::string& outError) {
+
+    bool needsConsent = false;
+    std::string ownerDisp;
+    std::string reason;
+    return PrepareCtr3dsSaveBeforeLaunch(
+        sdRoot,
+        host,
+        entry,
+        manifest,
+        timestamp,
+        false,
+        outSwapResult,
+        outBlockedByQuarantine,
+        needsConsent,
+        ownerDisp,
+        reason,
+        outError);
+}
+
 #ifdef __3DS__
 bool RecoverInterrupted3dsSaveSwap(const std::string& sdRoot, std::string& outNote) {
     Ctr3dsSaveSwapHost host;
@@ -828,6 +1033,34 @@ SelectedCtrSaveInfo QuerySelectedCtrSaveInfo(
 
     Ctr3dsSaveSwapHost host;
     return QuerySelectedCtrSaveInfo(sdRoot, &host, entry, manifest);
+}
+
+bool PrepareCtr3dsSaveBeforeLaunch(
+    const std::string& sdRoot,
+    const TitleEntry& entry,
+    const aura::ProfilesManifest& manifest,
+    bool sharedLaunchConsented,
+    aura::SwapResult& outSwapResult,
+    bool& outBlockedByQuarantine,
+    bool& outNeedsSharedConsent,
+    std::string& outSharedOwnerDisplay,
+    std::string& outSharedReason,
+    std::string& outError) {
+
+    Ctr3dsSaveSwapHost host;
+    return PrepareCtr3dsSaveBeforeLaunch(
+        sdRoot,
+        host,
+        entry,
+        manifest,
+        MakeSwapTimestamp(),
+        sharedLaunchConsented,
+        outSwapResult,
+        outBlockedByQuarantine,
+        outNeedsSharedConsent,
+        outSharedOwnerDisplay,
+        outSharedReason,
+        outError);
 }
 
 bool PrepareCtr3dsSaveBeforeLaunch(

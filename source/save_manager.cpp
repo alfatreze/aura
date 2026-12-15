@@ -2,6 +2,8 @@
 #include "aura/aura_atomic_fs.h"
 #include "aura/aura_resolve_save.h"
 #include "aura3ds/logger.hpp"
+#include "aura3ds/profile_store.hpp"
+#include "aura3ds/save_profile_swap.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -23,34 +25,6 @@ std::string FormatLow32Hex(uint64_t titleId) {
     std::snprintf(buf, sizeof(buf), "0x%08X", static_cast<unsigned>(titleId & 0xFFFFFFFFULL));
     return std::string(buf);
 }
-
-#ifdef __3DS__
-void EnsureDirRecursive(const std::string& path) {
-    if (path.empty()) return;
-    std::string cur;
-    size_t start = 0;
-    if (path.rfind("sdmc:/", 0) == 0) {
-        cur = "sdmc:";
-        start = 5;
-    } else if (path[0] == '/') {
-        cur = "/";
-        start = 1;
-    }
-    while (start < path.size()) {
-        size_t slash = path.find('/', start);
-        std::string part = (slash == std::string::npos)
-            ? path.substr(start)
-            : path.substr(start, slash - start);
-        if (!part.empty()) {
-            if (!cur.empty() && cur.back() != '/') cur.push_back('/');
-            cur += part;
-            mkdir(cur.c_str(), 0777);
-        }
-        if (slash == std::string::npos) break;
-        start = slash + 1;
-    }
-}
-#endif
 
 void CountDirFilesRecursive(const std::string& dirPath, uint32_t& outFiles, uint64_t& outBytes) {
     DIR* dir = opendir(dirPath.c_str());
@@ -79,6 +53,94 @@ std::string TitleSaveBaseDir(const TitleEntry& entry, bool isExtData) {
     }
     std::string base = isExtData ? "sdmc:/3ds/Checkpoint/extdata/" : "sdmc:/3ds/Checkpoint/saves/";
     return base + FormatLow32Hex(entry.titleId) + " " + SanitizeCheckpointFolderName(entry.name);
+}
+
+bool HasSuffix(std::string_view s, std::string_view suffix) {
+    return s.size() >= suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
+}
+
+bool ValidateOptionalSnapshotManifest(
+    const std::string& snapshotDir,
+    uint64_t expectedTitleId,
+    const std::vector<aura::SaveFileEntry>& files,
+    const std::string& actualSha,
+    bool& outMetaPresent,
+    std::string& outError) {
+
+    outMetaPresent = false;
+    const std::string metaPath = snapshotDir + ".meta.json";
+    const AuraAtomicRecoverStatus rec =
+        aura_recover_atomic_file_validated(metaPath.c_str(), aura_validate_json_object_file, nullptr);
+    if (rec == AURA_RECOVER_BLOCKED_CORRUPT) {
+        outError = "Backup manifest is corrupt";
+        return false;
+    }
+    if (!aura_fs_file_exists(metaPath.c_str())) {
+        return true;
+    }
+    outMetaPresent = true;
+
+    aura::SaveSnapshotManifest m;
+    const std::string raw = aura::swap_detail::ReadTextFile(metaPath);
+    if (raw.empty() || !aura::ParseSnapshotManifest(raw, m)) {
+        outError = "Corrupt backup manifest JSON";
+        return false;
+    }
+    if (expectedTitleId != 0 && m.titleIdHex != aura::FormatTitleId16Hex(expectedTitleId)) {
+        outError = "Backup manifest Title ID mismatch";
+        return false;
+    }
+    uint32_t fc = 0;
+    uint32_t dc = 0;
+    uint64_t totalBytes = 0;
+    for (const auto& f : files) {
+        if (f.isDir) {
+            ++dc;
+        } else {
+            ++fc;
+            totalBytes += static_cast<uint64_t>(f.data.size());
+        }
+    }
+    if (m.fileCount != fc || m.dirCount != dc || m.totalBytes != totalBytes || m.sha256 != actualSha) {
+        outError = "Backup failed manifest verification (truncated or modified)";
+        return false;
+    }
+    return true;
+}
+
+bool ValidateCommonRestoreEligibility(
+    const TitleEntry& entry,
+    const RestorePreview& preview,
+    std::string& outError) {
+
+    if (!preview.valid || preview.sourceDir.empty() || preview.expectedSha256.empty()) {
+        outError = preview.error.empty() ? "Invalid restore preview" : preview.error;
+        return false;
+    }
+    if (entry.titleId != preview.targetTitleId ||
+        entry.mediaType != preview.targetMediaType ||
+        entry.platform != preview.targetPlatform ||
+        entry.ndsPath != preview.targetNdsPath) {
+        outError = "Restore aborted: target title no longer matches preview";
+        return false;
+    }
+    if (preview.isExtData) {
+        outError = "ExtData restore is not supported";
+        return false;
+    }
+    if (entry.platform == PlatformKind::Slot1Cart || entry.mediaType == 2) {
+        outError = "Slot-1 cartridge save restore is not supported";
+        return false;
+    }
+    if (entry.platform == PlatformKind::Homebrew) {
+        outError = "Homebrew save restore is not supported";
+        return false;
+    }
+    if (entry.platform != PlatformKind::NdsSd && (entry.mediaType != 1 || entry.titleId == 0)) {
+        outError = "Only SD digital 3DS titles and DS ROM saves support restore";
+        return false;
+    }
+    return true;
 }
 
 #ifdef __3DS__
@@ -192,81 +254,6 @@ bool CopyArchiveDirToSd(FS_Archive arch, const std::string& archRelDir, const st
     return ok;
 }
 
-bool RestoreSdDirToArchive(FS_Archive arch, const std::string& sdSrcDir, const std::string& archRelDir, std::string& outError) {
-    DIR* dir = opendir(sdSrcDir.c_str());
-    if (!dir) {
-        outError = "Cannot open backup directory";
-        return false;
-    }
-
-    if (archRelDir != "/") {
-        FSUSER_CreateDirectory(arch, fsMakePath(PATH_ASCII, archRelDir.c_str()), 0);
-    }
-
-    std::vector<u8> copyBuf(32 * 1024);
-    bool ok = true;
-    struct dirent* ent = nullptr;
-    while ((ent = readdir(dir)) != nullptr) {
-        if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
-        if (std::strncmp(ent->d_name, "._", 2) == 0) continue;
-
-        std::string childSd = sdSrcDir + "/" + ent->d_name;
-        std::string childArch = (archRelDir == "/") ? (std::string("/") + ent->d_name) : (archRelDir + "/" + ent->d_name);
-        struct stat st{};
-        if (stat(childSd.c_str(), &st) != 0) continue;
-
-        if (S_ISDIR(st.st_mode)) {
-            if (!RestoreSdDirToArchive(arch, childSd, childArch, outError)) {
-                ok = false;
-                break;
-            }
-        } else if (S_ISREG(st.st_mode)) {
-            FILE* f = std::fopen(childSd.c_str(), "rb");
-            if (!f) {
-                outError = "Failed opening backup file for restore";
-                ok = false;
-                break;
-            }
-            u64 fileSize = static_cast<u64>(st.st_size);
-            FS_Path ap = fsMakePath(PATH_ASCII, childArch.c_str());
-            FSUSER_DeleteFile(arch, ap);
-            Result rc = FSUSER_CreateFile(arch, ap, 0, fileSize);
-            if (R_FAILED(rc)) {
-                std::fclose(f);
-                outError = "FSUSER_CreateFile failed during save restore";
-                ok = false;
-                break;
-            }
-            Handle dstFile = 0;
-            rc = FSUSER_OpenFile(&dstFile, arch, ap, FS_OPEN_WRITE, 0);
-            if (R_FAILED(rc)) {
-                std::fclose(f);
-                outError = "FSUSER_OpenFile failed during save restore";
-                ok = false;
-                break;
-            }
-            u64 offset = 0;
-            while (offset < fileSize) {
-                size_t got = std::fread(copyBuf.data(), 1, copyBuf.size(), f);
-                if (got == 0) break;
-                u32 written = 0;
-                rc = FSFILE_Write(dstFile, &written, offset, copyBuf.data(), static_cast<u32>(got), FS_WRITE_FLUSH);
-                if (R_FAILED(rc) || written != got) {
-                    outError = "FSFILE_Write failed during save restore";
-                    ok = false;
-                    break;
-                }
-                offset += written;
-            }
-            FSFILE_Close(dstFile);
-            std::fclose(f);
-            if (!ok) break;
-        }
-    }
-    closedir(dir);
-    return ok;
-}
-
 bool CopyRawFile(const std::string& srcPath, const std::string& dstPath, std::string& outError) {
     if (!aura_fs_file_exists(srcPath.c_str())) {
         outError = "Source save file not found";
@@ -320,10 +307,14 @@ std::vector<SaveBackupEntry> ListSaveBackupsForDir(const std::string& rootDir, b
     if (!dir) return list;
     struct dirent* ent = nullptr;
     while ((ent = readdir(dir)) != nullptr) {
-        if (ent->d_name[0] == '.') continue;
+        if (ent->d_name[0] == '.' || std::strncmp(ent->d_name, "._", 2) == 0) continue;
+        std::string_view dname(ent->d_name);
+        if (HasSuffix(dname, ".part") || HasSuffix(dname, ".bak") || HasSuffix(dname, ".incoming")) {
+            continue;
+        }
         std::string full = rootDir + "/" + ent->d_name;
         struct stat st{};
-        if (stat(full.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        if (lstat(full.c_str(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) continue;
         SaveBackupEntry e;
         e.snapshotName = ent->d_name;
         e.fullPath = full;
@@ -339,47 +330,113 @@ std::vector<SaveBackupEntry> ListSaveBackupsForDir(const std::string& rootDir, b
 }
 
 RestorePreview BuildRestorePreviewFromDir(
-    const std::string& titleName,
+    const TitleEntry& entry,
     const std::string& snapshotDir,
-    bool isExtData) {
+    bool isExtData,
+    const std::string& activeUid,
+    bool activeIsOwner) {
 
     RestorePreview preview;
-    preview.titleName = titleName;
+    preview.titleName = entry.name;
     preview.sourceDir = snapshotDir;
     preview.isExtData = isExtData;
+    preview.targetTitleId = entry.titleId;
+    preview.targetMediaType = entry.mediaType;
+    preview.targetPlatform = entry.platform;
+    preview.targetNdsPath = entry.ndsPath;
+    preview.targetProfileUid = aura::SanitizeProfileUid8(activeUid);
+    preview.targetProfileIsOwner = activeIsOwner;
+
+    if (isExtData) {
+        preview.error = "ExtData restore is not supported";
+        return preview;
+    }
 
     struct stat st{};
-    if (stat(snapshotDir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+    if (lstat(snapshotDir.c_str(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
         preview.error = "No Checkpoint save backup found";
         return preview;
     }
 
-    CountDirFilesRecursive(snapshotDir, preview.fileCount, preview.totalBytes);
-    if (preview.fileCount == 0) {
+    std::vector<aura::SaveFileEntry> files;
+    std::string collectErr;
+    if (!aura::CollectSdSaveTree(snapshotDir, "", files, &collectErr)) {
+        preview.error = collectErr.empty() ? "Failed reading save backup tree" : collectErr;
+        return preview;
+    }
+
+    for (const auto& f : files) {
+        if (!f.isDir) {
+            ++preview.fileCount;
+            preview.totalBytes += static_cast<uint64_t>(f.data.size());
+        }
+    }
+
+    const std::string actualSha = aura::ComputeSaveFingerprint(files);
+    bool metaPresent = false;
+    if (!ValidateOptionalSnapshotManifest(snapshotDir, entry.titleId, files, actualSha, metaPresent, preview.error)) {
+        return preview;
+    }
+
+    if (preview.fileCount == 0 && !metaPresent) {
         preview.error = "Selected backup folder contains no files";
         return preview;
     }
+
+    preview.expectedSha256 = actualSha;
     preview.valid = true;
     return preview;
 }
 
-RestorePreview PrepareLatestRestorePreview(const TitleEntry& entry) {
+RestorePreview BuildRestorePreviewFromDir(
+    const std::string& titleName,
+    const std::string& snapshotDir,
+    bool isExtData) {
+
+    TitleEntry entry{};
+    entry.name = titleName;
+    return BuildRestorePreviewFromDir(entry, snapshotDir, isExtData, "owner001", true);
+}
+
+RestorePreview PrepareLatestRestorePreview(
+    const TitleEntry& entry,
+    const std::string& activeUid,
+    bool activeIsOwner) {
+
+    RestorePreview empty;
+    empty.titleName = entry.name;
+    empty.targetTitleId = entry.titleId;
+    empty.targetMediaType = entry.mediaType;
+    empty.targetPlatform = entry.platform;
+    empty.targetNdsPath = entry.ndsPath;
+    empty.targetProfileUid = aura::SanitizeProfileUid8(activeUid);
+    empty.targetProfileIsOwner = activeIsOwner;
+
+    if (entry.platform == PlatformKind::Slot1Cart || entry.mediaType == 2) {
+        empty.error = "Slot-1 cartridge save restore is not supported";
+        return empty;
+    }
+    if (entry.platform == PlatformKind::Homebrew) {
+        empty.error = "Homebrew titles have no managed save archive";
+        return empty;
+    }
+
     std::string baseDir = TitleSaveBaseDir(entry, false);
     auto backups = ListSaveBackupsForDir(baseDir, false);
     if (backups.empty()) {
-        RestorePreview empty;
-        empty.titleName = entry.name;
         empty.error = "No save backup found for " + entry.name;
         return empty;
     }
-    return BuildRestorePreviewFromDir(entry.name, backups.front().fullPath, false);
+    return BuildRestorePreviewFromDir(entry, backups.front().fullPath, false, activeUid, activeIsOwner);
 }
 
 bool BackupTitleSaveAndExtData(
     const TitleEntry& entry,
     const std::string& slotLabel,
     std::string& outSavedDir,
-    std::string& outError) {
+    std::string& outError,
+    const std::string& activeUid,
+    bool activeIsOwner) {
 
 #ifdef __3DS__
     std::string snap = MakeTimestampLabel(slotLabel);
@@ -388,9 +445,11 @@ bool BackupTitleSaveAndExtData(
             outError = "Missing .nds ROM path";
             return false;
         }
+        const std::string cleanUid = aura::SanitizeProfileUid8(activeUid);
         char resolvedSav[192]{};
         if (!aura_resolve_effective_ds_sav_path(
-                true, "owner001", entry.productCode.c_str(), entry.ndsPath.c_str(), resolvedSav, sizeof(resolvedSav))) {
+                activeIsOwner, cleanUid.c_str(), entry.productCode.c_str(), entry.ndsPath.c_str(),
+                resolvedSav, sizeof(resolvedSav))) {
             outError = "Failed resolving DS save path";
             return false;
         }
@@ -421,6 +480,27 @@ bool BackupTitleSaveAndExtData(
         return false;
     }
 
+    if ((entry.platform == PlatformKind::Ctr3ds || entry.platform == PlatformKind::VirtualConsole) &&
+        entry.mediaType == MEDIATYPE_SD) {
+        Ctr3dsSaveSwapHost host;
+        std::vector<aura::SaveFileEntry> files;
+        if (!host.ExportLiveSaveFiles(entry.titleId, entry.mediaType, files, outError)) {
+            return false;
+        }
+        const std::string tidHex = aura::FormatTitleId16Hex(entry.titleId);
+        const std::string sha = aura::ComputeSaveFingerprint(files);
+        std::string destDir = BuildCheckpointSaveDir(entry.titleId, entry.name, false, snap);
+        EnsureDirRecursive(BuildCheckpointSaveDir(entry.titleId, entry.name, false, ""));
+        if (!aura::WriteSnapshotWithManifestAtomic(destDir, destDir + ".meta.json", tidHex, files, sha, outError)) {
+            return false;
+        }
+        aura::swap_detail::RemoveDirRecursive(destDir + ".bak");
+        std::remove((destDir + ".bak.meta.json").c_str());
+        outSavedDir = destDir;
+        AuraLog(LogLevel::Info, "Checkpoint-compatible verified backup -> " + destDir);
+        return true;
+    }
+
     std::string taggedSnap = (entry.platform == PlatformKind::Slot1Cart && snap.find("cart") == std::string::npos)
         ? (snap + "_cart")
         : snap;
@@ -433,8 +513,7 @@ bool BackupTitleSaveAndExtData(
     Result rc = -1;
     if (entry.platform == PlatformKind::Slot1Cart) {
         rc = FSUSER_OpenArchive(&saveArch, ARCHIVE_GAMECARD_SAVEDATA, fsMakePath(PATH_EMPTY, ""));
-    }
-    if (R_FAILED(rc)) {
+    } else {
         u32 archivePathData[3] = {
             entry.mediaType,
             static_cast<u32>(entry.titleId & 0xFFFFFFFFULL),
@@ -469,9 +548,177 @@ bool BackupTitleSaveAndExtData(
     (void)entry;
     (void)slotLabel;
     (void)outSavedDir;
+    (void)activeUid;
+    (void)activeIsOwner;
     outError = "Live Save backup requires 3DS hardware";
     return false;
 #endif
+}
+
+bool RestoreTitleSaveWithSafetyBackupHost(
+    const std::string& sdRoot,
+    aura::ISaveSwapHost& host,
+    const TitleEntry& entry,
+    const RestorePreview& preview,
+    const std::string& safetySnapshotDir,
+    std::string& outSafetyDir,
+    std::string& outError) {
+
+    outSafetyDir.clear();
+    if (!ValidateCommonRestoreEligibility(entry, preview, outError)) {
+        return false;
+    }
+
+    std::vector<aura::SaveFileEntry> incomingFiles;
+    std::string collectErr;
+    if (!aura::CollectSdSaveTree(preview.sourceDir, "", incomingFiles, &collectErr)) {
+        outError = collectErr.empty() ? "Failed reading restore backup tree" : collectErr;
+        return false;
+    }
+    const std::string incomingSha = aura::ComputeSaveFingerprint(incomingFiles);
+    bool metaPresent = false;
+    if (!ValidateOptionalSnapshotManifest(preview.sourceDir, entry.titleId, incomingFiles, incomingSha, metaPresent, outError)) {
+        return false;
+    }
+    if (incomingSha != preview.expectedSha256) {
+        outError = "Backup contents changed or corrupted since preview";
+        return false;
+    }
+
+    const std::string targetUid = preview.targetProfileUid.empty()
+        ? std::string("owner001")
+        : aura::SanitizeProfileUid8(preview.targetProfileUid);
+
+    if (entry.platform == PlatformKind::NdsSd) {
+        if (entry.ndsPath.empty()) {
+            outError = "Missing .nds ROM path";
+            return false;
+        }
+        char resolvedSav[192]{};
+        if (!aura_resolve_effective_ds_sav_path(
+                preview.targetProfileIsOwner, targetUid.c_str(), entry.productCode.c_str(),
+                entry.ndsPath.c_str(), resolvedSav, sizeof(resolvedSav))) {
+            outError = "Failed resolving DS save path";
+            return false;
+        }
+        const std::string savPath = JoinProfileSdPath(sdRoot, resolvedSav);
+        const std::string srcSav = preview.sourceDir + "/game.sav";
+        if (!aura_fs_file_exists(srcSav.c_str())) {
+            outError = "Source DS save file game.sav not found";
+            return false;
+        }
+        if (aura_fs_file_exists(savPath.c_str())) {
+            if (!aura::swap_detail::EnsureDirTree(safetySnapshotDir) ||
+                !aura_atomic_copy_file(savPath.c_str(), (safetySnapshotDir + "/game.sav").c_str())) {
+                outError = "Aborted restore (pre-restore DS safety backup failed)";
+                return false;
+            }
+            outSafetyDir = safetySnapshotDir;
+        }
+        const size_t slash = savPath.find_last_of('/');
+        if (slash != std::string::npos) {
+            aura::swap_detail::EnsureDirTree(savPath.substr(0, slash));
+        }
+        if (!aura_atomic_copy_file(srcSav.c_str(), savPath.c_str())) {
+            outError = "Atomic copy failed committing DS .sav";
+            return false;
+        }
+        return true;
+    }
+
+    bool duplicateData = false;
+    if (!host.CheckTitleEligibleAndDuplicateData(entry.titleId, entry.mediaType, duplicateData, outError)) {
+        if (outError.empty()) outError = "Title SaveData archive is uninitialized or inaccessible";
+        return false;
+    }
+    if (!duplicateData) {
+        outError = "Title SaveData archive has duplicateData=false";
+        return false;
+    }
+
+    std::vector<aura::SaveFileEntry> liveFiles;
+    if (!host.ExportLiveSaveFiles(entry.titleId, entry.mediaType, liveFiles, outError)) {
+        outError = "Aborted restore (pre-restore safety export failed): " + outError;
+        return false;
+    }
+    const std::string tidHex = aura::FormatTitleId16Hex(entry.titleId);
+    const std::string liveSha = aura::ComputeSaveFingerprint(liveFiles);
+    if (!aura::WriteSnapshotWithManifestAtomic(
+            safetySnapshotDir, safetySnapshotDir + ".meta.json", tidHex, liveFiles, liveSha, outError)) {
+        outError = "Aborted restore (pre-restore safety backup failed): " + outError;
+        return false;
+    }
+    aura::swap_detail::RemoveDirRecursive(safetySnapshotDir + ".bak");
+    std::remove((safetySnapshotDir + ".bak.meta.json").c_str());
+    outSafetyDir = safetySnapshotDir;
+
+    if (!host.WriteAndCommitLiveSaveFiles(entry.titleId, entry.mediaType, incomingFiles, outError)) {
+        return false;
+    }
+
+    std::vector<aura::SaveFileEntry> verifyLive;
+    std::string verifyErr;
+    if (!host.ExportLiveSaveFiles(entry.titleId, entry.mediaType, verifyLive, verifyErr) ||
+        aura::ComputeSaveFingerprint(verifyLive) != preview.expectedSha256) {
+        outError = "Live save readback verification failed after commit";
+        return false;
+    }
+
+    std::string secErr;
+    if (!host.DeleteSdSecureValue(entry.titleId, secErr)) {
+        outError = secErr.empty() ? "Failed deleting SD secure value after restore" : secErr;
+        return false;
+    }
+
+    const std::string ownersPath = aura::ActiveSaveOwnersFile(sdRoot);
+    if (aura_recover_atomic_file_validated(ownersPath.c_str(), aura_validate_json_object_file, nullptr) ==
+        AURA_RECOVER_BLOCKED_CORRUPT) {
+        outError = "active_save_owner.json is corrupt — owner record update failed";
+        return false;
+    }
+    std::vector<aura::ActiveSaveOwnerRecord> owners;
+    const std::string ownersRaw = aura::swap_detail::ReadTextFile(ownersPath);
+    if (!ownersRaw.empty() && !aura::ParseActiveSaveOwnersStrict(ownersRaw, owners)) {
+        outError = "active_save_owner.json parse failed";
+        return false;
+    }
+    bool found = false;
+    for (auto& rec : owners) {
+        if (rec.titleIdHex == tidHex) {
+            rec.ownerUid = targetUid;
+            rec.sha256Hex = preview.expectedSha256;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        owners.push_back({tidHex, targetUid, preview.expectedSha256});
+    }
+    if (!aura::SaveActiveSaveOwners(ownersPath, owners)) {
+        outError = "Failed updating active_save_owner.json after restore";
+        return false;
+    }
+
+    std::vector<aura::ActiveSaveOwnerRecord> readback;
+    if (!aura::ParseActiveSaveOwnersStrict(aura::swap_detail::ReadTextFile(ownersPath), readback)) {
+        outError = "Failed verifying active_save_owner.json readback";
+        return false;
+    }
+    bool verifiedOwner = false;
+    for (const auto& rec : readback) {
+        if (rec.titleIdHex == tidHex && rec.ownerUid == targetUid &&
+            rec.sha256Hex == preview.expectedSha256) {
+            verifiedOwner = true;
+            break;
+        }
+    }
+    if (!verifiedOwner) {
+        outError = "Owner manifest readback mismatch after restore";
+        return false;
+    }
+
+    AuraLog(LogLevel::Info, "Restored save for " + tidHex + " (safety backup: " + outSafetyDir + ")");
+    return true;
 }
 
 bool RestoreTitleSaveWithSafetyBackup(
@@ -480,66 +727,18 @@ bool RestoreTitleSaveWithSafetyBackup(
     std::string& outSafetyDir,
     std::string& outError) {
 
-    if (!preview.valid || preview.sourceDir.empty()) {
-        outError = preview.error.empty() ? "Invalid restore preview" : preview.error;
+    if (!ValidateCommonRestoreEligibility(entry, preview, outError)) {
         return false;
     }
 
 #ifdef __3DS__
-    // Danger-Zone Rule: ALWAYS snapshot current live save before overwriting it.
-    if (!BackupTitleSaveAndExtData(entry, "pre_restore_auto", outSafetyDir, outError)) {
-        outError = "Aborted restore (pre-restore safety backup failed): " + outError;
-        return false;
-    }
-
-    if (entry.platform == PlatformKind::NdsSd) {
-        char resolvedSav[192]{};
-        if (!aura_resolve_effective_ds_sav_path(
-                true, "owner001", entry.productCode.c_str(), entry.ndsPath.c_str(), resolvedSav, sizeof(resolvedSav))) {
-            outError = "Failed resolving DS save path";
-            return false;
-        }
-        std::string savPath = std::string("sdmc:") + resolvedSav;
-        return CopyRawFile(preview.sourceDir + "/game.sav", savPath, outError);
-    }
-
-    FS_Archive saveArch = 0;
-    Result rc = -1;
-    if (entry.platform == PlatformKind::Slot1Cart) {
-        rc = FSUSER_OpenArchive(&saveArch, ARCHIVE_GAMECARD_SAVEDATA, fsMakePath(PATH_EMPTY, ""));
-    }
-    if (R_FAILED(rc)) {
-        u32 archivePathData[3] = {
-            entry.mediaType,
-            static_cast<u32>(entry.titleId & 0xFFFFFFFFULL),
-            static_cast<u32>(entry.titleId >> 32),
-        };
-        rc = FSUSER_OpenArchive(
-            &saveArch,
-            ARCHIVE_USER_SAVEDATA,
-            FS_Path{PATH_BINARY, sizeof(archivePathData), archivePathData});
-    }
-    if (R_FAILED(rc)) {
-        outError = "Failed opening target User SaveData archive";
-        return false;
-    }
-
-    FSUSER_DeleteDirectoryRecursively(saveArch, fsMakePath(PATH_ASCII, "/"));
-    bool restored = RestoreSdDirToArchive(saveArch, preview.sourceDir, "/", outError);
-    if (restored) {
-        Result commitRc = FSUSER_ControlArchive(saveArch, ARCHIVE_ACTION_COMMIT_SAVE_DATA, nullptr, 0, nullptr, 0);
-        if (R_FAILED(commitRc)) {
-            restored = false;
-            outError = "Save commit failed";
-        }
-    }
-    FSUSER_CloseArchive(saveArch);
-    if (restored) {
-        AuraLog(LogLevel::Info, "Restored save (safety backup: " + outSafetyDir + ")");
-    }
-    return restored;
+    const std::string snap = MakeTimestampLabel("pre_restore_auto");
+    const std::string safetyDir = (entry.platform == PlatformKind::NdsSd)
+        ? (TitleSaveBaseDir(entry, false) + "/" + snap)
+        : BuildCheckpointSaveDir(entry.titleId, entry.name, false, snap);
+    Ctr3dsSaveSwapHost host;
+    return RestoreTitleSaveWithSafetyBackupHost("sdmc:", host, entry, preview, safetyDir, outSafetyDir, outError);
 #else
-    (void)entry;
     (void)outSafetyDir;
     outError = "Live Save restore requires 3DS hardware";
     return false;

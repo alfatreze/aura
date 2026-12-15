@@ -78,27 +78,47 @@ void EnsureDirRecursive(const std::string& dirPath) {
     }
 }
 
-bool LoadProfilesManifest(const std::string& sdRoot, aura::ProfilesManifest& outManifest) {
-    if (!sdRoot.empty()) {
-        std::string path = JoinProfileSdPath(sdRoot, aura::ProfilePaths::ManifestPath());
-        aura_recover_atomic_file(path.c_str());
+aura::ManifestLoadStatus LoadProfilesManifest(const std::string& sdRoot, aura::ProfilesManifest& outManifest) {
+    auto setDefaultFallback = [&]() {
+        outManifest = aura::ProfilesManifest{};
+        outManifest.schemaVersion = aura::ProfilesManifest::kSchemaVersion;
+        outManifest.activeUid = "owner001";
+        outManifest.showBootPicker = true;
+        outManifest.profiles.push_back(aura::DefaultOwnerProfile());
+    };
 
-        std::string text;
-        if (ReadSmallTextFile(path, text)) {
-            aura::ProfilesManifest parsed;
-            if (aura::ParseProfilesManifestJson(text, parsed)) {
-                outManifest = std::move(parsed);
-                return true;
-            }
-        }
+    if (sdRoot.empty()) {
+        setDefaultFallback();
+        return aura::ManifestLoadStatus::Missing;
     }
 
-    outManifest = aura::ProfilesManifest{};
-    outManifest.schemaVersion = aura::ProfilesManifest::kSchemaVersion;
-    outManifest.activeUid = "owner001";
-    outManifest.showBootPicker = true;
-    outManifest.profiles.push_back(aura::DefaultOwnerProfile());
-    return false;
+    const std::string path = JoinProfileSdPath(sdRoot, aura::ProfilePaths::ManifestPath());
+    const AuraAtomicRecoverStatus rec =
+        aura_recover_atomic_file_validated(path.c_str(), aura_validate_json_object_file, nullptr);
+    if (rec == AURA_RECOVER_BLOCKED_CORRUPT) {
+        setDefaultFallback();
+        return aura::ManifestLoadStatus::CorruptOrUnsupported;
+    }
+
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0) {
+        setDefaultFallback();
+        return aura::ManifestLoadStatus::Missing;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        setDefaultFallback();
+        return aura::ManifestLoadStatus::CorruptOrUnsupported;
+    }
+
+    std::string text;
+    aura::ProfilesManifest parsed;
+    if (!ReadSmallTextFile(path, text) || text.empty() || !aura::ParseProfilesManifestJson(text, parsed)) {
+        setDefaultFallback();
+        return aura::ManifestLoadStatus::CorruptOrUnsupported;
+    }
+
+    outManifest = std::move(parsed);
+    return aura::ManifestLoadStatus::Loaded;
 }
 
 bool SaveProfilesManifest(const std::string& sdRoot, const aura::ProfilesManifest& manifest) {

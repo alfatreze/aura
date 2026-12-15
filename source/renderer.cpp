@@ -1181,6 +1181,18 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             DrawRoundedRect(172, 18, 110, 16, 8, pillBg);
             DrawRoundedOutline(172, 18, 110, 16, 8, 1.0f, cardBorder);
             DrawTextC2D(buf, font, 227, 20, 0.26f, ToC2D(sub), C2D_AlignCenter, "3DS Swap Unsupported");
+        } else if (st.selectedCtrSaveInfo.status == CtrSaveSwapStatus::UninitializedSave) {
+            DrawRoundedRect(180, 18, 102, 16, 8, pillBg);
+            DrawRoundedOutline(180, 18, 102, 16, 8, 1.0f, cardBorder);
+            DrawTextC2D(buf, font, 231, 20, 0.26f, ToC2D(sub), C2D_AlignCenter, "Save Uninitialized");
+        } else if (st.selectedCtrSaveInfo.status == CtrSaveSwapStatus::AccessOrStorageError) {
+            DrawRoundedRect(180, 18, 102, 16, 8, C2D_Color32(215, 72, 96, 55));
+            DrawRoundedOutline(180, 18, 102, 16, 8, 1.0f, C2D_Color32(235, 72, 96, 220));
+            DrawTextC2D(buf, font, 231, 20, 0.26f, C2D_Color32(255, 130, 145, 255), C2D_AlignCenter, "Save Access Error");
+        } else if (st.selectedCtrSaveInfo.status == CtrSaveSwapStatus::RecoveryPending) {
+            DrawRoundedRect(180, 18, 102, 16, 8, C2D_Color32(245, 168, 48, 55));
+            DrawRoundedOutline(180, 18, 102, 16, 8, 1.0f, C2D_Color32(245, 168, 48, 220));
+            DrawTextC2D(buf, font, 231, 20, 0.26f, C2D_Color32(245, 188, 88, 255), C2D_AlignCenter, "Recovery Pending");
         } else if (st.selectedCtrSaveInfo.status == CtrSaveSwapStatus::CartOrSharedSave ||
                    AuraController::IsSharedSaveTitle(*sel)) {
             const char* lbl = (sel->platform == PlatformKind::Slot1Cart || sel->mediaType == 2 || sel->mediaType == 0)
@@ -1256,10 +1268,10 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
                 DrawRoundedRect(52, 168, 240, 22, 9, pillBg);
                 DrawTextC2D(buf, font, 172, 172, 0.34f, ToC2D(txt), C2D_AlignCenter, "Move Save -> Next Profile");
 
-                u32 delCol = st.requestUninstallConfirm ? C2D_Color32(235, 48, 72, 245) : C2D_Color32(215, 72, 96, 215);
+                u32 delCol = C2D_Color32(215, 72, 96, 215);
                 DrawRoundedRect(52, 194, 240, 22, 9, delCol);
                 DrawTextC2D(buf, font, 172, 198, 0.33f, C2D_Color32(255, 255, 255, 255), C2D_AlignCenter,
-                    st.requestUninstallConfirm ? "Confirm Uninstall Title" : "Uninstall Title");
+                    "Uninstall Title");
             } else if (st.selectedCtrSaveInfo.status == CtrSaveSwapStatus::Eligible) {
                 DrawTextC2D(buf, font, 52, 44, 0.38f, ToC2D(accInk), C2D_AlignLeft, "< Back to Options");
                 std::string tidHex = aura::FormatTitleIdHex(sel->titleId);
@@ -1282,10 +1294,10 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
                 DrawRoundedOutline(52, 144, 240, 24, 9, 1.0f, ToC2D(accInk, 210));
                 DrawTextC2D(buf, font, 172, 149, 0.34f, ToC2D(accInk), C2D_AlignCenter, swapLbl.c_str());
 
-                u32 delCol = st.requestUninstallConfirm ? C2D_Color32(235, 48, 72, 245) : C2D_Color32(215, 72, 96, 215);
+                u32 delCol = C2D_Color32(215, 72, 96, 215);
                 DrawRoundedRect(52, 176, 240, 24, 9, delCol);
                 DrawTextC2D(buf, font, 172, 181, 0.34f, C2D_Color32(255, 255, 255, 255), C2D_AlignCenter,
-                    st.requestUninstallConfirm ? "Confirm Uninstall Title" : "Uninstall Title");
+                    "Uninstall Title");
             } else {
                 DrawTextC2D(buf, font, 52, 48, 0.40f, ToC2D(accInk), C2D_AlignLeft, "< Back to Options");
                 std::string tidHex = aura::FormatTitleIdHex(sel->titleId);
@@ -1296,15 +1308,21 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
                     DrawTextC2D(buf, font, 52, 126, 0.31f, ToC2D(sub), C2D_AlignLeft, "Cart / Shared Save (3DS swap N/A)");
                 } else if (st.selectedCtrSaveInfo.status == CtrSaveSwapStatus::DuplicateUnsupported) {
                     DrawTextC2D(buf, font, 52, 126, 0.31f, ToC2D(sub), C2D_AlignLeft, "3DS Swap Unsupported (duplicateData=off)");
+                } else if (st.selectedCtrSaveInfo.status == CtrSaveSwapStatus::UninitializedSave) {
+                    DrawTextC2D(buf, font, 52, 126, 0.31f, ToC2D(sub), C2D_AlignLeft, "Save uninitialized (launch title once first)");
+                } else if (st.selectedCtrSaveInfo.status == CtrSaveSwapStatus::AccessOrStorageError) {
+                    DrawTextC2D(buf, font, 52, 126, 0.31f, C2D_Color32(255, 130, 145, 255), C2D_AlignLeft, "Save archive access error (swap blocked)");
+                } else if (st.selectedCtrSaveInfo.status == CtrSaveSwapStatus::RecoveryPending) {
+                    DrawTextC2D(buf, font, 52, 126, 0.31f, C2D_Color32(245, 188, 88, 255), C2D_AlignLeft, "Save recovery pending — resolve first");
                 }
                 DrawRoundedRect(52, 144, 114, 24, 10, ToC2D(accInk));
                 DrawTextC2D(buf, font, 109, 149, 0.35f, ToC2D(onAcc), C2D_AlignCenter, "Backup Save");
                 DrawRoundedRect(178, 144, 114, 24, 10, pillBg);
                 DrawTextC2D(buf, font, 235, 149, 0.35f, ToC2D(txt), C2D_AlignCenter, "Restore Save...");
-                u32 delCol = st.requestUninstallConfirm ? C2D_Color32(235, 48, 72, 245) : C2D_Color32(215, 72, 96, 215);
+                u32 delCol = C2D_Color32(215, 72, 96, 215);
                 DrawRoundedRect(52, 176, 240, 24, 10, delCol);
                 DrawTextC2D(buf, font, 172, 181, 0.35f, C2D_Color32(255, 255, 255, 255), C2D_AlignCenter,
-                    st.requestUninstallConfirm ? "Confirm Uninstall Title" : "Uninstall Title");
+                    "Uninstall Title");
             }
         }
     } else if (st.view == AppView::AuraInstaller) {
@@ -1790,6 +1808,54 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
         DrawRoundedRect(14, 202, 292, 28, 12, ToC2D(accInk));
         DrawTextC2D(buf, font, 160, 209, 0.36f, ToC2D(onAcc), C2D_AlignCenter, "Assign Quarantine to Selected (A)");
     }
+
+    // Modal confirmation overlays (topmost layer)
+    if (st.pendingUninstallConfirm.has_value()) {
+        const auto& u = *st.pendingUninstallConfirm;
+        C2D_DrawRectSolid(0, 0, 0.5f, 320, 240, C2D_Color32(8, 6, 16, 175));
+        DrawRoundedRect(20, 32, 280, 184, 14, cardBg);
+        DrawRoundedOutline(20, 32, 280, 184, 14, 1.5f, C2D_Color32(235, 64, 88, 245));
+        DrawTextC2D(buf, font, 160, 44, 0.44f, C2D_Color32(255, 120, 140, 255), C2D_AlignCenter, "Confirm Uninstall Title");
+        DrawTextC2D(buf, font, 32, 74, 0.38f, ToC2D(txt), C2D_AlignLeft, u.name.c_str());
+        std::string idLine = std::string(PlatformLabel(u.platform)) + " · " +
+            (!u.ndsPath.empty() ? u.ndsPath : aura::FormatTitleIdHex(u.titleId));
+        if (idLine.size() > 40) idLine.resize(40);
+        DrawTextC2D(buf, font, 32, 98, 0.32f, ToC2D(sub), C2D_AlignLeft, idLine.c_str());
+        DrawTextC2D(buf, font, 32, 124, 0.33f, ToC2D(sub), C2D_AlignLeft, "Removes installed title from system.");
+        DrawRoundedRect(34, 174, 120, 30, 12, C2D_Color32(225, 52, 76, 245));
+        DrawTextC2D(buf, font, 94, 182, 0.38f, C2D_Color32(255, 255, 255, 255), C2D_AlignCenter, "Uninstall (A)");
+        DrawRoundedRect(166, 174, 120, 30, 12, pillBg);
+        DrawTextC2D(buf, font, 226, 182, 0.38f, ToC2D(txt), C2D_AlignCenter, "Cancel (B)");
+    } else if (st.pendingSharedLaunchConsent.has_value()) {
+        const auto& c = *st.pendingSharedLaunchConsent;
+        C2D_DrawRectSolid(0, 0, 0.5f, 320, 240, C2D_Color32(8, 6, 16, 175));
+        DrawRoundedRect(16, 26, 288, 192, 14, cardBg);
+        DrawRoundedOutline(16, 26, 288, 192, 14, 1.5f, C2D_Color32(245, 168, 48, 240));
+        DrawTextC2D(buf, font, 160, 36, 0.44f, C2D_Color32(245, 188, 88, 255), C2D_AlignCenter, "Shared Save Notice");
+        DrawTextC2D(buf, font, 28, 62, 0.38f, ToC2D(txt), C2D_AlignLeft, c.target.name.c_str());
+        std::string ownerLine = "Save owner: " + c.ownerDisplay + " · Playing: " + controller.ActiveProfile().displayName;
+        if (ownerLine.size() > 44) ownerLine.resize(44);
+        DrawTextC2D(buf, font, 28, 84, 0.32f, ToC2D(accInk), C2D_AlignLeft, ownerLine.c_str());
+
+        std::string r1 = c.reason;
+        std::string r2;
+        if (r1.size() > 42) {
+            size_t cut = r1.rfind(' ', 42);
+            if (cut == std::string::npos || cut < 18) cut = 42;
+            r2 = r1.substr(cut);
+            while (!r2.empty() && r2.front() == ' ') r2.erase(r2.begin());
+            r1.resize(cut);
+            if (r2.size() > 42) r2.resize(42);
+        }
+        DrawTextC2D(buf, font, 28, 110, 0.31f, ToC2D(sub), C2D_AlignLeft, r1.c_str());
+        if (!r2.empty()) {
+            DrawTextC2D(buf, font, 28, 128, 0.31f, ToC2D(sub), C2D_AlignLeft, r2.c_str());
+        }
+        DrawRoundedRect(30, 178, 124, 30, 12, ToC2D(accInk));
+        DrawTextC2D(buf, font, 92, 186, 0.38f, ToC2D(onAcc), C2D_AlignCenter, "Launch (A)");
+        DrawRoundedRect(166, 178, 124, 30, 12, pillBg);
+        DrawTextC2D(buf, font, 228, 186, 0.38f, ToC2D(txt), C2D_AlignCenter, "Cancel (B)");
+    }
 }
 #endif
 
@@ -1869,9 +1935,10 @@ void AuraRenderer::RenderFrame(const AuraController& controller, const uint16_t*
 void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint16_t ty) {
     const auto& st = controller.State();
 
-    // Highest-priority modal: Slot-1 Cartridge Click-In Spotlight
+    // Highest-priority modals: route touch to topmost blocking modal and swallow background taps.
     if (st.cartSpotlight.has_value()) {
         if (ty >= 110 && ty <= 140 && tx >= 32 && tx <= 288) {
+            controller.State().sharedLaunchConsented = false;
             controller.State().pendingLaunch = *st.cartSpotlight;
             controller.State().cartSpotlight.reset();
             return;
@@ -1893,6 +1960,80 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
         if (ty >= 176 && ty <= 206) {
             controller.State().cartSpotlight.reset();
             return;
+        }
+        return;
+    }
+
+    if (st.pendingSharedLaunchConsent.has_value()) {
+        if (ty >= 174 && ty <= 212) {
+            if (tx >= 28 && tx <= 156) {
+                controller.State().sharedLaunchConsented = true;
+                controller.State().pendingLaunch = st.pendingSharedLaunchConsent->target;
+                controller.State().pendingSharedLaunchConsent.reset();
+                return;
+            }
+            if (tx >= 164 && tx <= 292) {
+                controller.State().pendingSharedLaunchConsent.reset();
+                controller.State().sharedLaunchConsented = false;
+                controller.ShowToast("Launch cancelled");
+                return;
+            }
+        }
+        return;
+    }
+
+    if (st.pendingRestoreConfirm.has_value()) {
+        if (ty >= 170 && ty <= 206) {
+            if (tx >= 56 && tx <= 160) {
+                controller.State().requestConfirmRestore = true;
+                return;
+            }
+            if (tx >= 168 && tx <= 272) {
+                controller.State().pendingRestoreConfirm.reset();
+                return;
+            }
+        }
+        return;
+    }
+
+    if (st.pendingUninstallConfirm.has_value()) {
+        if (ty >= 170 && ty <= 208) {
+            if (tx >= 32 && tx <= 156) {
+                controller.State().requestUninstallSelected = true;
+                return;
+            }
+            if (tx >= 164 && tx <= 288) {
+                controller.State().pendingUninstallConfirm.reset();
+                return;
+            }
+        }
+        return;
+    }
+
+    if (st.pendingPushConfirm.has_value()) {
+        if (ty >= 122 && ty <= 156 && tx >= 24 && tx <= 296) {
+            controller.State().receiverDeleteCiaAfterInstall = !controller.State().receiverDeleteCiaAfterInstall;
+            return;
+        }
+        if (ty >= 170 && ty <= 210) {
+            if (tx >= 24 && tx <= 154) { controller.State().requestApprovePush = true; return; }
+            if (tx >= 166 && tx <= 296) { controller.State().requestDeclinePush = true; return; }
+        }
+        return;
+    }
+
+    if (st.pendingQrConfirm.has_value()) {
+        if (ty >= 170 && ty <= 210) {
+            if (tx >= 24 && tx <= 154) {
+                controller.State().approvedQrDownload = controller.State().pendingQrConfirm;
+                controller.State().pendingQrConfirm.reset();
+                return;
+            }
+            if (tx >= 166 && tx <= 296) {
+                controller.State().pendingQrConfirm.reset();
+                controller.ShowToast("QR download cancelled");
+                return;
+            }
         }
         return;
     }
@@ -2033,12 +2174,14 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
                         controller.ShowToast(lockReason);
                         return;
                     }
-                    if (!controller.State().requestUninstallConfirm) {
-                        controller.State().requestUninstallConfirm = true;
-                        controller.ShowToast("Tap Confirm Uninstall to delete");
-                    } else {
-                        controller.State().requestUninstallConfirm = false;
-                        controller.State().requestUninstallSelected = true;
+                    if (const TitleEntry* cur = controller.SelectedTitle()) {
+                        AuraAppState::PendingUninstallTarget tgt;
+                        tgt.titleId = cur->titleId;
+                        tgt.mediaType = cur->mediaType;
+                        tgt.platform = cur->platform;
+                        tgt.name = cur->name;
+                        tgt.ndsPath = cur->ndsPath;
+                        controller.State().pendingUninstallConfirm = std::move(tgt);
                     }
                     return;
                 }
@@ -2068,12 +2211,14 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
                         controller.ShowToast(lockReason);
                         return;
                     }
-                    if (!controller.State().requestUninstallConfirm) {
-                        controller.State().requestUninstallConfirm = true;
-                        controller.ShowToast("Tap Confirm Uninstall to delete");
-                    } else {
-                        controller.State().requestUninstallConfirm = false;
-                        controller.State().requestUninstallSelected = true;
+                    if (const TitleEntry* cur = controller.SelectedTitle()) {
+                        AuraAppState::PendingUninstallTarget tgt;
+                        tgt.titleId = cur->titleId;
+                        tgt.mediaType = cur->mediaType;
+                        tgt.platform = cur->platform;
+                        tgt.name = cur->name;
+                        tgt.ndsPath = cur->ndsPath;
+                        controller.State().pendingUninstallConfirm = std::move(tgt);
                     }
                     return;
                 }
@@ -2099,12 +2244,14 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
                         controller.ShowToast(lockReason);
                         return;
                     }
-                    if (!controller.State().requestUninstallConfirm) {
-                        controller.State().requestUninstallConfirm = true;
-                        controller.ShowToast("Tap Confirm Uninstall to delete");
-                    } else {
-                        controller.State().requestUninstallConfirm = false;
-                        controller.State().requestUninstallSelected = true;
+                    if (const TitleEntry* cur = controller.SelectedTitle()) {
+                        AuraAppState::PendingUninstallTarget tgt;
+                        tgt.titleId = cur->titleId;
+                        tgt.mediaType = cur->mediaType;
+                        tgt.platform = cur->platform;
+                        tgt.name = cur->name;
+                        tgt.ndsPath = cur->ndsPath;
+                        controller.State().pendingUninstallConfirm = std::move(tgt);
                     }
                     return;
                 }

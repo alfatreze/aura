@@ -155,8 +155,12 @@ int main(int, char**) {
     }
 
     aura::ProfilesManifest bootProfiles;
-    bool hasProfilesFile = aura3ds::LoadProfilesManifest("sdmc:", bootProfiles);
-    if (!hasProfilesFile && !bootProfiles.profiles.empty()) {
+    const aura::ManifestLoadStatus profilesLoadStatus = aura3ds::LoadProfilesManifest("sdmc:", bootProfiles);
+    if (profilesLoadStatus == aura::ManifestLoadStatus::CorruptOrUnsupported) {
+        controller.State().profilesManifestCorrupt = true;
+        aura3ds::AuraLog(aura3ds::LogLevel::Error, "profiles.json is corrupt or unsupported — preserving file on SD");
+    }
+    if (profilesLoadStatus != aura::ManifestLoadStatus::Loaded && !bootProfiles.profiles.empty()) {
         bootProfiles.profiles[0].themeId = controller.State().settings.themeId;
         bootProfiles.profiles[0].backdropFxId = controller.State().settings.backdropFxId;
     }
@@ -232,6 +236,8 @@ int main(int, char**) {
         controller.State().quarantineProfileCursor = 0;
         controller.OpenView(aura3ds::AppView::QuarantinePicker);
         controller.ShowToast("Quarantined 3DS save found — choose owner", 180);
+    } else if (controller.State().profilesManifestCorrupt && !controller.State().swapRecoveryBlocked) {
+        controller.ShowToast("profiles.json corrupt — using Owner safely (file kept)", 220);
     } else if (!controller.State().swapRecoveryBlocked &&
                !swapRecoverNote.empty() &&
                controller.State().pendingRecoveryTitles.empty()) {
@@ -279,8 +285,12 @@ int main(int, char**) {
             irrstCstickRead(&cstick);
             tx = std::clamp(tx + static_cast<float>(cstick.dx) / 180.0f, -1.0f, 1.0f);
             ty = std::clamp(ty + static_cast<float>(cstick.dy) / 180.0f, -1.0f, 1.0f);
-            if (kDown & KEY_ZL) controller.CycleFilter();
-            if (kDown & KEY_ZR) controller.CycleMainLayout();
+            if (controller.State().view != aura3ds::AppView::QuarantinePicker &&
+                controller.State().view != aura3ds::AppView::ProfilePicker &&
+                !controller.State().HasBlockingModal()) {
+                if (kDown & KEY_ZL) controller.CycleFilter();
+                if (kDown & KEY_ZR) controller.CycleMainLayout();
+            }
         }
         controller.State().tiltX = tx;
         controller.State().tiltY = ty;
@@ -374,6 +384,72 @@ int main(int, char**) {
                     controller.GoBack();
                 }
             }
+        } else if (controller.State().HasBlockingModal()) {
+            // Topmost active modal swallows background directional/filter/theme/view keys.
+            auto& st = controller.State();
+            if (st.cartSpotlight.has_value()) {
+                if (kDown & KEY_A) {
+                    st.sharedLaunchConsented = false;
+                    st.pendingLaunch = *st.cartSpotlight;
+                    st.cartSpotlight.reset();
+                    audio.PlayFocusTick();
+                } else if (kDown & KEY_B) {
+                    st.cartSpotlight.reset();
+                } else if (kDown & KEY_Y) {
+                    controller.SetFilter(aura3ds::FilterMode::All);
+                    controller.SetSearchQuery("");
+                    for (size_t fi = 0; fi < st.filteredIndices.size(); ++fi) {
+                        if (st.library[st.filteredIndices[fi]].platform == aura3ds::PlatformKind::Slot1Cart) {
+                            controller.SelectFilteredIndex(fi);
+                            break;
+                        }
+                    }
+                    st.customBackupLabel = "cart1";
+                    st.requestCustomBackupLabel = true;
+                    st.cartSpotlight.reset();
+                }
+            } else if (st.pendingSharedLaunchConsent.has_value()) {
+                if (kDown & KEY_A) {
+                    st.sharedLaunchConsented = true;
+                    st.pendingLaunch = st.pendingSharedLaunchConsent->target;
+                    st.pendingSharedLaunchConsent.reset();
+                    audio.PlayFocusTick();
+                } else if (kDown & KEY_B) {
+                    st.pendingSharedLaunchConsent.reset();
+                    st.sharedLaunchConsented = false;
+                    controller.ShowToast("Launch cancelled");
+                }
+            } else if (st.pendingRestoreConfirm.has_value()) {
+                if (kDown & KEY_A) {
+                    st.requestConfirmRestore = true;
+                    audio.PlayFocusTick();
+                } else if (kDown & KEY_B) {
+                    st.pendingRestoreConfirm.reset();
+                    controller.ShowToast("Restore cancelled");
+                }
+            } else if (st.pendingUninstallConfirm.has_value()) {
+                if (kDown & KEY_A) {
+                    st.requestUninstallSelected = true;
+                    audio.PlayFocusTick();
+                } else if (kDown & KEY_B) {
+                    st.pendingUninstallConfirm.reset();
+                    controller.ShowToast("Uninstall cancelled");
+                }
+            } else if (st.pendingPushConfirm.has_value()) {
+                if (kDown & KEY_A) {
+                    st.requestApprovePush = true;
+                } else if (kDown & KEY_B) {
+                    st.requestDeclinePush = true;
+                }
+            } else if (st.pendingQrConfirm.has_value()) {
+                if (kDown & KEY_A) {
+                    st.approvedQrDownload = st.pendingQrConfirm;
+                    st.pendingQrConfirm.reset();
+                } else if (kDown & KEY_B) {
+                    st.pendingQrConfirm.reset();
+                    controller.ShowToast("QR download cancelled");
+                }
+            }
         } else {
         if (kDown & KEY_START) {
             if (controller.State().view == aura3ds::AppView::DisplayStudio) controller.GoBack();
@@ -400,19 +476,7 @@ int main(int, char**) {
             audio.PlayFocusTick();
         }
         if (kDown & KEY_Y) {
-            if (controller.State().cartSpotlight.has_value()) {
-                controller.SetFilter(aura3ds::FilterMode::All);
-                controller.SetSearchQuery("");
-                for (size_t fi = 0; fi < controller.State().filteredIndices.size(); ++fi) {
-                    if (controller.State().library[controller.State().filteredIndices[fi]].platform == aura3ds::PlatformKind::Slot1Cart) {
-                        controller.SelectFilteredIndex(fi);
-                        break;
-                    }
-                }
-                controller.State().customBackupLabel = "cart1";
-                controller.State().requestCustomBackupLabel = true;
-                controller.State().cartSpotlight.reset();
-            } else if (controller.State().view == aura3ds::AppView::GameDrawer) {
+            if (controller.State().view == aura3ds::AppView::GameDrawer) {
                 controller.GoBack();
                 audio.PlayDrawerWhoosh();
             } else {
@@ -439,29 +503,14 @@ int main(int, char**) {
             }
         }
         if (kDown & KEY_B) {
-            if (controller.State().cartSpotlight.has_value()) {
-                controller.State().cartSpotlight.reset();
-            } else if (controller.State().pendingPushConfirm.has_value()) {
-                controller.State().requestDeclinePush = true;
-            } else if (controller.State().pendingQrConfirm.has_value()) {
-                controller.State().pendingQrConfirm.reset();
-                controller.ShowToast("QR download cancelled");
-            } else if (controller.State().view == aura3ds::AppView::HomeGrid && (kHeld & KEY_L) && (kHeld & KEY_R)) {
+            if (controller.State().view == aura3ds::AppView::HomeGrid && (kHeld & KEY_L) && (kHeld & KEY_R)) {
                 controller.State().shouldExit = true;
             } else {
                 controller.GoBack();
             }
         }
         if (kDown & KEY_A) {
-            if (controller.State().cartSpotlight.has_value()) {
-                controller.State().pendingLaunch = *controller.State().cartSpotlight;
-                controller.State().cartSpotlight.reset();
-            } else if (controller.State().pendingPushConfirm.has_value()) {
-                controller.State().requestApprovePush = true;
-            } else if (controller.State().pendingQrConfirm.has_value()) {
-                controller.State().approvedQrDownload = controller.State().pendingQrConfirm;
-                controller.State().pendingQrConfirm.reset();
-            } else if (controller.State().view == aura3ds::AppView::GiftUnwrap) {
+            if (controller.State().view == aura3ds::AppView::GiftUnwrap) {
                 controller.TriggerGiftUnwrap();
                 audio.PlayGiftChime();
             } else {
@@ -702,7 +751,11 @@ int main(int, char**) {
         }
         if (controller.State().requestSaveProfiles) {
             controller.State().requestSaveProfiles = false;
-            aura3ds::SaveProfilesManifest("sdmc:", controller.State().profilesManifest);
+            if (controller.State().profilesManifestCorrupt) {
+                controller.ShowToast("profiles.json corrupt — refusing to overwrite");
+            } else {
+                aura3ds::SaveProfilesManifest("sdmc:", controller.State().profilesManifest);
+            }
         }
         if (controller.State().requestMuteToggle) {
             controller.State().requestMuteToggle = false;
@@ -798,6 +851,12 @@ int main(int, char**) {
                     controller.State().selectedCtrSaveInfo = info;
                     if (info.status == aura3ds::CtrSaveSwapStatus::CartOrSharedSave) {
                         controller.ShowToast("Cart / Shared Save — 3DS swap not supported");
+                    } else if (info.status == aura3ds::CtrSaveSwapStatus::UninitializedSave) {
+                        controller.ShowToast("Save not initialized — launch title once first");
+                    } else if (info.status == aura3ds::CtrSaveSwapStatus::AccessOrStorageError) {
+                        controller.ShowToast("Save archive access error — swap blocked");
+                    } else if (info.status == aura3ds::CtrSaveSwapStatus::RecoveryPending) {
+                        controller.ShowToast("Save recovery pending — resolve before swapping");
                     } else if (info.status != aura3ds::CtrSaveSwapStatus::Eligible) {
                         controller.ShowToast("3DS Swap Unsupported for this title");
                     } else if (info.ownerUid == controller.ActiveProfile().uid8) {
@@ -874,7 +933,8 @@ int main(int, char**) {
                     ? controller.State().customBackupLabel
                     : ("slot" + std::to_string(sel->saveSlot));
                 controller.State().customBackupLabel.clear();
-                if (aura3ds::BackupTitleSaveAndExtData(*sel, slotLabel, savedDir, err)) {
+                const auto& actProf = controller.ActiveProfile();
+                if (aura3ds::BackupTitleSaveAndExtData(*sel, slotLabel, savedDir, err, actProf.uid8, actProf.isOwner)) {
                     audio.PlayGiftChime();
                     controller.ShowToast("Save backed up!");
                 } else {
@@ -885,7 +945,8 @@ int main(int, char**) {
         if (controller.State().requestPrepareRestore) {
             controller.State().requestPrepareRestore = false;
             if (const auto* sel = controller.SelectedTitle()) {
-                auto prev = aura3ds::PrepareLatestRestorePreview(*sel);
+                const auto& actProf = controller.ActiveProfile();
+                auto prev = aura3ds::PrepareLatestRestorePreview(*sel, actProf.uid8, actProf.isOwner);
                 if (prev.valid) {
                     controller.State().pendingRestoreConfirm = std::move(prev);
                 } else {
@@ -898,9 +959,22 @@ int main(int, char**) {
             if (controller.State().pendingRestoreConfirm.has_value()) {
                 aura3ds::RestorePreview prev = *controller.State().pendingRestoreConfirm;
                 controller.State().pendingRestoreConfirm.reset();
-                if (const auto* sel = controller.SelectedTitle()) {
+                const aura3ds::TitleEntry* targetEntry = nullptr;
+                for (const auto& t : controller.State().library) {
+                    if (t.titleId == prev.targetTitleId &&
+                        t.mediaType == prev.targetMediaType &&
+                        t.platform == prev.targetPlatform &&
+                        t.ndsPath == prev.targetNdsPath) {
+                        targetEntry = &t;
+                        break;
+                    }
+                }
+                if (!targetEntry) {
+                    controller.ShowToast("Restore aborted: target title missing from library");
+                } else {
                     std::string safetyDir, err;
-                    if (aura3ds::RestoreTitleSaveWithSafetyBackup(*sel, prev, safetyDir, err)) {
+                    if (aura3ds::RestoreTitleSaveWithSafetyBackup(*targetEntry, prev, safetyDir, err)) {
+                        controller.State().requestRefreshCtrSaveInfo = true;
                         controller.ShowToast("Restored! Safety backup saved");
                     } else {
                         controller.ShowToast(err.empty() ? "Restore failed" : err);
@@ -922,20 +996,38 @@ int main(int, char**) {
         }
         if (controller.State().requestUninstallSelected) {
             controller.State().requestUninstallSelected = false;
-            if (const auto* sel = controller.SelectedTitle()) {
-                std::string err;
-                if (aura3ds::DeleteUserTitle(sel->titleId, sel->mediaType, err)) {
-                    ReloadLibraryAndIndex(controller);
-                    controller.OpenView(aura3ds::AppView::HomeGrid);
-                    controller.ShowToast("Title uninstalled");
+            if (controller.State().pendingUninstallConfirm.has_value()) {
+                const auto target = *controller.State().pendingUninstallConfirm;
+                controller.State().pendingUninstallConfirm.reset();
+                const aura3ds::TitleEntry* liveMatch = nullptr;
+                for (const auto& t : controller.State().library) {
+                    if (t.titleId == target.titleId &&
+                        t.mediaType == target.mediaType &&
+                        t.platform == target.platform &&
+                        t.ndsPath == target.ndsPath) {
+                        liveMatch = &t;
+                        break;
+                    }
+                }
+                if (!liveMatch) {
+                    controller.ShowToast("Uninstall aborted: target title missing from library");
                 } else {
-                    controller.ShowToast(err.empty() ? "Uninstall failed" : err);
+                    std::string err;
+                    if (aura3ds::DeleteUserTitle(liveMatch->titleId, liveMatch->mediaType, err)) {
+                        ReloadLibraryAndIndex(controller);
+                        controller.OpenView(aura3ds::AppView::HomeGrid);
+                        controller.ShowToast("Title uninstalled");
+                    } else {
+                        controller.ShowToast(err.empty() ? "Uninstall failed" : err);
+                    }
                 }
             }
         }
 
         // Launch check (only outside active worker CIA install)
         if (controller.State().pendingLaunch.has_value()) {
+            const bool sharedConsented = controller.State().sharedLaunchConsented;
+            controller.State().sharedLaunchConsented = false;
             if (installWorker.IsRunning()) {
                 controller.State().pendingLaunch.reset();
                 controller.ShowToast("Wait for background CIA install to finish");
@@ -964,22 +1056,39 @@ int main(int, char**) {
                 if (!blockedLaunchByRecovery) {
                     aura::SwapResult swapRes;
                     bool blockedByQuarantine = false;
+                    bool needsSharedConsent = false;
+                    std::string sharedOwnerDisplay;
+                    std::string sharedReason;
                     std::string swapErr;
                     if (!aura3ds::PrepareCtr3dsSaveBeforeLaunch(
-                            "sdmc:", target, controller.State().profilesManifest, swapRes, blockedByQuarantine, swapErr)) {
-                        if (swapRes.outcome == aura::SwapOutcome::BlockedByRecovery) {
-                            controller.State().swapRecoveryBlocked = true;
-                            controller.State().swapRecoveryError = swapErr.empty()
-                                ? "3DS save swap recovery blocked — evidence preserved"
-                                : swapErr;
-                        }
-                        if (blockedByQuarantine) {
-                            controller.State().quarantinedSaves = aura3ds::ScanQuarantinedSaves("sdmc:");
-                            controller.State().quarantineProfileCursor = 0;
-                            controller.OpenView(aura3ds::AppView::QuarantinePicker);
-                            controller.ShowToast("Quarantined save — choose owner before launch");
+                            "sdmc:",
+                            target,
+                            controller.State().profilesManifest,
+                            sharedConsented,
+                            swapRes,
+                            blockedByQuarantine,
+                            needsSharedConsent,
+                            sharedOwnerDisplay,
+                            sharedReason,
+                            swapErr)) {
+                        if (needsSharedConsent) {
+                            controller.State().pendingSharedLaunchConsent =
+                                aura3ds::PendingSharedLaunchConsent{target, sharedOwnerDisplay, sharedReason};
                         } else {
-                            controller.ShowToast(swapErr.empty() ? "3DS save swap failed" : swapErr);
+                            if (swapRes.outcome == aura::SwapOutcome::BlockedByRecovery) {
+                                controller.State().swapRecoveryBlocked = true;
+                                controller.State().swapRecoveryError = swapErr.empty()
+                                    ? "3DS save swap recovery blocked — evidence preserved"
+                                    : swapErr;
+                            }
+                            if (blockedByQuarantine) {
+                                controller.State().quarantinedSaves = aura3ds::ScanQuarantinedSaves("sdmc:");
+                                controller.State().quarantineProfileCursor = 0;
+                                controller.OpenView(aura3ds::AppView::QuarantinePicker);
+                                controller.ShowToast("Quarantined save — choose owner before launch");
+                            } else {
+                                controller.ShowToast(swapErr.empty() ? "3DS save swap failed" : swapErr);
+                            }
                         }
                     } else {
                         if (isCtrSdTitle) {
@@ -990,6 +1099,7 @@ int main(int, char**) {
                         if (aura3ds::PrepareLaunchTitle(target, controller.ActiveProfile(), err)) {
                             controller.State().shouldExit = true;
                         } else {
+                            aura::ClearAuraCtrLaunchSession("sdmc:");
                             controller.ShowToast(err.empty() ? "Unable to launch title" : err);
                         }
                     }
@@ -1005,7 +1115,9 @@ int main(int, char**) {
     qrScanner.Stop();
     pushServer.Stop();
     aura3ds::SaveAuraSettings(controller.State().settings);
-    aura3ds::SaveProfilesManifest("sdmc:", controller.State().profilesManifest);
+    if (!controller.State().profilesManifestCorrupt) {
+        aura3ds::SaveProfilesManifest("sdmc:", controller.State().profilesManifest);
+    }
     aura3ds::SaveProfileFavorites(
         "sdmc:",
         controller.ActiveProfile().uid8,

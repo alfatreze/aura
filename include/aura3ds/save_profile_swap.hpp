@@ -20,9 +20,20 @@ struct QuarantinedSaveEntry {
 
 enum class CtrSaveSwapStatus : uint8_t {
     NotApplicable = 0,
-    CartOrSharedSave,
-    DuplicateUnsupported,
     Eligible,
+    CartOrSharedSave,
+    UninitializedSave,
+    DuplicateUnsupported,
+    AccessOrStorageError,
+    RecoveryPending,
+};
+
+enum class CtrArchiveProbeResult : uint8_t {
+    Eligible = 0,
+    IneligibleTitle,
+    UninitializedSave,
+    DuplicateUnsupported,
+    AccessOrStorageError,
 };
 
 struct SelectedCtrSaveInfo {
@@ -37,6 +48,8 @@ struct SelectedCtrSaveInfo {
 /// @brief 3DS hardware implementation of ISaveSwapHost operating on ARCHIVE_USER_SAVEDATA (SD digital titles only).
 class Ctr3dsSaveSwapHost final : public aura::ISaveSwapHost {
 public:
+    CtrArchiveProbeResult ProbeTitleEligibility(
+        uint64_t titleId, uint8_t mediaType, bool& outDuplicateData, std::string& outError);
     bool CheckTitleEligibleAndDuplicateData(
         uint64_t titleId, uint8_t mediaType, bool& outDuplicateData, std::string& outError) override;
     bool ExportLiveSaveFiles(
@@ -74,6 +87,15 @@ aura::SwapResult SwapTitleSaveProfileOn3ds(
 /// @brief Scans /_aura/profiles/.quarantine for HOME-Menu-modified saves awaiting owner assignment.
 std::vector<QuarantinedSaveEntry> ScanQuarantinedSaves(const std::string& sdRoot);
 
+/// @brief Explicitly assigns a quarantined save folder to the chosen profile with optional live host verification.
+bool ResolveQuarantinedSaveOn3ds(
+    const std::string& sdRoot,
+    aura::ISaveSwapHost* hostOrNull,
+    const std::string& quarantineDir,
+    uint64_t titleId,
+    const std::string& assignedUid,
+    std::string& outError);
+
 /// @brief Explicitly assigns a quarantined save folder to the chosen profile without silent overwrite.
 bool ResolveQuarantinedSaveOn3ds(
     const std::string& sdRoot,
@@ -89,7 +111,22 @@ SelectedCtrSaveInfo QuerySelectedCtrSaveInfo(
     const TitleEntry& entry,
     const aura::ProfilesManifest& manifest);
 
-/// @brief Pre-flight check & automatic save swap right before launching an SD 3DS title.
+/// @brief Pre-flight check, shared-save consent gating & automatic save swap right before launching a title.
+bool PrepareCtr3dsSaveBeforeLaunch(
+    const std::string& sdRoot,
+    aura::ISaveSwapHost& host,
+    const TitleEntry& entry,
+    const aura::ProfilesManifest& manifest,
+    const std::string& timestamp,
+    bool sharedLaunchConsented,
+    aura::SwapResult& outSwapResult,
+    bool& outBlockedByQuarantine,
+    bool& outNeedsSharedConsent,
+    std::string& outSharedOwnerDisplay,
+    std::string& outSharedReason,
+    std::string& outError);
+
+/// @brief Backwards-compatible pre-flight wrapper (sharedLaunchConsented=false).
 bool PrepareCtr3dsSaveBeforeLaunch(
     const std::string& sdRoot,
     aura::ISaveSwapHost& host,
@@ -115,6 +152,18 @@ SelectedCtrSaveInfo QuerySelectedCtrSaveInfo(
     const std::string& sdRoot,
     const TitleEntry& entry,
     const aura::ProfilesManifest& manifest);
+
+bool PrepareCtr3dsSaveBeforeLaunch(
+    const std::string& sdRoot,
+    const TitleEntry& entry,
+    const aura::ProfilesManifest& manifest,
+    bool sharedLaunchConsented,
+    aura::SwapResult& outSwapResult,
+    bool& outBlockedByQuarantine,
+    bool& outNeedsSharedConsent,
+    std::string& outSharedOwnerDisplay,
+    std::string& outSharedReason,
+    std::string& outError);
 
 bool PrepareCtr3dsSaveBeforeLaunch(
     const std::string& sdRoot,

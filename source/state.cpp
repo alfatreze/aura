@@ -425,9 +425,42 @@ void AuraController::InitDefaultDemoLibrary() {
 }
 
 void AuraController::SetLibrary(std::vector<TitleEntry> entries) {
+    bool hasPrev = false;
+    uint64_t prevTitleId = 0;
+    uint8_t prevMediaType = 0;
+    std::string prevNdsPath;
+    std::string prevName;
+    if (const auto* cur = SelectedTitle()) {
+        hasPrev = true;
+        prevTitleId = cur->titleId;
+        prevMediaType = cur->mediaType;
+        prevNdsPath = cur->ndsPath;
+        prevName = cur->name;
+    }
+
+    _state.pendingRestoreConfirm.reset();
+    _state.pendingUninstallConfirm.reset();
+    _state.filteredIndices.clear();
+    _state.selectedFilteredIdx = 0;
     _state.library = std::move(entries);
     _state.storage.installedCount = static_cast<uint32_t>(_state.library.size());
     RebuildFilter();
+
+    if (hasPrev) {
+        for (size_t j = 0; j < _state.filteredIndices.size(); ++j) {
+            const size_t libIdx = _state.filteredIndices[j];
+            if (libIdx >= _state.library.size()) continue;
+            const auto& cand = _state.library[libIdx];
+            if (cand.titleId == prevTitleId &&
+                cand.mediaType == prevMediaType &&
+                cand.ndsPath == prevNdsPath &&
+                cand.name == prevName) {
+                _state.selectedFilteredIdx = j;
+                SyncScrollerBounds();
+                break;
+            }
+        }
+    }
 }
 
 void AuraController::SetCiaFiles(std::vector<CiaFileEntry> files) {
@@ -438,10 +471,16 @@ void AuraController::SetCiaFiles(std::vector<CiaFileEntry> files) {
 }
 
 void AuraController::RebuildFilter() {
+    bool hasPrev = false;
     uint64_t prevId = 0;
+    uint8_t prevMediaType = 0;
+    std::string prevNdsPath;
     std::string prevName;
     if (const auto* cur = SelectedTitle()) {
+        hasPrev = true;
         prevId = cur->titleId;
+        prevMediaType = cur->mediaType;
+        prevNdsPath = cur->ndsPath;
         prevName = cur->name;
     }
 
@@ -497,10 +536,13 @@ void AuraController::RebuildFilter() {
     }
 
     _state.selectedFilteredIdx = 0;
-    if (!prevName.empty()) {
+    if (hasPrev) {
         for (size_t j = 0; j < _state.filteredIndices.size(); ++j) {
             const auto& cand = _state.library[_state.filteredIndices[j]];
-            if (cand.titleId == prevId && cand.name == prevName) {
+            if (cand.titleId == prevId &&
+                cand.mediaType == prevMediaType &&
+                cand.ndsPath == prevNdsPath &&
+                cand.name == prevName) {
                 _state.selectedFilteredIdx = j;
                 break;
             }
@@ -511,20 +553,30 @@ void AuraController::RebuildFilter() {
 }
 
 const TitleEntry* AuraController::SelectedTitle() const {
-    if (_state.filteredIndices.empty() || _state.selectedFilteredIdx >= _state.filteredIndices.size()) {
+    if (_state.selectedFilteredIdx >= _state.filteredIndices.size()) {
         return nullptr;
     }
-    return &_state.library[_state.filteredIndices[_state.selectedFilteredIdx]];
+    const size_t libIdx = _state.filteredIndices[_state.selectedFilteredIdx];
+    if (libIdx >= _state.library.size()) {
+        return nullptr;
+    }
+    return &_state.library[libIdx];
 }
 
 TitleEntry* AuraController::SelectedTitleMutable() {
-    if (_state.filteredIndices.empty() || _state.selectedFilteredIdx >= _state.filteredIndices.size()) {
+    if (_state.selectedFilteredIdx >= _state.filteredIndices.size()) {
         return nullptr;
     }
-    return &_state.library[_state.filteredIndices[_state.selectedFilteredIdx]];
+    const size_t libIdx = _state.filteredIndices[_state.selectedFilteredIdx];
+    if (libIdx >= _state.library.size()) {
+        return nullptr;
+    }
+    return &_state.library[libIdx];
 }
 
 void AuraController::SetFilter(FilterMode mode) {
+    _state.pendingRestoreConfirm.reset();
+    _state.pendingUninstallConfirm.reset();
     _state.filter = mode;
     RebuildFilter();
 }
@@ -554,6 +606,8 @@ void AuraController::SyncScrollerBounds() {
 }
 
 void AuraController::MoveSelection(int delta) {
+    _state.pendingRestoreConfirm.reset();
+    _state.pendingUninstallConfirm.reset();
     if (_state.filteredIndices.empty()) return;
     int n = static_cast<int>(_state.filteredIndices.size());
     int next = (static_cast<int>(_state.selectedFilteredIdx) + delta) % n;
@@ -579,6 +633,8 @@ void AuraController::MoveSelection(int delta) {
 }
 
 void AuraController::SelectFilteredIndex(size_t idx) {
+    _state.pendingRestoreConfirm.reset();
+    _state.pendingUninstallConfirm.reset();
     if (idx < _state.filteredIndices.size()) {
         _state.selectedFilteredIdx = idx;
         if (_state.view == AppView::GameDrawer) {
@@ -600,7 +656,7 @@ void AuraController::OpenView(AppView v) {
     }
     _state.view = v;
     _state.drawerDetailsOpen = false;
-    _state.requestUninstallConfirm = false;
+    _state.pendingUninstallConfirm.reset();
     _state.pendingRestoreConfirm.reset();
     if (v == AppView::GameDrawer) {
         _state.requestRefreshCtrSaveInfo = true;
@@ -632,16 +688,27 @@ void AuraController::GoBack() {
         CancelPinPrompt();
         return;
     }
-    if (_state.view == AppView::GameDrawer && _state.pendingRestoreConfirm.has_value()) {
+    if (_state.pendingSharedLaunchConsent.has_value()) {
+        _state.pendingSharedLaunchConsent.reset();
+        _state.sharedLaunchConsented = false;
+        return;
+    }
+    if (_state.pendingRestoreConfirm.has_value()) {
         _state.pendingRestoreConfirm.reset();
+        return;
+    }
+    if (_state.pendingUninstallConfirm.has_value()) {
+        _state.pendingUninstallConfirm.reset();
         return;
     }
     if (_state.view == AppView::GameDrawer && _state.drawerDetailsOpen) {
         _state.drawerDetailsOpen = false;
-        _state.requestUninstallConfirm = false;
+        _state.pendingUninstallConfirm.reset();
         _state.pendingRestoreConfirm.reset();
         return;
     }
+    _state.pendingUninstallConfirm.reset();
+    _state.pendingRestoreConfirm.reset();
     if (_state.view != AppView::HomeGrid && _state.view != AppView::CoverFlow && _state.view != AppView::BannerList) {
         _state.view = _state.returnView;
     } else if (_state.filter != FilterMode::All) {
@@ -766,6 +833,8 @@ std::string AuraController::SelectedShelfLabel() const {
 }
 
 void AuraController::SetSearchQuery(const std::string& query) {
+    _state.pendingRestoreConfirm.reset();
+    _state.pendingUninstallConfirm.reset();
     _state.searchQuery = query;
     RebuildFilter();
     if (_state.searchQuery.empty()) {
@@ -1125,6 +1194,7 @@ const TitleEntry* AuraController::SurpriseMe(uint32_t seedOverride) {
 }
 
 bool AuraController::RequestLaunchSelected() {
+    if (_state.HasBlockingModal()) return false;
     TitleEntry* t = SelectedTitleMutable();
     if (!t) return false;
     if (t->giftWrapped && _state.view != AppView::GiftUnwrap) {
@@ -1133,6 +1203,7 @@ bool AuraController::RequestLaunchSelected() {
         return false;
     }
     t->playCount += 1;
+    _state.sharedLaunchConsented = false;
     _state.pendingLaunch = *t;
     ShowToast("Launching " + t->name + "...");
     return true;
