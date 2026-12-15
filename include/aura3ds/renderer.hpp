@@ -1,5 +1,6 @@
 #pragma once
 
+#include "aura3ds/icon_cache.hpp"
 #include "aura3ds/state.hpp"
 
 #include <cstdint>
@@ -27,6 +28,7 @@ private:
     void* _botTarget = nullptr;
     void* _textBuf = nullptr;
     void* _sysFont = nullptr;
+    GpuIconCache _iconCache;
 #endif
 };
 

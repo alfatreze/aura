@@ -6,6 +6,7 @@
 #include "aura/theme.hpp"
 #include "aura3ds/types.hpp"
 
+#include <array>
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -30,7 +31,13 @@ struct AuraAppState {
     InstallerTab installerTab = InstallerTab::SdCia;
     LibraryTab libraryTab = LibraryTab::Titles;
     StudioTab studioTab = StudioTab::Themes;
+    size_t studioThemePage = 0;
     bool showTechIds = false;
+
+    // 8-page Dot-Grid Game Notes state
+    std::array<std::vector<NoteStroke>, 8> notePages{};
+    uint8_t activeNotePage = 0;
+    uint8_t activePenColor = 0;
 
     std::vector<CiaFileEntry> ciaFiles;
     size_t selectedCiaIdx = 0;
@@ -98,9 +105,21 @@ public:
     void TriggerGiftUnwrap();
     void SelectThemeByIndex(size_t idx);
     void CycleTheme();
+    void StepStudioThemePage(int delta);
     void ToggleDarkMode();
     void StepDepth3D(int deltaPct);
     const TitleEntry* SurpriseMe(uint32_t seedOverride = 0);
+
+    // Game Notes & Activity Log
+    void BeginNoteStroke(int16_t x, int16_t y);
+    void AppendNotePoint(int16_t x, int16_t y);
+    void UndoNoteStroke();
+    void ClearNotePage();
+    void SetNotePage(uint8_t page);
+    void SetPenColor(uint8_t colorIdx);
+    std::vector<size_t> GetRankedTitles() const;
+    bool SaveNotesToSd() const;
+    void LoadNotesFromSd();
 
     bool RequestLaunchSelected();
     void RequestInstallSelectedCia(bool deleteAfter);

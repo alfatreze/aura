@@ -1,3 +1,4 @@
+#include "aura3ds/icon_cache.hpp"
 #include "aura3ds/push_protocol.hpp"
 #include "aura3ds/qr_scanner.hpp"
 #include "aura3ds/state.hpp"
@@ -179,6 +180,56 @@ void TestPushProtocolAndQrUrlParsing() {
     ++gPassed;
 }
 
+void TestSmdhColorNotesActivityAndThemePagination() {
+    using namespace aura3ds;
+    // 1. Dominant RGB565 SMDH accent extraction (skips dark background, keeps vibrant cyan/magenta)
+    std::vector<uint16_t> smdhPixels(48 * 48, 0x0841); // nearly black background
+    // Bright teal-cyan RGB565: R=2 (0x0800), G=58 (0x0740), B=29 (0x001D) => 0x175D
+    for (int i = 0; i < 600; ++i) {
+        smdhPixels[i] = 0x175D;
+    }
+    aura::Rgb8 accent = ExtractDominantAccentFromRgb565(smdhPixels.data(), smdhPixels.size());
+    CHECK(accent.g > 200 && accent.b > 200 && accent.r < 64);
+
+    // 2. Display Studio 10-theme pagination (4 per page across 10 canonical themes -> 3 pages: 0, 1, 2)
+    AuraController ctrl;
+    ctrl.InitDefaultDemoLibrary();
+    CHECK(ctrl.State().studioThemePage == 0);
+    ctrl.StepStudioThemePage(1);
+    CHECK(ctrl.State().studioThemePage == 1);
+    ctrl.StepStudioThemePage(1);
+    CHECK(ctrl.State().studioThemePage == 2);
+    ctrl.StepStudioThemePage(1); // wraps cleanly back to 0
+    CHECK(ctrl.State().studioThemePage == 0);
+    ctrl.StepStudioThemePage(-1); // wraps cleanly to last page 2
+    CHECK(ctrl.State().studioThemePage == 2);
+
+    // 3. Activity Log ranking sorts highest playMinutes first
+    auto ranked = ctrl.GetRankedTitles();
+    CHECK(!ranked.empty());
+    for (size_t i = 1; i < ranked.size(); ++i) {
+        CHECK(ctrl.State().library[ranked[i - 1]].playMinutes >= ctrl.State().library[ranked[i]].playMinutes);
+    }
+
+    // 4. Dot-Grid Game Notes stroke capture, undo, page switch, clear
+    ctrl.SetNotePage(2);
+    ctrl.SetPenColor(3);
+    ctrl.BeginNoteStroke(40, 80);
+    ctrl.AppendNotePoint(60, 95);
+    ctrl.AppendNotePoint(110, 120);
+    CHECK(ctrl.State().notePages[2].size() == 1);
+    CHECK(ctrl.State().notePages[2][0].pts.size() == 3);
+    CHECK(ctrl.State().notePages[2][0].colorIdx == 3);
+    ctrl.BeginNoteStroke(140, 130);
+    ctrl.AppendNotePoint(170, 150);
+    CHECK(ctrl.State().notePages[2].size() == 2);
+    ctrl.UndoNoteStroke();
+    CHECK(ctrl.State().notePages[2].size() == 1);
+    ctrl.ClearNotePage();
+    CHECK(ctrl.State().notePages[2].empty());
+    ++gPassed;
+}
+
 }  // namespace
 
 int main() {
@@ -187,6 +238,7 @@ int main() {
     TestGiftUnwrapThemesAnd3DDepth();
     TestInstallerQueueSelection();
     TestPushProtocolAndQrUrlParsing();
+    TestSmdhColorNotesActivityAndThemePagination();
 
     std::printf("=== Aura 3DS Host Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;

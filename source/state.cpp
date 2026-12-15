@@ -3,23 +3,24 @@
 #include <algorithm>
 #include <cstdio>
 #include <sstream>
+#include <sys/stat.h>
 
 namespace aura3ds {
 
 void AuraController::InitDefaultDemoLibrary() {
     std::vector<TitleEntry> demo = {
-        {0x00040000000EC300ULL, 1, "A Link Between Worlds", "Nintendo · 3DS", "", "CTR-P-BZLE", PlatformKind::Ctr3ds, 684ULL * 1024 * 1024, 31, 1450, 1, true,  true,  false, aura::Rgb8(255, 197, 107)},
-        {0x0004000000086300ULL, 1, "Animal Crossing: NL",   "Nintendo · 3DS", "", "CTR-P-EGDE", PlatformKind::Ctr3ds, 812ULL * 1024 * 1024, 94, 4120, 1, true,  false, false, aura::Rgb8(110, 227, 174)},
-        {0x0004000000030800ULL, 1, "Mario Kart 7",          "Nintendo · 3DS", "", "CTR-P-AMKE", PlatformKind::Ctr3ds, 640ULL * 1024 * 1024, 27, 1145, 1, false, true,  false, aura::Rgb8(255, 123, 142)},
-        {0x00040000000A0500ULL, 1, "Fire Emblem Awakening", "Intelligent Sys · 3DS", "", "CTR-P-AFEE", PlatformKind::Ctr3ds, 1140ULL * 1024 * 1024, 22, 2475, 2, true, true, false, aura::Rgb8(108, 184, 255)},
-        {0ULL, 1, "Electroplankton", "Nintendo · nds-bootstrap", "/roms/nds/Electroplankton.nds", "NTR-AENE", PlatformKind::NdsSd, 16ULL * 1024 * 1024, 18, 390, 1, false, true, false, aura::Rgb8(99, 220, 232)},
-        {0ULL, 1, "Chrono Trigger DS", "Square Enix · nds-bootstrap", "/roms/nds/Chrono Trigger.nds", "NTR-YQUE", PlatformKind::NdsSd, 128ULL * 1024 * 1024, 11, 860, 1, false, false, false, aura::Rgb8(255, 142, 184)},
-        {0x000400000F701200ULL, 1, "The Minish Cap",        "Capcom · GBA VC", "", "CTR-P-AGBE", PlatformKind::VirtualConsole, 16ULL * 1024 * 1024, 8, 585, 1, false, false, false, aura::Rgb8(155, 229, 100)},
-        {0x00040000001BFB00ULL, 1, "Metroid: Samus Returns","MercurySteam · 3DS", "", "CTR-P-A9AE", PlatformKind::Ctr3ds, 710ULL * 1024 * 1024, 0, 0, 1, false, false, true, aura::Rgb8(255, 165, 99)},
-        {0x0004000000030100ULL, 1, "Kid Icarus: Uprising",  "Project Sora · 3DS", "", "CTR-P-AKDE", PlatformKind::Ctr3ds, 1580ULL * 1024 * 1024, 15, 770, 1, false, false, false, aura::Rgb8(184, 146, 255)},
-        {0x000400000018A400ULL, 1, "Rhythm Heaven Megamix", "Nintendo · 3DS", "", "CTR-P-BRHE", PlatformKind::Ctr3ds, 390ULL * 1024 * 1024, 14, 490, 1, true, false, false, aura::Rgb8(255, 158, 138)},
-        {0ULL, 2, "Lumen Multi-Switcher", "Slot-1 Flashcart", "/LUMEN_SWITCHER.nds", "SLOT-LUMN", PlatformKind::Slot1Cart, 224ULL * 1024, 9, 95, 1, false, false, false, aura::Rgb8(184, 146, 255)},
-        {0x000400000EC10000ULL, 1, "Checkpoint Saves",      "Homebrew · 3DS", "", "CTR-P-CHKP", PlatformKind::Homebrew, 4ULL * 1024 * 1024, 6, 40, 1, false, false, false, aura::Rgb8(124, 227, 216)},
+        {0x00040000000EC300ULL, 1, "A Link Between Worlds", "Nintendo · 3DS", "", "CTR-P-BZLE", PlatformKind::Ctr3ds, 684ULL * 1024 * 1024, 31, 1450, 1, true,  true,  false, aura::Rgb8(255, 197, 107), {}},
+        {0x0004000000086300ULL, 1, "Animal Crossing: NL",   "Nintendo · 3DS", "", "CTR-P-EGDE", PlatformKind::Ctr3ds, 812ULL * 1024 * 1024, 94, 4120, 1, true,  false, false, aura::Rgb8(110, 227, 174), {}},
+        {0x0004000000030800ULL, 1, "Mario Kart 7",          "Nintendo · 3DS", "", "CTR-P-AMKE", PlatformKind::Ctr3ds, 640ULL * 1024 * 1024, 27, 1145, 1, false, true,  false, aura::Rgb8(255, 123, 142), {}},
+        {0x00040000000A0500ULL, 1, "Fire Emblem Awakening", "Intelligent Sys · 3DS", "", "CTR-P-AFEE", PlatformKind::Ctr3ds, 1140ULL * 1024 * 1024, 22, 2475, 2, true, true, false, aura::Rgb8(108, 184, 255), {}},
+        {0ULL, 1, "Electroplankton", "Nintendo · nds-bootstrap", "/roms/nds/Electroplankton.nds", "NTR-AENE", PlatformKind::NdsSd, 16ULL * 1024 * 1024, 18, 390, 1, false, true, false, aura::Rgb8(99, 220, 232), {}},
+        {0ULL, 1, "Chrono Trigger DS", "Square Enix · nds-bootstrap", "/roms/nds/Chrono Trigger.nds", "NTR-YQUE", PlatformKind::NdsSd, 128ULL * 1024 * 1024, 11, 860, 1, false, false, false, aura::Rgb8(255, 142, 184), {}},
+        {0x000400000F701200ULL, 1, "The Minish Cap",        "Capcom · GBA VC", "", "CTR-P-AGBE", PlatformKind::VirtualConsole, 16ULL * 1024 * 1024, 8, 585, 1, false, false, false, aura::Rgb8(155, 229, 100), {}},
+        {0x00040000001BFB00ULL, 1, "Metroid: Samus Returns","MercurySteam · 3DS", "", "CTR-P-A9AE", PlatformKind::Ctr3ds, 710ULL * 1024 * 1024, 0, 0, 1, false, false, true, aura::Rgb8(255, 165, 99), {}},
+        {0x0004000000030100ULL, 1, "Kid Icarus: Uprising",  "Project Sora · 3DS", "", "CTR-P-AKDE", PlatformKind::Ctr3ds, 1580ULL * 1024 * 1024, 15, 770, 1, false, false, false, aura::Rgb8(184, 146, 255), {}},
+        {0x000400000018A400ULL, 1, "Rhythm Heaven Megamix", "Nintendo · 3DS", "", "CTR-P-BRHE", PlatformKind::Ctr3ds, 390ULL * 1024 * 1024, 14, 490, 1, true, false, false, aura::Rgb8(255, 158, 138), {}},
+        {0ULL, 2, "Lumen Multi-Switcher", "Slot-1 Flashcart", "/LUMEN_SWITCHER.nds", "SLOT-LUMN", PlatformKind::Slot1Cart, 224ULL * 1024, 9, 95, 1, false, false, false, aura::Rgb8(184, 146, 255), {}},
+        {0x000400000EC10000ULL, 1, "Checkpoint Saves",      "Homebrew · 3DS", "", "CTR-P-CHKP", PlatformKind::Homebrew, 4ULL * 1024 * 1024, 6, 40, 1, false, false, false, aura::Rgb8(124, 227, 216), {}},
     };
     SetLibrary(std::move(demo));
 
@@ -274,6 +275,122 @@ void AuraController::CycleTheme() {
         }
     }
     SelectThemeByIndex((cur + 1) % themes.size());
+}
+
+void AuraController::StepStudioThemePage(int delta) {
+    size_t total = aura::CanonicalThemes().size();
+    size_t maxPage = (total + 3) / 4;
+    if (maxPage == 0) return;
+    int next = (static_cast<int>(_state.studioThemePage) + delta) % static_cast<int>(maxPage);
+    if (next < 0) next += static_cast<int>(maxPage);
+    _state.studioThemePage = static_cast<size_t>(next);
+}
+
+void AuraController::BeginNoteStroke(int16_t x, int16_t y) {
+    if (_state.activeNotePage >= _state.notePages.size()) return;
+    NoteStroke s;
+    s.colorIdx = _state.activePenColor;
+    s.pts.emplace_back(x, y);
+    _state.notePages[_state.activeNotePage].push_back(std::move(s));
+}
+
+void AuraController::AppendNotePoint(int16_t x, int16_t y) {
+    if (_state.activeNotePage >= _state.notePages.size()) return;
+    auto& page = _state.notePages[_state.activeNotePage];
+    if (page.empty()) {
+        BeginNoteStroke(x, y);
+        return;
+    }
+    auto& pts = page.back().pts;
+    if (pts.empty() || pts.back().first != x || pts.back().second != y) {
+        if (pts.size() < 512) pts.emplace_back(x, y);
+    }
+}
+
+void AuraController::UndoNoteStroke() {
+    if (_state.activeNotePage >= _state.notePages.size()) return;
+    auto& page = _state.notePages[_state.activeNotePage];
+    if (!page.empty()) {
+        page.pop_back();
+        ShowToast("Undid stroke");
+    }
+}
+
+void AuraController::ClearNotePage() {
+    if (_state.activeNotePage >= _state.notePages.size()) return;
+    _state.notePages[_state.activeNotePage].clear();
+    ShowToast("Cleared page " + std::to_string(_state.activeNotePage + 1));
+}
+
+void AuraController::SetNotePage(uint8_t page) {
+    if (page < _state.notePages.size()) {
+        _state.activeNotePage = page;
+    }
+}
+
+void AuraController::SetPenColor(uint8_t colorIdx) {
+    _state.activePenColor = static_cast<uint8_t>(colorIdx % 5);
+}
+
+std::vector<size_t> AuraController::GetRankedTitles() const {
+    std::vector<size_t> indices(_state.library.size());
+    for (size_t i = 0; i < _state.library.size(); ++i) indices[i] = i;
+    std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
+        const auto& ta = _state.library[a];
+        const auto& tb = _state.library[b];
+        if (ta.playMinutes != tb.playMinutes) return ta.playMinutes > tb.playMinutes;
+        return ta.playCount > tb.playCount;
+    });
+    return indices;
+}
+
+bool AuraController::SaveNotesToSd() const {
+#ifdef __3DS__
+    mkdir("sdmc:/_aura", 0777);
+    mkdir("sdmc:/_aura/notes", 0777);
+    FILE* f = std::fopen("sdmc:/_aura/notes/notes.txt", "wb");
+    if (!f) return false;
+    for (size_t p = 0; p < _state.notePages.size(); ++p) {
+        for (const auto& st : _state.notePages[p]) {
+            if (st.pts.empty()) continue;
+            std::fprintf(f, "%zu %u", p, static_cast<unsigned>(st.colorIdx));
+            for (const auto& pt : st.pts) {
+                std::fprintf(f, " %d,%d", pt.first, pt.second);
+            }
+            std::fprintf(f, "\n");
+        }
+    }
+    std::fclose(f);
+    return true;
+#else
+    return false;
+#endif
+}
+
+void AuraController::LoadNotesFromSd() {
+#ifdef __3DS__
+    FILE* f = std::fopen("sdmc:/_aura/notes/notes.txt", "rb");
+    if (!f) return;
+    char line[4096];
+    while (std::fgets(line, sizeof(line), f)) {
+        std::istringstream iss(line);
+        size_t pageIdx = 0;
+        unsigned col = 0;
+        if (!(iss >> pageIdx >> col) || pageIdx >= _state.notePages.size()) continue;
+        NoteStroke st;
+        st.colorIdx = static_cast<uint8_t>(col % 5);
+        std::string token;
+        while (iss >> token) {
+            size_t comma = token.find(',');
+            if (comma == std::string::npos) continue;
+            int x = std::atoi(token.substr(0, comma).c_str());
+            int y = std::atoi(token.substr(comma + 1).c_str());
+            st.pts.emplace_back(static_cast<int16_t>(x), static_cast<int16_t>(y));
+        }
+        if (!st.pts.empty()) _state.notePages[pageIdx].push_back(std::move(st));
+    }
+    std::fclose(f);
+#endif
 }
 
 void AuraController::ToggleDarkMode() {

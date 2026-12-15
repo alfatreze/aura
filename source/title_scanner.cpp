@@ -1,4 +1,5 @@
 #include "aura3ds/title_scanner.hpp"
+#include "aura3ds/icon_cache.hpp"
 #include "aura/metadata.hpp"
 
 #include <algorithm>
@@ -64,7 +65,8 @@ std::string Utf16LeToAscii(const uint16_t* src, size_t maxUnits) {
 }
 
 #ifdef __3DS__
-bool TryReadTitleSmdh(uint64_t titleId, uint8_t mediaType, std::string& outName, std::string& outPub) {
+bool TryReadTitleSmdh(uint64_t titleId, uint8_t mediaType, std::string& outName, std::string& outPub,
+                      std::vector<uint8_t>& outIcon48, aura::Rgb8& outAccent) {
     u32 archiveData[4] = {
         static_cast<u32>(titleId & 0xFFFFFFFFULL),
         static_cast<u32>(titleId >> 32),
@@ -83,24 +85,30 @@ bool TryReadTitleSmdh(uint64_t titleId, uint8_t mediaType, std::string& outName,
         0);
     if (R_FAILED(rc)) return false;
 
-    u8 smdh[0x2000] = {};
+    std::vector<u8> smdh(0x36C0, 0);
     u32 readBytes = 0;
-    rc = FSFILE_Read(file, &readBytes, 0, smdh, sizeof(smdh));
+    rc = FSFILE_Read(file, &readBytes, 0, smdh.data(), static_cast<u32>(smdh.size()));
     FSFILE_Close(file);
 
     if (R_FAILED(rc) || readBytes < 0x1000) return false;
     if (smdh[0] != 'S' || smdh[1] != 'M' || smdh[2] != 'D' || smdh[3] != 'H') return false;
 
     // English application title slot sits at offset 0x208 (slot 1 * 0x200 + 0x08).
-    const uint16_t* shortTitle = reinterpret_cast<const uint16_t*>(smdh + 0x208);
-    const uint16_t* pubPtr = reinterpret_cast<const uint16_t*>(smdh + 0x208 + 0x180);
+    const uint16_t* shortTitle = reinterpret_cast<const uint16_t*>(smdh.data() + 0x208);
+    const uint16_t* pubPtr = reinterpret_cast<const uint16_t*>(smdh.data() + 0x208 + 0x180);
     std::string name = Utf16LeToAscii(shortTitle, 0x40);
     std::string pub = Utf16LeToAscii(pubPtr, 0x40);
     if (name.empty()) {
-        name = Utf16LeToAscii(reinterpret_cast<const uint16_t*>(smdh + 0x08), 0x40);
+        name = Utf16LeToAscii(reinterpret_cast<const uint16_t*>(smdh.data() + 0x08), 0x40);
     }
     if (!name.empty()) outName = name;
     if (!pub.empty()) outPub = pub;
+
+    if (readBytes >= 0x24C0 + 4608) {
+        outIcon48.assign(smdh.begin() + 0x24C0, smdh.begin() + 0x24C0 + 4608);
+        outAccent = ExtractDominantAccentFromRgb565(
+            reinterpret_cast<const uint16_t*>(outIcon48.data()), 48 * 48);
+    }
     return !name.empty();
 }
 
@@ -198,8 +206,8 @@ std::vector<TitleEntry> ScanInstalledTitles(StorageSummary& outStorage) {
 
                 e.name = e.productCode;
                 e.publisher = (e.platform == PlatformKind::VirtualConsole) ? "Virtual Console" : "Nintendo 3DS";
-                TryReadTitleSmdh(tid, MEDIATYPE_SD, e.name, e.publisher);
                 e.coverAccent = AccentFromSeed(tid);
+                TryReadTitleSmdh(tid, MEDIATYPE_SD, e.name, e.publisher, e.smdhIcon48, e.coverAccent);
                 out.push_back(std::move(e));
             }
         }
@@ -222,8 +230,8 @@ std::vector<TitleEntry> ScanInstalledTitles(StorageSummary& outStorage) {
                 e.name = "Game Card";
                 e.publisher = "Slot-1 3DS Cart";
                 e.productCode = "CTR-CART";
-                TryReadTitleSmdh(ctid, MEDIATYPE_GAME_CARD, e.name, e.publisher);
                 e.coverAccent = aura::Rgb8(184, 146, 255);
+                TryReadTitleSmdh(ctid, MEDIATYPE_GAME_CARD, e.name, e.publisher, e.smdhIcon48, e.coverAccent);
                 out.push_back(std::move(e));
             }
         } else {

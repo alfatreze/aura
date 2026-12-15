@@ -7,6 +7,7 @@
 #include "aura3ds/title_scanner.hpp"
 
 #include <3ds.h>
+#include <algorithm>
 #include <cmath>
 #include <ctime>
 #include <malloc.h>
@@ -55,6 +56,7 @@ int main(int, char**) {
     if (auto th = aura::FindCanonicalTheme(controller.State().settings.themeId)) {
         controller.State().theme = *th;
     }
+    controller.LoadNotesFromSd();
 
     aura3ds::StorageSummary scannedStorage;
     auto titles = aura3ds::ScanInstalledTitles(scannedStorage);
@@ -82,6 +84,7 @@ int main(int, char**) {
     }
 
     bool touching = false;
+    bool drawingNoteStroke = false;
     u16 touchStartX = 0, touchStartY = 0, prevTouchY = 0;
     float lastDragVy = 0.0f;
     u64 prevTick = svcGetSystemTick();
@@ -120,8 +123,24 @@ int main(int, char**) {
             if (controller.State().view == aura3ds::AppView::GameDrawer) controller.GoBack();
             else controller.OpenView(aura3ds::AppView::GameDrawer);
         }
-        if (kDown & KEY_L) controller.CycleFilter();
-        if (kDown & KEY_R) controller.CycleTheme();
+        if (kDown & KEY_L) {
+            if (controller.State().view == aura3ds::AppView::GameNotes) {
+                controller.SetNotePage((controller.State().activeNotePage + 7) % 8);
+            } else if (controller.State().view == aura3ds::AppView::DisplayStudio) {
+                controller.StepStudioThemePage(-1);
+            } else {
+                controller.CycleFilter();
+            }
+        }
+        if (kDown & KEY_R) {
+            if (controller.State().view == aura3ds::AppView::GameNotes) {
+                controller.SetNotePage((controller.State().activeNotePage + 1) % 8);
+            } else if (controller.State().view == aura3ds::AppView::DisplayStudio) {
+                controller.StepStudioThemePage(1);
+            } else {
+                controller.CycleTheme();
+            }
+        }
         if (kDown & KEY_B) {
             if (controller.State().view == aura3ds::AppView::HomeGrid && (kHeld & KEY_L) && (kHeld & KEY_R)) {
                 controller.State().shouldExit = true;
@@ -137,7 +156,7 @@ int main(int, char**) {
             }
         }
 
-        // Touch drag / tap handling
+        // Touch drag / tap / Game Notes stylus drawing handling
         touchPosition touch{};
         if (kHeld & KEY_TOUCH) {
             hidTouchRead(&touch);
@@ -147,7 +166,18 @@ int main(int, char**) {
                 touchStartY = touch.py;
                 prevTouchY = touch.py;
                 lastDragVy = 0.0f;
-                controller.State().scroller.BeginDrag();
+                if (controller.State().view == aura3ds::AppView::GameNotes &&
+                    touch.px >= 10 && touch.px <= 310 && touch.py >= 32 && touch.py <= 204) {
+                    drawingNoteStroke = true;
+                    controller.BeginNoteStroke(touch.px, touch.py);
+                } else {
+                    drawingNoteStroke = false;
+                    controller.State().scroller.BeginDrag();
+                }
+            } else if (drawingNoteStroke) {
+                int16_t cx = static_cast<int16_t>(std::clamp(static_cast<int>(touch.px), 10, 310));
+                int16_t cy = static_cast<int16_t>(std::clamp(static_cast<int>(touch.py), 32, 204));
+                controller.AppendNotePoint(cx, cy);
             } else {
                 float dy = static_cast<float>(prevTouchY - touch.py);
                 if (std::fabs(dy) > 0.5f) {
@@ -158,12 +188,17 @@ int main(int, char**) {
             }
         } else if (touching) {
             touching = false;
-            int moveDist = std::abs(static_cast<int>(touchStartY) - static_cast<int>(prevTouchY));
-            if (moveDist < 8) {
-                controller.State().scroller.EndDrag(0.0f);
-                renderer.HandleBottomTap(controller, touchStartX, touchStartY);
+            if (drawingNoteStroke) {
+                drawingNoteStroke = false;
+                controller.SaveNotesToSd();
             } else {
-                controller.State().scroller.EndDrag(lastDragVy * 0.9f);
+                int moveDist = std::abs(static_cast<int>(touchStartY) - static_cast<int>(prevTouchY));
+                if (moveDist < 8) {
+                    controller.State().scroller.EndDrag(0.0f);
+                    renderer.HandleBottomTap(controller, touchStartX, touchStartY);
+                } else {
+                    controller.State().scroller.EndDrag(lastDragVy * 0.9f);
+                }
             }
         }
 
@@ -328,6 +363,7 @@ int main(int, char**) {
     qrScanner.Stop();
     aura3ds::SaveAuraSettings(controller.State().settings);
     aura3ds::SaveFavorites(controller.State().library);
+    controller.SaveNotesToSd();
     pushServer.Stop();
     renderer.Shutdown();
 

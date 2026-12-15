@@ -71,7 +71,16 @@ void DrawHeartGlyph(float cx, float cy, float r, u32 clr) {
         0.5f);
 }
 
-void DrawIconTileContent(const TitleEntry& item, float x, float y, float sz, C2D_TextBuf buf, C2D_Font font) {
+void DrawIconTileContent(const TitleEntry& item, float x, float y, float sz,
+                         GpuIconCache* iconCache, C2D_TextBuf buf, C2D_Font font) {
+    if (iconCache && !item.smdhIcon48.empty()) {
+        C2D_Image img{};
+        if (iconCache->GetOrUpload(item.titleId, item.smdhIcon48, img)) {
+            float sc = sz / 48.0f;
+            C2D_DrawImageAt(img, x, y, 0.5f, nullptr, sc, sc);
+            return;
+        }
+    }
     aura::Rgb8 topC = aura::MixColor(item.coverAccent, aura::Rgb8(255, 255, 255), 0.12f);
     aura::Rgb8 botC = aura::MixColor(item.coverAccent, aura::Rgb8(24, 16, 38), 0.58f);
     DrawRoundedRect(x, y, sz, sz, sz * 0.24f, ToC2D(botC, 255));
@@ -97,6 +106,7 @@ void DrawGlassPrismCase(
     float floatTimeSec,
     float tiltX, float tiltY,
     bool drawCaustic,
+    GpuIconCache* iconCache,
     C2D_TextBuf buf, C2D_Font font) {
 
     const aura::GlassPrismPalette prism = aura::DeriveGlassPrismPalette(item.coverAccent, isLightTheme);
@@ -147,7 +157,7 @@ void DrawGlassPrismCase(
     // Center monogram emblem inside jewel case
     float artCx = is3ds ? (ix + (caseW - spineW) * 0.5f) : (ix + spineW + (caseW - spineW) * 0.5f);
     float artSz = std::min(caseW, caseH) * 0.52f;
-    DrawIconTileContent(item, artCx - artSz * 0.5f, cy - artSz * 0.5f, artSz, buf, font);
+    DrawIconTileContent(item, artCx - artSz * 0.5f, cy - artSz * 0.5f, artSz, iconCache, buf, font);
 
     // Sweeping specular sheen across inner acrylic face
     float sheenX = ix + std::fmod(floatTimeSec * 28.0f, caseW + 30.0f) - 18.0f;
@@ -160,6 +170,7 @@ void DrawTopScreenForEye(
     const AuraController& controller,
     float eyeSign,  // -1.0 left eye, +1.0 right eye, 0.0 2D
     const uint16_t* cameraRgb565,
+    GpuIconCache* iconCache,
     C2D_TextBuf buf, C2D_Font font) {
 
     const auto& st = controller.State();
@@ -230,7 +241,7 @@ void DrawTopScreenForEye(
                 float h = (pass == 0) ? 78.0f : ((pass == 1) ? 58.0f : 44.0f);
                 float cx = 200.0f + off * 78.0f + (pass == 0 ? px.heroShiftX : px.petalShiftX);
                 float cy = 92.0f + (pass == 0 ? px.heroShiftY + std::sin(st.floatTimeSec * 2.2f) * 3.0f : 4.0f);
-                DrawGlassPrismCase(g, cx, cy, w, h, light, st.floatTimeSec, st.tiltX, st.tiltY, pass == 0, buf, font);
+                DrawGlassPrismCase(g, cx, cy, w, h, light, st.floatTimeSec, st.tiltX, st.tiltY, pass == 0, iconCache, buf, font);
             }
         }
         if (sel) {
@@ -322,6 +333,67 @@ void DrawTopScreenForEye(
             DrawTextC2D(buf, font, cx + 52, 148, 0.52f, ToC2D(accInk), C2D_AlignCenter, cards[i].val.c_str());
             DrawTextC2D(buf, font, cx + 52, 172, 0.38f, ToC2D(sub), C2D_AlignCenter, cards[i].label);
         }
+    } else if (st.view == AppView::ActivityLog) {
+        // Glowing 14-day play chart + 3 summary stat cards
+        DrawRoundedRect(26, 42, 348, 108, 14, cardBg);
+        DrawRoundedOutline(26, 42, 348, 108, 14, 1.0f, cardBorder);
+        DrawTextC2D(buf, font, 40, 50, 0.42f, ToC2D(txt), C2D_AlignLeft, "14-Day Activity Chart");
+
+        uint32_t totalMins = 0;
+        size_t favCount = 0;
+        for (const auto& t : st.library) {
+            totalMins += t.playMinutes;
+            if (t.favorite) ++favCount;
+        }
+        static constexpr float kBars[14] = {0.22f, 0.45f, 0.18f, 0.68f, 0.85f, 0.40f, 0.55f, 0.92f, 0.62f, 0.35f, 0.78f, 1.0f, 0.64f, 0.48f};
+        for (int b = 0; b < 14; ++b) {
+            float bh = std::max(8.0f, 58.0f * kBars[b]);
+            float bx = 42.0f + b * 23.0f;
+            float by = 136.0f - bh;
+            DrawRoundedRect(bx, by, 14.0f, bh, 4.0f, (b >= 11) ? ToC2D(accInk) : ToC2D(st.theme.primaryColor, 165));
+        }
+
+        char totH[32];
+        std::snprintf(totH, sizeof(totH), "%u hrs", static_cast<unsigned>(totalMins / 60));
+        struct SCard { const char* lbl; std::string v; };
+        SCard cards[3] = {
+            {"Total Time", totH},
+            {"Library", std::to_string(st.library.size())},
+            {"Favorites", std::to_string(favCount)},
+        };
+        for (int i = 0; i < 3; ++i) {
+            float cx = 26.0f + i * 120.0f;
+            DrawRoundedRect(cx, 160, 108, 56, 12, cardBg);
+            DrawTextC2D(buf, font, cx + 54, 168, 0.48f, ToC2D(accInk), C2D_AlignCenter, cards[i].v.c_str());
+            DrawTextC2D(buf, font, cx + 54, 192, 0.36f, ToC2D(sub), C2D_AlignCenter, cards[i].lbl);
+        }
+    } else if (st.view == AppView::GameNotes) {
+        DrawRoundedRect(32, 42, 336, 168, 16, cardBg);
+        DrawRoundedOutline(32, 42, 336, 168, 16, 1.0f, cardBorder);
+        // Dot-grid paper preview + strokes scaled cleanly into Top Screen overview
+        for (int dy = 56; dy < 196; dy += 14) {
+            for (int dx = 48; dx < 356; dx += 14) {
+                C2D_DrawCircleSolid(static_cast<float>(dx), static_cast<float>(dy), 0.5f, 1.0f, pillBg);
+            }
+        }
+        static constexpr u32 kPenCols[5] = {
+            C2D_Color32(255, 142, 184, 255), C2D_Color32(108, 184, 255, 255),
+            C2D_Color32(110, 227, 174, 255), C2D_Color32(255, 197, 107, 255), C2D_Color32(248, 242, 252, 255)
+        };
+        const auto& strokes = st.notePages[st.activeNotePage % 8];
+        for (const auto& s : strokes) {
+            u32 col = kPenCols[s.colorIdx % 5];
+            for (size_t i = 1; i < s.pts.size(); ++i) {
+                float x0 = 40.0f + static_cast<float>(s.pts[i - 1].first);
+                float y0 = 18.0f + static_cast<float>(s.pts[i - 1].second) * 0.9f;
+                float x1 = 40.0f + static_cast<float>(s.pts[i].first);
+                float y1 = 18.0f + static_cast<float>(s.pts[i].second) * 0.9f;
+                C2D_DrawLine(x0, y0, col, x1, y1, col, 2.2f, 0.5f);
+            }
+        }
+        char pgStr[32];
+        std::snprintf(pgStr, sizeof(pgStr), "Aura Game Notes · Page %u / 8", static_cast<unsigned>(st.activeNotePage + 1));
+        DrawTextC2D(buf, font, 200, 214, 0.38f, ToC2D(sub), C2D_AlignCenter, pgStr);
     } else if (st.view == AppView::GiftUnwrap && sel) {
         aura::GiftFrameState gf = st.giftSeq.Evaluate();
         if (gf.shockwaveAlpha01 > 0.02f) {
@@ -335,7 +407,7 @@ void DrawTopScreenForEye(
                 }
             }
             float sc = std::clamp(gf.revealScale, 0.25f, 1.2f);
-            DrawGlassPrismCase(*sel, 200.0f + px.heroShiftX, 94.0f + px.heroShiftY, 86.0f * sc, 76.0f * sc, light, st.floatTimeSec, st.tiltX, st.tiltY, true, buf, font);
+            DrawGlassPrismCase(*sel, 200.0f + px.heroShiftX, 94.0f + px.heroShiftY, 86.0f * sc, 76.0f * sc, light, st.floatTimeSec, st.tiltX, st.tiltY, true, iconCache, buf, font);
             DrawTextC2D(buf, font, 200, 170, 0.54f, ToC2D(txt), C2D_AlignCenter, sel->name.c_str());
             DrawTextC2D(buf, font, 200, 194, 0.42f, ToC2D(accInk), C2D_AlignCenter, "Unwrapped & ready to play!");
         } else {
@@ -350,11 +422,11 @@ void DrawTopScreenForEye(
     } else if (sel) {
         // Default Hero Stage: Floating Glass Prism Case + Frosted Widescreen Metadata Card
         float bob = std::sin(st.floatTimeSec * 2.2f) * 3.5f;
-        DrawGlassPrismCase(*sel, 200.0f + px.heroShiftX, 74.0f + bob + px.heroShiftY, 84.0f, 74.0f, light, st.floatTimeSec, st.tiltX, st.tiltY, true, buf, font);
+        DrawGlassPrismCase(*sel, 200.0f + px.heroShiftX, 74.0f + bob + px.heroShiftY, 84.0f, 74.0f, light, st.floatTimeSec, st.tiltX, st.tiltY, true, iconCache, buf, font);
 
         DrawRoundedRect(24, 146, 352, 74, 14, cardBg);
         DrawRoundedOutline(24, 146, 352, 74, 14, 1.0f, cardBorder);
-        DrawIconTileContent(*sel, 36, 160, 46, buf, font);
+        DrawIconTileContent(*sel, 36, 160, 46, iconCache, buf, font);
 
         DrawTextC2D(buf, font, 94, 154, 0.50f, ToC2D(txt), C2D_AlignLeft, sel->name.c_str());
         DrawRoundedRect(326, 154, 38, 16, 8, ToC2D(accInk, 45));
@@ -383,7 +455,7 @@ void DrawTopScreenForEye(
     }
 }
 
-void DrawBottomScreen(const AuraController& controller, C2D_TextBuf buf, C2D_Font font) {
+void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache, C2D_TextBuf buf, C2D_Font font) {
     const auto& st = controller.State();
     bool light = controller.IsLightTheme();
     const aura::Rgb8 bg0 = st.theme.BackgroundTop();
@@ -447,7 +519,7 @@ void DrawBottomScreen(const AuraController& controller, C2D_TextBuf buf, C2D_Fon
                 C2D_DrawRectSolid(ix + 19, iy, 0.5f, 8, 46, C2D_Color32(255, 111, 168, 255));
                 C2D_DrawRectSolid(ix, iy + 19, 0.5f, 46, 8, C2D_Color32(255, 111, 168, 255));
             } else {
-                DrawIconTileContent(item, ix, iy, 46, buf, font);
+                DrawIconTileContent(item, ix, iy, 46, iconCache, buf, font);
             }
             if (item.favorite) {
                 C2D_DrawCircleSolid(ix + 39, iy + 39, 0.5f, 6.5f, ToC2D(bg1, 245));
@@ -477,7 +549,7 @@ void DrawBottomScreen(const AuraController& controller, C2D_TextBuf buf, C2D_Fon
             float ry = 10.0f + r * 47.0f;
             DrawRoundedRect(12, ry, 296, 42, 11, focused ? ToC2D(accInk, 48) : cardBg);
             if (focused) DrawRoundedOutline(12, ry, 296, 42, 11, 1.5f, ToC2D(accInk));
-            DrawIconTileContent(item, 18, ry + 5, 32, buf, font);
+            DrawIconTileContent(item, 18, ry + 5, 32, iconCache, buf, font);
             DrawTextC2D(buf, font, 58, ry + 6, 0.44f, ToC2D(txt), C2D_AlignLeft, item.name.c_str());
             DrawTextC2D(buf, font, 58, ry + 24, 0.36f, ToC2D(sub), C2D_AlignLeft, item.publisher.c_str());
             DrawTextC2D(buf, font, 296, ry + 14, 0.36f, ToC2D(accInk), C2D_AlignRight, PlatformLabel(item.platform));
@@ -603,8 +675,8 @@ void DrawBottomScreen(const AuraController& controller, C2D_TextBuf buf, C2D_Fon
         static constexpr HubTile kTiles[6] = {
             {"Installer",    aura::Rgb8(255, 142, 184)},
             {"Library Data", aura::Rgb8(108, 184, 255)},
-            {"CoverFlow",    aura::Rgb8(110, 227, 174)},
-            {"Gift Unwrap",  aura::Rgb8(255, 197, 107)},
+            {"Activity Log", aura::Rgb8(110, 227, 174)},
+            {"Game Notes",   aura::Rgb8(255, 197, 107)},
             {"Surprise Me",  aura::Rgb8(184, 146, 255)},
             {"Display UI",   aura::Rgb8(255, 158, 138)},
         };
@@ -617,6 +689,69 @@ void DrawBottomScreen(const AuraController& controller, C2D_TextBuf buf, C2D_Fon
             C2D_DrawCircleSolid(cx, cy, 0.5f, 10.0f, ToC2D(kTiles[i].col, 240));
             DrawTextC2D(buf, font, cx, cy + 22, 0.38f, ToC2D(txt), C2D_AlignCenter, kTiles[i].title);
         }
+    } else if (st.view == AppView::ActivityLog) {
+        DrawTextC2D(buf, font, 16, 10, 0.46f, ToC2D(txt), C2D_AlignLeft, "Top Ranked Titles");
+        DrawRoundedRect(256, 8, 52, 20, 10, pillBg);
+        DrawTextC2D(buf, font, 282, 11, 0.36f, ToC2D(sub), C2D_AlignCenter, "Back");
+
+        auto ranked = controller.GetRankedTitles();
+        for (size_t r = 0; r < 4 && r < ranked.size(); ++r) {
+            const auto& item = st.library[ranked[r]];
+            float ry = 36.0f + r * 43.0f;
+            DrawRoundedRect(12, ry, 296, 38, 10, cardBg);
+            DrawIconTileContent(item, 18, ry + 5, 28, iconCache, buf, font);
+            DrawTextC2D(buf, font, 52, ry + 5, 0.40f, ToC2D(txt), C2D_AlignLeft, item.name.c_str());
+            DrawTextC2D(buf, font, 52, ry + 21, 0.34f, ToC2D(sub), C2D_AlignLeft,
+                (AuraController::FormatPlayHours(item.playMinutes) + " · " + std::to_string(item.playCount) + "x").c_str());
+        }
+        DrawRoundedRect(12, 210, 296, 22, 11, pillBg);
+        DrawTextC2D(buf, font, 160, 213, 0.36f, ToC2D(sub), C2D_AlignCenter, "Press B to Return");
+    } else if (st.view == AppView::GameNotes) {
+        // Page pills 1..8 + Undo + Clr + Done
+        for (int p = 0; p < 8; ++p) {
+            bool on = (st.activeNotePage == p);
+            float px = 8.0f + p * 24.0f;
+            DrawRoundedRect(px, 6, 21, 20, 10, on ? ToC2D(accInk) : pillBg);
+            char pNum[4];
+            std::snprintf(pNum, sizeof(pNum), "%d", p + 1);
+            DrawTextC2D(buf, font, px + 10.5f, 9, 0.36f, on ? ToC2D(onAcc) : ToC2D(sub), C2D_AlignCenter, pNum);
+        }
+        DrawRoundedRect(204, 6, 34, 20, 10, pillBg);
+        DrawTextC2D(buf, font, 221, 9, 0.34f, ToC2D(txt), C2D_AlignCenter, "Und");
+        DrawRoundedRect(242, 6, 32, 20, 10, pillBg);
+        DrawTextC2D(buf, font, 258, 9, 0.34f, ToC2D(txt), C2D_AlignCenter, "Clr");
+        DrawRoundedRect(278, 6, 34, 20, 10, pillBg);
+        DrawTextC2D(buf, font, 295, 9, 0.34f, ToC2D(accInk), C2D_AlignCenter, "OK");
+
+        // Dot-grid stylus canvas y=34..202
+        DrawRoundedRect(10, 32, 300, 172, 12, cardBg);
+        DrawRoundedOutline(10, 32, 300, 172, 12, 1.0f, cardBorder);
+        for (int dy = 44; dy < 198; dy += 12) {
+            for (int dx = 22; dx < 302; dx += 12) {
+                C2D_DrawCircleSolid(static_cast<float>(dx), static_cast<float>(dy), 0.5f, 1.0f, pillBg);
+            }
+        }
+        static constexpr u32 kPenCols[5] = {
+            C2D_Color32(255, 142, 184, 255), C2D_Color32(108, 184, 255, 255),
+            C2D_Color32(110, 227, 174, 255), C2D_Color32(255, 197, 107, 255), C2D_Color32(248, 242, 252, 255)
+        };
+        const auto& strokes = st.notePages[st.activeNotePage % 8];
+        for (const auto& s : strokes) {
+            u32 col = kPenCols[s.colorIdx % 5];
+            for (size_t i = 1; i < s.pts.size(); ++i) {
+                C2D_DrawLine(
+                    static_cast<float>(s.pts[i - 1].first), static_cast<float>(s.pts[i - 1].second), col,
+                    static_cast<float>(s.pts[i].first), static_cast<float>(s.pts[i].second), col, 2.4f, 0.5f);
+            }
+        }
+        // Bottom 5 circular color swatches
+        for (int c = 0; c < 5; ++c) {
+            float sx = 72.0f + c * 44.0f;
+            if (st.activePenColor == c) {
+                C2D_DrawCircleSolid(sx, 221.0f, 0.5f, 12.0f, ToC2D(accInk));
+            }
+            C2D_DrawCircleSolid(sx, 221.0f, 0.5f, 9.0f, kPenCols[c]);
+        }
     } else if (st.view == AppView::DisplayStudio) {
         DrawRoundedRect(12, 8, 92, 22, 11, st.studioTab == StudioTab::Themes ? ToC2D(accInk) : pillBg);
         DrawTextC2D(buf, font, 58, 12, 0.38f, st.studioTab == StudioTab::Themes ? ToC2D(onAcc) : ToC2D(sub), C2D_AlignCenter, "Themes (10)");
@@ -627,16 +762,24 @@ void DrawBottomScreen(const AuraController& controller, C2D_TextBuf buf, C2D_Fon
 
         if (st.studioTab == StudioTab::Themes) {
             const auto& themes = aura::CanonicalThemes();
-            for (size_t i = 0; i < 4 && i < themes.size(); ++i) {
-                const auto& th = themes[i];
+            size_t startIdx = st.studioThemePage * 4;
+            for (size_t row = 0; row < 4 && (startIdx + row) < themes.size(); ++row) {
+                const auto& th = themes[startIdx + row];
                 bool active = (th.id == st.theme.id);
-                float ry = 40.0f + i * 44.0f;
+                float ry = 36.0f + row * 43.0f;
                 DrawRoundedRect(12, ry, 296, 38, 10, active ? ToC2D(accInk, 48) : cardBg);
                 if (active) DrawRoundedOutline(12, ry, 296, 38, 10, 1.5f, ToC2D(accInk));
                 DrawRoundedRect(20, ry + 7, 28, 24, 6, ToC2D(th.BackgroundTop(), 255));
                 C2D_DrawCircleSolid(38, ry + 19, 0.5f, 5.5f, ToC2D(th.primaryColor, 255));
                 DrawTextC2D(buf, font, 56, ry + 10, 0.42f, ToC2D(txt), C2D_AlignLeft, th.name.c_str());
             }
+            DrawRoundedRect(12, 210, 96, 22, 11, pillBg);
+            DrawTextC2D(buf, font, 60, 213, 0.36f, ToC2D(txt), C2D_AlignCenter, "< Prev");
+            char pInfo[16];
+            std::snprintf(pInfo, sizeof(pInfo), "Page %zu/3", st.studioThemePage + 1);
+            DrawTextC2D(buf, font, 160, 213, 0.36f, ToC2D(sub), C2D_AlignCenter, pInfo);
+            DrawRoundedRect(212, 210, 96, 22, 11, pillBg);
+            DrawTextC2D(buf, font, 260, 213, 0.36f, ToC2D(txt), C2D_AlignCenter, "Next >");
         } else {
             DrawRoundedRect(16, 46, 288, 34, 12, cardBg);
             DrawTextC2D(buf, font, 28, 54, 0.42f, ToC2D(txt), C2D_AlignLeft, "Toggle Light / Dark Mode");
@@ -686,6 +829,7 @@ void AuraRenderer::Shutdown() {
         C2D_TextBufDelete(static_cast<C2D_TextBuf>(_textBuf));
         _textBuf = nullptr;
     }
+    _iconCache.Clear();
     _topLeft = nullptr;
     _topRight = nullptr;
     _botTarget = nullptr;
@@ -703,17 +847,17 @@ void AuraRenderer::RenderFrame(const AuraController& controller, const uint16_t*
 
     C2D_TargetClear(static_cast<C3D_RenderTarget*>(_topLeft), C2D_Color32(16, 12, 24, 255));
     C2D_SceneBegin(static_cast<C3D_RenderTarget*>(_topLeft));
-    DrawTopScreenForEye(controller, controller.State().slider3d > 0.05f ? -1.0f : 0.0f, cameraRgb565, buf, font);
+    DrawTopScreenForEye(controller, controller.State().slider3d > 0.05f ? -1.0f : 0.0f, cameraRgb565, &_iconCache, buf, font);
 
     if (controller.State().slider3d > 0.05f) {
         C2D_TargetClear(static_cast<C3D_RenderTarget*>(_topRight), C2D_Color32(16, 12, 24, 255));
         C2D_SceneBegin(static_cast<C3D_RenderTarget*>(_topRight));
-        DrawTopScreenForEye(controller, 1.0f, cameraRgb565, buf, font);
+        DrawTopScreenForEye(controller, 1.0f, cameraRgb565, &_iconCache, buf, font);
     }
 
     C2D_TargetClear(static_cast<C3D_RenderTarget*>(_botTarget), C2D_Color32(16, 12, 24, 255));
     C2D_SceneBegin(static_cast<C3D_RenderTarget*>(_botTarget));
-    DrawBottomScreen(controller, buf, font);
+    DrawBottomScreen(controller, &_iconCache, buf, font);
 
     C3D_FrameEnd(0);
 #else
@@ -861,12 +1005,30 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
                 switch (i) {
                     case 0: controller.OpenView(AppView::AuraInstaller); break;
                     case 1: controller.OpenView(AppView::LibraryManager); break;
-                    case 2: controller.OpenView(AppView::CoverFlow); break;
-                    case 3: controller.OpenView(AppView::GiftUnwrap); break;
+                    case 2: controller.OpenView(AppView::ActivityLog); break;
+                    case 3: controller.OpenView(AppView::GameNotes); break;
                     case 4: controller.SurpriseMe(); break;
                     case 5: controller.OpenView(AppView::DisplayStudio); break;
                 }
                 return;
+            }
+        }
+    } else if (st.view == AppView::ActivityLog) {
+        if ((tx >= 252 && ty <= 32) || ty >= 208) { controller.GoBack(); return; }
+    } else if (st.view == AppView::GameNotes) {
+        if (ty <= 30) {
+            for (int p = 0; p < 8; ++p) {
+                float px = 8.0f + p * 24.0f;
+                if (tx >= px && tx <= px + 22) { controller.SetNotePage(static_cast<uint8_t>(p)); return; }
+            }
+            if (tx >= 204 && tx <= 238) { controller.UndoNoteStroke(); return; }
+            if (tx >= 242 && tx <= 274) { controller.ClearNotePage(); return; }
+            if (tx >= 278) { controller.SaveNotesToSd(); controller.GoBack(); return; }
+        }
+        if (ty >= 206) {
+            for (int c = 0; c < 5; ++c) {
+                float sx = 72.0f + c * 44.0f;
+                if (std::fabs(tx - sx) <= 18.0f) { controller.SetPenColor(static_cast<uint8_t>(c)); return; }
             }
         }
     } else if (st.view == AppView::DisplayStudio) {
@@ -876,9 +1038,15 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
             if (tx >= 256) { controller.GoBack(); return; }
         }
         if (st.studioTab == StudioTab::Themes) {
-            for (size_t i = 0; i < 4; ++i) {
-                float ry = 40.0f + i * 44.0f;
-                if (ty >= ry && ty <= ry + 38) { controller.SelectThemeByIndex(i); return; }
+            if (ty >= 208) {
+                if (tx <= 112) controller.StepStudioThemePage(-1);
+                else if (tx >= 208) controller.StepStudioThemePage(1);
+                return;
+            }
+            size_t startIdx = st.studioThemePage * 4;
+            for (size_t row = 0; row < 4; ++row) {
+                float ry = 36.0f + row * 43.0f;
+                if (ty >= ry && ty <= ry + 38) { controller.SelectThemeByIndex(startIdx + row); return; }
             }
         } else {
             if (ty >= 46 && ty <= 80) { controller.ToggleDarkMode(); return; }

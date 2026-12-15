@@ -1,0 +1,115 @@
+#include "aura3ds/icon_cache.hpp"
+
+#include <algorithm>
+#include <cstring>
+
+#ifdef __3DS__
+#include <3ds.h>
+#endif
+
+namespace aura3ds {
+
+aura::Rgb8 ExtractDominantAccentFromRgb565(const uint16_t* pixels, size_t count) {
+    if (!pixels || count == 0) {
+        return aura::Rgb8(255, 141, 184);
+    }
+
+    uint64_t sumR = 0, sumG = 0, sumB = 0;
+    uint64_t weightSum = 0;
+
+    for (size_t i = 0; i < count; ++i) {
+        uint16_t p = pixels[i];
+        uint8_t r = static_cast<uint8_t>(((p >> 11) & 0x1F) * 255 / 31);
+        uint8_t g = static_cast<uint8_t>(((p >> 5) & 0x3F) * 255 / 63);
+        uint8_t b = static_cast<uint8_t>((p & 0x1F) * 255 / 31);
+
+        uint8_t mx = std::max({r, g, b});
+        uint8_t mn = std::min({r, g, b});
+        uint8_t sat = static_cast<uint8_t>(mx - mn);
+
+        // Skip near-black, near-white, and flat monochrome grays so accent pops cleanly.
+        if (mx < 36 || (mn > 218 && sat < 24) || sat < 28) continue;
+
+        uint64_t w = static_cast<uint64_t>(sat) * static_cast<uint64_t>(sat);
+        sumR += static_cast<uint64_t>(r) * w;
+        sumG += static_cast<uint64_t>(g) * w;
+        sumB += static_cast<uint64_t>(b) * w;
+        weightSum += w;
+    }
+
+    if (weightSum == 0) {
+        return aura::Rgb8(255, 141, 184);
+    }
+
+    aura::Rgb8 avg(
+        static_cast<uint8_t>(sumR / weightSum),
+        static_cast<uint8_t>(sumG / weightSum),
+        static_cast<uint8_t>(sumB / weightSum));
+    // Ensure a luminous jewel-like glow without washing out hue.
+    if (aura::RelativeLuminance(avg) < 0.22) {
+        avg = aura::MixColor(avg, aura::Rgb8(255, 255, 255), 0.25f);
+    }
+    return avg;
+}
+
+#ifdef __3DS__
+bool GpuIconCache::GetOrUpload(uint64_t titleId, const std::vector<uint8_t>& smdhTiled48, C2D_Image& outImg) {
+    if (smdhTiled48.size() < 48 * 48 * 2) return false;
+
+    for (auto& e : _entries) {
+        if (e.valid && e.titleId == titleId) {
+            outImg.tex = &e.tex;
+            outImg.subtex = &e.subtex;
+            return true;
+        }
+    }
+
+    if (_entries.size() >= kMaxCachedIcons) {
+        if (_entries.front().valid) C3D_TexDelete(&_entries.front().tex);
+        _entries.erase(_entries.begin());
+    }
+
+    Entry entry;
+    entry.titleId = titleId;
+    if (!C3D_TexInit(&entry.tex, 64, 64, GPU_RGB565)) {
+        return false;
+    }
+    C3D_TexSetFilter(&entry.tex, GPU_LINEAR, GPU_LINEAR);
+    std::memset(entry.tex.data, 0, entry.tex.size);
+
+    // SMDH large icon is 6x6 blocks of 8x8 Morton-tiled RGB565 pixels (64 u16s per tile).
+    const u16* src = reinterpret_cast<const u16*>(smdhTiled48.data());
+    u16* dst = static_cast<u16*>(entry.tex.data);
+    for (int ty = 0; ty < 6; ++ty) {
+        for (int tx = 0; tx < 6; ++tx) {
+            const u16* sTile = src + (ty * 6 + tx) * 64;
+            u16* dTile = dst + (ty * 8 + tx) * 64;
+            std::memcpy(dTile, sTile, 64 * sizeof(u16));
+        }
+    }
+    GSPGPU_FlushDataCache(entry.tex.data, entry.tex.size);
+
+    entry.subtex.width = 48;
+    entry.subtex.height = 48;
+    entry.subtex.left = 0.0f;
+    entry.subtex.top = 1.0f;
+    entry.subtex.right = 48.0f / 64.0f;
+    entry.subtex.bottom = 1.0f - (48.0f / 64.0f);
+    entry.valid = true;
+
+    _entries.push_back(std::move(entry));
+    Entry& stored = _entries.back();
+    outImg.tex = &stored.tex;
+    outImg.subtex = &stored.subtex;
+    return true;
+}
+
+void GpuIconCache::Clear() {
+    for (auto& e : _entries) {
+        if (e.valid) C3D_TexDelete(&e.tex);
+    }
+    _entries.clear();
+}
+#endif
+
+}  // namespace aura3ds

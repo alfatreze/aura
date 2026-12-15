@@ -4,6 +4,8 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace aura3ds {
 
@@ -42,6 +44,7 @@ struct TitleEntry {
     bool lumaPatchOrWide = false;
     bool giftWrapped = false;
     aura::Rgb8 coverAccent{255, 141, 184};
+    std::vector<uint8_t> smdhIcon48;
 };
 
 struct CiaFileEntry {
@@ -61,6 +64,13 @@ enum class AppView : uint8_t {
     GiftUnwrap,
     ToolsHub,
     DisplayStudio,
+    ActivityLog,
+    GameNotes,
+};
+
+struct NoteStroke {
+    uint8_t colorIdx = 0;
+    std::vector<std::pair<int16_t, int16_t>> pts;
 };
 
 enum class FilterMode : uint8_t {
