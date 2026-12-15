@@ -1150,6 +1150,153 @@ void Test3dsSaveProfileSwapAndRecovery() {
     ++gPassed;
 }
 
+void TestValidatedAtomicRecoveryAndSaves() {
+    using namespace aura3ds;
+    const std::string pidStr = std::to_string(static_cast<unsigned>(getpid()));
+    const std::string dir = "/tmp/aura_test_p103_" + pidStr;
+    aura::swap_detail::RemoveDirRecursive(dir);
+    mkdir(dir.c_str(), 0777);
+
+    auto writeRaw = [](const std::string& p, const std::string& bytes) {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    };
+    auto readRaw = [](const std::string& p) -> std::string {
+        std::ifstream ifs(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    };
+
+    // 1. SaveAuraSettings / SaveCustomShelves / SaveBacklogRibbons / SaveLibraryIndex produce reopened-verified files cleanly.
+    const std::string settingsPath = dir + "/settings.json";
+    aura::AuraSettings cfg;
+    cfg.themeId = "ocean";
+    cfg.depth3dPercent = 75;
+    cfg.kioskMode = true;
+    cfg.guestPin = "4321";
+    cfg.locale = "ja";
+    CHECK(SaveAuraSettings(cfg, settingsPath.c_str()));
+    cfg.depth3dPercent = 80;
+    CHECK(SaveAuraSettings(cfg, settingsPath.c_str()));
+    CHECK(aura_validate_json_object_file(settingsPath.c_str(), nullptr));
+    CHECK(!aura_fs_file_exists((settingsPath + ".bak").c_str()));
+    CHECK(!aura_fs_file_exists((settingsPath + ".part").c_str()));
+
+    AuraController ctrl;
+    ctrl.InitDefaultDemoLibrary();
+    ctrl.CreateShelf("RPGs", true);
+    const std::string shelvesPath = dir + "/shelves.json";
+    CHECK(SaveCustomShelves(ctrl.State().shelves, shelvesPath.c_str()));
+    ctrl.State().shelves.back().accent = aura::Rgb8(12, 34, 56);
+    CHECK(SaveCustomShelves(ctrl.State().shelves, shelvesPath.c_str()));
+    CHECK(aura_validate_json_object_file(shelvesPath.c_str(), nullptr));
+    CHECK(!aura_fs_file_exists((shelvesPath + ".bak").c_str()));
+    CHECK(!aura_fs_file_exists((shelvesPath + ".part").c_str()));
+
+    ctrl.State().library[0].ribbon = aura::BacklogRibbon::Completed100;
+    const std::string backlogPath = dir + "/backlog.json";
+    CHECK(SaveBacklogRibbons(ctrl.State().library, backlogPath.c_str()));
+    ctrl.State().library[0].ribbon = aura::BacklogRibbon::Beaten;
+    CHECK(SaveBacklogRibbons(ctrl.State().library, backlogPath.c_str()));
+    CHECK(aura_validate_json_object_file(backlogPath.c_str(), nullptr));
+    CHECK(!aura_fs_file_exists((backlogPath + ".bak").c_str()));
+    CHECK(!aura_fs_file_exists((backlogPath + ".part").c_str()));
+
+    const std::string idxPath = dir + "/library_index.bin";
+    CHECK(SaveLibraryIndex(idxPath, 0x12345678u, ctrl.State().library));
+    CHECK(SaveLibraryIndex(idxPath, 0x87654321u, ctrl.State().library));
+    CHECK(aura_fs_file_exists(idxPath.c_str()));
+    CHECK(!aura_fs_file_exists((idxPath + ".bak").c_str()));
+    CHECK(!aura_fs_file_exists((idxPath + ".part").c_str()));
+    std::vector<TitleEntry> loadedIdx;
+    CHECK(LoadLibraryIndex(idxPath, 0x87654321u, loadedIdx));
+    CHECK(loadedIdx.size() == ctrl.State().library.size());
+
+    // 2. Truncated settings.json beside valid settings.json.bak recovers to the valid .bak before loading.
+    const std::string validSettingsJson = readRaw(settingsPath);
+    writeRaw(settingsPath + ".bak", validSettingsJson);
+    writeRaw(settingsPath, "{\n  \"themeId\": \"trun");
+    CHECK(aura_recover_atomic_file_validated(settingsPath.c_str(), aura_validate_json_object_file, nullptr) ==
+          AURA_RECOVER_RESTORED_BAK);
+    CHECK(!aura_fs_file_exists((settingsPath + ".bak").c_str()));
+    aura::AuraSettings loadedCfg;
+    CHECK(LoadAuraSettings(loadedCfg, settingsPath.c_str()));
+    CHECK(loadedCfg.themeId == "ocean");
+    CHECK(loadedCfg.depth3dPercent == 80);
+    CHECK(loadedCfg.kioskMode);
+    CHECK(loadedCfg.guestPin == "4321");
+    CHECK(loadedCfg.locale == "ja");
+
+    // Also verify LoadAuraSettings/LoadCustomShelves/LoadBacklogRibbons/LoadLibraryIndex recover .bak directly.
+    const std::string settings2Path = dir + "/settings_direct.json";
+    writeRaw(settings2Path + ".bak", validSettingsJson);
+    writeRaw(settings2Path, "");
+    aura::AuraSettings loadedCfg2;
+    CHECK(LoadAuraSettings(loadedCfg2, settings2Path.c_str()));
+    CHECK(loadedCfg2.themeId == "ocean");
+    CHECK(loadedCfg2.depth3dPercent == 80);
+
+    writeRaw(shelvesPath + ".bak", readRaw(shelvesPath));
+    writeRaw(shelvesPath, "{broken");
+    std::vector<aura::CustomShelf> loadedShelves;
+    CHECK(LoadCustomShelves(loadedShelves, shelvesPath.c_str()));
+    CHECK(!loadedShelves.empty() && loadedShelves.back().name == "RPGs");
+
+    writeRaw(backlogPath + ".bak", readRaw(backlogPath));
+    writeRaw(backlogPath, "{\"entries\": [");
+    std::vector<TitleEntry> loadedRibbons = ctrl.State().library;
+    for (auto& t : loadedRibbons) t.ribbon = aura::BacklogRibbon::None;
+    CHECK(LoadBacklogRibbons(loadedRibbons, backlogPath.c_str()));
+    CHECK(loadedRibbons[0].ribbon == aura::BacklogRibbon::Beaten);
+
+    writeRaw(idxPath + ".bak", readRaw(idxPath));
+    writeRaw(idxPath, "AIDX");
+    loadedIdx.clear();
+    CHECK(LoadLibraryIndex(idxPath, 0x87654321u, loadedIdx));
+    CHECK(loadedIdx.size() == ctrl.State().library.size());
+
+    // 3. All-corrupt generations return AURA_RECOVER_BLOCKED_CORRUPT without deleting evidence.
+    const std::string corruptJsonPath = dir + "/all_corrupt.json";
+    const std::string cDst = "{truncated";
+    const std::string cBak = "not-json-at-all";
+    const std::string cPart = "{\"unterminated\": \"abc";
+    writeRaw(corruptJsonPath, cDst);
+    writeRaw(corruptJsonPath + ".bak", cBak);
+    writeRaw(corruptJsonPath + ".part", cPart);
+    CHECK(aura_recover_atomic_file_validated(corruptJsonPath.c_str(), aura_validate_json_object_file, nullptr) ==
+          AURA_RECOVER_BLOCKED_CORRUPT);
+    CHECK(aura_fs_file_exists(corruptJsonPath.c_str()) && readRaw(corruptJsonPath) == cDst);
+    CHECK(aura_fs_file_exists((corruptJsonPath + ".bak").c_str()) && readRaw(corruptJsonPath + ".bak") == cBak);
+    CHECK(aura_fs_file_exists((corruptJsonPath + ".part").c_str()) && readRaw(corruptJsonPath + ".part") == cPart);
+
+    aura::AuraSettings blockedCfg;
+    CHECK(!LoadAuraSettings(blockedCfg, corruptJsonPath.c_str()));
+    CHECK(aura_fs_file_exists(corruptJsonPath.c_str()));
+    CHECK(aura_fs_file_exists((corruptJsonPath + ".bak").c_str()));
+    CHECK(aura_fs_file_exists((corruptJsonPath + ".part").c_str()));
+
+    std::vector<aura::CustomShelf> blockedShelves;
+    CHECK(!LoadCustomShelves(blockedShelves, corruptJsonPath.c_str()));
+    std::vector<TitleEntry> blockedRibbons = ctrl.State().library;
+    CHECK(!LoadBacklogRibbons(blockedRibbons, corruptJsonPath.c_str()));
+
+    const std::string corruptIdxPath = dir + "/all_corrupt_idx.bin";
+    const std::string iDst = "BAD!";
+    const std::string iBak = "AIDX1234";
+    std::string iPart(16, '\0');
+    iPart[0] = 'A'; iPart[1] = 'I'; iPart[2] = 'D'; iPart[3] = 'X';
+    iPart[4] = 1;  // wrong AIDX version
+    writeRaw(corruptIdxPath, iDst);
+    writeRaw(corruptIdxPath + ".bak", iBak);
+    writeRaw(corruptIdxPath + ".part", iPart);
+    CHECK(!LoadLibraryIndex(corruptIdxPath, 0x87654321u, loadedIdx));
+    CHECK(aura_fs_file_exists(corruptIdxPath.c_str()) && readRaw(corruptIdxPath) == iDst);
+    CHECK(aura_fs_file_exists((corruptIdxPath + ".bak").c_str()) && readRaw(corruptIdxPath + ".bak") == iBak);
+    CHECK(aura_fs_file_exists((corruptIdxPath + ".part").c_str()) && readRaw(corruptIdxPath + ".part") == iPart);
+
+    aura::swap_detail::RemoveDirRecursive(dir);
+    ++gPassed;
+}
+
 }  // namespace
 
 int main() {
@@ -1167,6 +1314,7 @@ int main() {
     TestBackdropFxLoaderControllerAndPushV2();
     TestMultiProfilesPinThemesSaveTransferAndSharedBadge();
     Test3dsSaveProfileSwapAndRecovery();
+    TestValidatedAtomicRecoveryAndSaves();
 
     std::printf("=== Aura 3DS Host Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;

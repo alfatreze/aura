@@ -1,5 +1,6 @@
 #include "aura3ds/title_scanner.hpp"
 #include "aura3ds/icon_cache.hpp"
+#include "aura3ds/logger.hpp"
 #include "aura/aura_atomic_fs.h"
 #include "aura/metadata.hpp"
 #include "aura/nds_banner.hpp"
@@ -365,10 +366,70 @@ std::vector<CiaFileEntry> ScanCiaFolder(const std::string& dirPath) {
     return files;
 }
 
-void LoadAuraSettings(aura::AuraSettings& outSettings) {
-    FILE* f = std::fopen("sdmc:/_aura/settings.json", "rb");
-    if (!f) f = std::fopen("sdmc:/_pico/settings.json", "rb");
-    if (!f) return;
+namespace {
+
+std::string JsonEscape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if (c == '"' || c == '\\') out.push_back('\\');
+        out.push_back(c);
+    }
+    return out;
+}
+
+bool ValidateAidxHeaderFn(const char* path, void* ctx) {
+    (void)ctx;
+    if (!path || path[0] == '\0') return false;
+    struct stat st{};
+    if (stat(path, &st) != 0 || S_ISDIR(st.st_mode) || st.st_size < 16) {
+        return false;
+    }
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return false;
+    char magic[4]{};
+    uint32_t version = 0;
+    uint32_t sig = 0;
+    uint32_t count = 0;
+    const bool ok =
+        std::fread(magic, 1, 4, f) == 4 &&
+        std::memcmp(magic, "AIDX", 4) == 0 &&
+        std::fread(&version, 4, 1, f) == 1 &&
+        version == 2u &&
+        std::fread(&sig, 4, 1, f) == 1 &&
+        std::fread(&count, 4, 1, f) == 1 &&
+        count <= 4096u;
+    std::fclose(f);
+    return ok;
+}
+
+bool RecoverBeforeLoad(const char* path, aura_fs_validator_fn validator) {
+    if (!path || path[0] == '\0') return false;
+    const AuraAtomicRecoverStatus st = aura_recover_atomic_file_validated(path, validator, nullptr);
+    if (st == AURA_RECOVER_RESTORED_BAK) {
+        AuraLog(LogLevel::Warn, std::string("Recovered ") + path + " from validated .bak");
+    } else if (st == AURA_RECOVER_PROMOTED_PART) {
+        AuraLog(LogLevel::Warn, std::string("Promoted validated .part for ") + path);
+    } else if (st == AURA_RECOVER_BLOCKED_CORRUPT) {
+        AuraLog(
+            LogLevel::Error,
+            std::string("Blocked corrupt recovery for ") + path + " (all generations invalid)");
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+bool LoadAuraSettings(aura::AuraSettings& outSettings, const char* path) {
+    if (!RecoverBeforeLoad(path, aura_validate_json_object_file)) {
+        return false;
+    }
+    FILE* f = std::fopen(path, "rb");
+    if (!f && std::strcmp(path, "sdmc:/_aura/settings.json") == 0) {
+        f = std::fopen("sdmc:/_pico/settings.json", "rb");
+    }
+    if (!f) return false;
 
     char buf[2048] = {};
     size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
@@ -433,67 +494,42 @@ void LoadAuraSettings(aura::AuraSettings& outSettings) {
     std::string bfx = extractStr("backdropFxId");
     if (!bfx.empty()) outSettings.backdropFxId = bfx;
     outSettings.Clamp();
+    return true;
 }
 
-void SaveAuraSettings(const aura::AuraSettings& settings) {
+bool SaveAuraSettings(const aura::AuraSettings& settings, const char* path) {
+    if (!path || path[0] == '\0') return false;
 #ifdef __3DS__
     mkdir("sdmc:/_aura", 0777);
 #endif
     aura::AuraSettings clean = settings;
     clean.Clamp();
-    const char* part = "sdmc:/_aura/settings.json.part";
-    const char* dest = "sdmc:/_aura/settings.json";
-    FILE* f = std::fopen(part, "wb");
-    if (!f) return;
-    std::fprintf(f,
-        "{\n"
-        "  \"themeId\": \"%s\",\n"
-        "  \"darkModeOverride\": %u,\n"
-        "  \"accentPreset\": %u,\n"
-        "  \"petalDensity\": %u,\n"
-        "  \"depth3dPercent\": %u,\n"
-        "  \"glassPrismHero\": %s,\n"
-        "  \"frostedGlass\": %s,\n"
-        "  \"lumaAutoboot\": %s,\n"
-        "  \"kioskMode\": %s,\n"
-        "  \"guestPin\": \"%s\",\n"
-        "  \"locale\": \"%s\",\n"
-        "  \"highContrast\": %s,\n"
-        "  \"reducedMotion\": %s,\n"
-        "  \"autoDayNight\": %s,\n"
-        "  \"dayThemeId\": \"%s\",\n"
-        "  \"nightThemeId\": \"%s\",\n"
-        "  \"dayStartHour\": %u,\n"
-        "  \"nightStartHour\": %u,\n"
-        "  \"audioMuted\": %s,\n"
-        "  \"bgmEnabled\": %s,\n"
-        "  \"backdropFxId\": \"%s\"\n"
-        "}\n",
-        clean.themeId.c_str(),
-        static_cast<unsigned>(clean.darkModeOverride),
-        static_cast<unsigned>(clean.accentPreset),
-        static_cast<unsigned>(clean.petalDensity),
-        static_cast<unsigned>(clean.depth3dPercent),
-        clean.glassPrismHero ? "true" : "false",
-        clean.frostedGlass ? "true" : "false",
-        clean.lumaAutoboot ? "true" : "false",
-        clean.kioskMode ? "true" : "false",
-        clean.guestPin.c_str(),
-        clean.locale.c_str(),
-        clean.highContrast ? "true" : "false",
-        clean.reducedMotion ? "true" : "false",
-        clean.autoDayNight ? "true" : "false",
-        clean.dayThemeId.c_str(),
-        clean.nightThemeId.c_str(),
-        static_cast<unsigned>(clean.dayStartHour),
-        static_cast<unsigned>(clean.nightStartHour),
-        clean.audioMuted ? "true" : "false",
-        clean.bgmEnabled ? "true" : "false",
-        clean.backdropFxId.c_str());
-    std::fclose(f);
-    if (!aura_atomic_replace_file(part, dest)) {
-        std::remove(part);
-    }
+    std::string json;
+    json.reserve(640);
+    json += "{\n";
+    json += "  \"themeId\": \"" + JsonEscape(clean.themeId) + "\",\n";
+    json += "  \"darkModeOverride\": " + std::to_string(static_cast<unsigned>(clean.darkModeOverride)) + ",\n";
+    json += "  \"accentPreset\": " + std::to_string(static_cast<unsigned>(clean.accentPreset)) + ",\n";
+    json += "  \"petalDensity\": " + std::to_string(static_cast<unsigned>(clean.petalDensity)) + ",\n";
+    json += "  \"depth3dPercent\": " + std::to_string(static_cast<unsigned>(clean.depth3dPercent)) + ",\n";
+    json += std::string("  \"glassPrismHero\": ") + (clean.glassPrismHero ? "true" : "false") + ",\n";
+    json += std::string("  \"frostedGlass\": ") + (clean.frostedGlass ? "true" : "false") + ",\n";
+    json += std::string("  \"lumaAutoboot\": ") + (clean.lumaAutoboot ? "true" : "false") + ",\n";
+    json += std::string("  \"kioskMode\": ") + (clean.kioskMode ? "true" : "false") + ",\n";
+    json += "  \"guestPin\": \"" + JsonEscape(clean.guestPin) + "\",\n";
+    json += "  \"locale\": \"" + JsonEscape(clean.locale) + "\",\n";
+    json += std::string("  \"highContrast\": ") + (clean.highContrast ? "true" : "false") + ",\n";
+    json += std::string("  \"reducedMotion\": ") + (clean.reducedMotion ? "true" : "false") + ",\n";
+    json += std::string("  \"autoDayNight\": ") + (clean.autoDayNight ? "true" : "false") + ",\n";
+    json += "  \"dayThemeId\": \"" + JsonEscape(clean.dayThemeId) + "\",\n";
+    json += "  \"nightThemeId\": \"" + JsonEscape(clean.nightThemeId) + "\",\n";
+    json += "  \"dayStartHour\": " + std::to_string(static_cast<unsigned>(clean.dayStartHour)) + ",\n";
+    json += "  \"nightStartHour\": " + std::to_string(static_cast<unsigned>(clean.nightStartHour)) + ",\n";
+    json += std::string("  \"audioMuted\": ") + (clean.audioMuted ? "true" : "false") + ",\n";
+    json += std::string("  \"bgmEnabled\": ") + (clean.bgmEnabled ? "true" : "false") + ",\n";
+    json += "  \"backdropFxId\": \"" + JsonEscape(clean.backdropFxId) + "\"\n";
+    json += "}\n";
+    return aura_atomic_write_bytes(path, json.data(), json.size());
 }
 
 void ApplySavedFavorites(std::vector<TitleEntry>& titles) {
@@ -536,19 +572,12 @@ std::string TitlePersistenceKey(const TitleEntry& t) {
     return !t.ndsPath.empty() ? t.ndsPath : aura::FormatTitleIdHex(t.titleId);
 }
 
-std::string JsonEscape(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-        if (c == '"' || c == '\\') out.push_back('\\');
-        out.push_back(c);
-    }
-    return out;
-}
-
 }  // namespace
 
 bool LoadBacklogRibbons(std::vector<TitleEntry>& titles, const char* path) {
+    if (!RecoverBeforeLoad(path, aura_validate_json_object_file)) {
+        return false;
+    }
     FILE* f = std::fopen(path, "rb");
     if (!f) return false;
     std::string text;
@@ -589,32 +618,24 @@ bool LoadBacklogRibbons(std::vector<TitleEntry>& titles, const char* path) {
 }
 
 bool SaveBacklogRibbons(const std::vector<TitleEntry>& titles, const char* path) {
+    if (!path || path[0] == '\0') return false;
 #ifdef __3DS__
     mkdir("sdmc:/_aura", 0777);
 #endif
-    std::string part = std::string(path) + ".part";
-    FILE* f = std::fopen(part.c_str(), "wb");
-    if (!f) return false;
-
-    std::fprintf(f, "{\n  \"version\": 1,\n  \"entries\": [\n");
+    std::string json = "{\n  \"version\": 1,\n  \"entries\": [\n";
     bool first = true;
     for (const auto& t : titles) {
         if (t.ribbon == aura::BacklogRibbon::None) continue;
-        if (!first) std::fprintf(f, ",\n");
+        if (!first) json += ",\n";
         first = false;
-        std::fprintf(
-            f,
-            "    { \"id\": \"%s\", \"ribbon\": \"%s\" }",
-            JsonEscape(TitlePersistenceKey(t)).c_str(),
-            aura::BacklogRibbonSlug(t.ribbon));
+        json += "    { \"id\": \"";
+        json += JsonEscape(TitlePersistenceKey(t));
+        json += "\", \"ribbon\": \"";
+        json += aura::BacklogRibbonSlug(t.ribbon);
+        json += "\" }";
     }
-    std::fprintf(f, "\n  ]\n}\n");
-    std::fclose(f);
-    if (!aura_atomic_replace_file(part.c_str(), path)) {
-        std::remove(part.c_str());
-        return false;
-    }
-    return true;
+    json += "\n  ]\n}\n";
+    return aura_atomic_write_bytes(path, json.data(), json.size());
 }
 
 bool TryScanInsertedCart(TitleEntry& outCart) {
@@ -663,6 +684,9 @@ bool TryScanInsertedCart(TitleEntry& outCart) {
 }
 
 bool LoadCustomShelves(std::vector<aura::CustomShelf>& outShelves, const char* path) {
+    if (!RecoverBeforeLoad(path, aura_validate_json_object_file)) {
+        return false;
+    }
     FILE* f = std::fopen(path, "rb");
     if (!f) return false;
     std::string text;
@@ -728,40 +752,29 @@ bool LoadCustomShelves(std::vector<aura::CustomShelf>& outShelves, const char* p
 }
 
 bool SaveCustomShelves(const std::vector<aura::CustomShelf>& shelves, const char* path) {
+    if (!path || path[0] == '\0') return false;
 #ifdef __3DS__
     mkdir("sdmc:/_aura", 0777);
 #endif
-    std::string part = std::string(path) + ".part";
-    FILE* f = std::fopen(part.c_str(), "wb");
-    if (!f) return false;
-
-    std::fprintf(f, "{\n  \"version\": 1,\n  \"shelves\": [\n");
+    std::string json = "{\n  \"version\": 1,\n  \"shelves\": [\n";
     for (size_t i = 0; i < shelves.size(); ++i) {
         const auto& sh = shelves[i];
-        std::fprintf(
-            f,
-            "    {\n"
-            "      \"id\": \"%s\",\n"
-            "      \"name\": \"%s\",\n"
-            "      \"accent\": { \"r\": %u, \"g\": %u, \"b\": %u },\n"
-            "      \"itemKeys\": [",
-            JsonEscape(sh.id).c_str(),
-            JsonEscape(sh.name).c_str(),
-            static_cast<unsigned>(sh.accent.r),
-            static_cast<unsigned>(sh.accent.g),
-            static_cast<unsigned>(sh.accent.b));
+        json += "    {\n";
+        json += "      \"id\": \"" + JsonEscape(sh.id) + "\",\n";
+        json += "      \"name\": \"" + JsonEscape(sh.name) + "\",\n";
+        json += "      \"accent\": { \"r\": " + std::to_string(static_cast<unsigned>(sh.accent.r)) +
+                ", \"g\": " + std::to_string(static_cast<unsigned>(sh.accent.g)) +
+                ", \"b\": " + std::to_string(static_cast<unsigned>(sh.accent.b)) + " },\n";
+        json += "      \"itemKeys\": [";
         for (size_t j = 0; j < sh.itemKeys.size(); ++j) {
-            std::fprintf(f, "%s\"%s\"", (j == 0 ? "" : ", "), JsonEscape(sh.itemKeys[j]).c_str());
+            if (j != 0) json += ", ";
+            json += "\"" + JsonEscape(sh.itemKeys[j]) + "\"";
         }
-        std::fprintf(f, "]\n    }%s\n", (i + 1 < shelves.size()) ? "," : "");
+        json += "]\n    }";
+        json += (i + 1 < shelves.size()) ? ",\n" : "\n";
     }
-    std::fprintf(f, "  ]\n}\n");
-    std::fclose(f);
-    if (!aura_atomic_replace_file(part.c_str(), path)) {
-        std::remove(part.c_str());
-        return false;
-    }
-    return true;
+    json += "  ]\n}\n";
+    return aura_atomic_write_bytes(path, json.data(), json.size());
 }
 
 uint32_t ComputeQuickLibrarySignature() {
@@ -841,8 +854,18 @@ bool SaveLibraryIndex(const std::string& path, uint32_t signature, const std::ve
              (banLen == 0 || std::fwrite(t.ndsBannerRaw.data(), 1, banLen, f) == banLen);
     }
 
-    std::fclose(f);
-    if (!ok || !aura_atomic_replace_file(part.c_str(), path.c_str())) {
+    if (ok && !aura_fs_sync_file(f)) {
+        ok = false;
+    }
+    if (std::fclose(f) != 0) {
+        ok = false;
+    }
+    if (!ok) {
+        std::remove(part.c_str());
+        return false;
+    }
+    aura_fs_sync_parent_dir(part.c_str());
+    if (!aura_atomic_replace_file_validated(part.c_str(), path.c_str(), ValidateAidxHeaderFn, nullptr)) {
         std::remove(part.c_str());
         return false;
     }
@@ -851,6 +874,9 @@ bool SaveLibraryIndex(const std::string& path, uint32_t signature, const std::ve
 
 bool LoadLibraryIndex(const std::string& path, uint32_t expectedSignature, std::vector<TitleEntry>& outTitles) {
     outTitles.clear();
+    if (!RecoverBeforeLoad(path.c_str(), ValidateAidxHeaderFn)) {
+        return false;
+    }
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return false;
 

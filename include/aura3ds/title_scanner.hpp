@@ -25,9 +25,9 @@ std::vector<TitleEntry> ScanInstalledTitles(StorageSummary& outStorage);
 /// @brief Scans a directory (default sdmc:/cias) for installable .cia packages.
 std::vector<CiaFileEntry> ScanCiaFolder(const std::string& dirPath = "sdmc:/cias");
 
-/// @brief Loads & saves /_aura/settings.json cleanly.
-void LoadAuraSettings(aura::AuraSettings& outSettings);
-void SaveAuraSettings(const aura::AuraSettings& settings);
+/// @brief Loads & saves /_aura/settings.json atomically with validated crash recovery.
+bool LoadAuraSettings(aura::AuraSettings& outSettings, const char* path = "sdmc:/_aura/settings.json");
+bool SaveAuraSettings(const aura::AuraSettings& settings, const char* path = "sdmc:/_aura/settings.json");
 
 /// @brief Loads & saves /_aura/favorites.txt (one hex Title ID or ndsPath per line).
 void ApplySavedFavorites(std::vector<TitleEntry>& titles);

@@ -124,19 +124,31 @@ int main(int, char**) {
         aura3ds::LogLevel::Info,
         std::string("Boot: ") + (isNew3ds ? "N3DS 804MHz" : "O3DS") +
             (controller.State().hasHbldr ? " + hb:ldr" : ""));
-    aura3ds::LoadAuraSettings(controller.State().settings);
-    // [N8] Recover any interrupted atomic writes and restore /_nds/nds-bootstrap.ini if backed up by twl-bridge.
-    aura_recover_atomic_file("sdmc:/_aura/settings.json");
-    aura_recover_atomic_file("sdmc:/_aura/shelves.json");
-    aura_recover_atomic_file("sdmc:/_aura/backlog.json");
-    aura_recover_atomic_file("sdmc:/_nds/nds-bootstrap.ini");
-    if (!aura_fs_file_exists("sdmc:/_aura/nds-bootstrap.ini") &&
+    // [N8] Run validated boot-time recovery before loading settings/shelves/backlog or restoring /_nds/nds-bootstrap.ini.
+    auto recoverValidated = [](const char* path, aura_fs_validator_fn validator) {
+        const AuraAtomicRecoverStatus st = aura_recover_atomic_file_validated(path, validator, nullptr);
+        if (st == AURA_RECOVER_RESTORED_BAK) {
+            aura3ds::AuraLog(aura3ds::LogLevel::Warn, std::string("Recovered ") + path + " from validated .bak");
+        } else if (st == AURA_RECOVER_PROMOTED_PART) {
+            aura3ds::AuraLog(aura3ds::LogLevel::Warn, std::string("Promoted validated .part for ") + path);
+        } else if (st == AURA_RECOVER_BLOCKED_CORRUPT) {
+            aura3ds::AuraLog(
+                aura3ds::LogLevel::Error,
+                std::string("Blocked corrupt recovery for ") + path + " (all generations invalid; evidence kept)");
+        }
+    };
+    recoverValidated("sdmc:/_aura/settings.json", aura_validate_json_object_file);
+    recoverValidated("sdmc:/_aura/shelves.json", aura_validate_json_object_file);
+    recoverValidated("sdmc:/_aura/backlog.json", aura_validate_json_object_file);
+    recoverValidated("sdmc:/_nds/nds-bootstrap.ini", aura_validate_nonempty_file);
+    if (!aura_fs_file_exists("sdmc:/_nds/nds-bootstrap.ini") &&
         aura_fs_file_exists("sdmc:/_aura/backups/nds-bootstrap.ini.bak")) {
         if (aura_atomic_copy_file("sdmc:/_aura/backups/nds-bootstrap.ini.bak", "sdmc:/_nds/nds-bootstrap.ini")) {
             std::remove("sdmc:/_aura/backups/nds-bootstrap.ini.bak");
             aura3ds::AuraLog(aura3ds::LogLevel::Info, "Restored /_nds/nds-bootstrap.ini backup on boot");
         }
     }
+    aura3ds::LoadAuraSettings(controller.State().settings);
     controller.SetBackdropEffects(aura3ds::ScanBackdropEffects("romfs:/effects", "sdmc:/_aura/effects"));
     if (auto th = aura::FindCanonicalTheme(controller.State().settings.themeId)) {
         controller.State().theme = *th;
