@@ -161,6 +161,7 @@ bool AuraLensPushServer::Start(uint16_t port, std::string pairingCode, std::stri
 
     _listenFd = fd;
     _udpFd = ufd;
+    _rxBuf.resize(32768);
 
     u32 ip = static_cast<u32>(gethostid());
     struct in_addr ina{};
@@ -193,6 +194,8 @@ void AuraLensPushServer::Stop() {
         _udpFd = -1;
     }
 #endif
+    _rxBuf.clear();
+    _rxBuf.shrink_to_fit();
 }
 
 void AuraLensPushServer::PollUdpDiscovery() {
@@ -526,13 +529,13 @@ bool AuraLensPushServer::PollIncomingPush(ReceivedPush& outPush, InstallProgress
     }
 
     if (_stage == RxStage::ReadingPayload) {
-        u8 buf[32768];
-        size_t toRead = static_cast<size_t>(std::min<uint64_t>(sizeof(buf), _header.payloadSize - _bytesWritten));
-        ssize_t n = recv(_clientFd, buf, toRead, 0);
+        if (_rxBuf.size() < 32768) _rxBuf.resize(32768);
+        size_t toRead = static_cast<size_t>(std::min<uint64_t>(_rxBuf.size(), _header.payloadSize - _bytesWritten));
+        ssize_t n = recv(_clientFd, _rxBuf.data(), toRead, 0);
         if (n > 0) {
             _lastProgressMs = nowMs;
             size_t want = static_cast<size_t>(n);
-            size_t wrote = std::fwrite(buf, 1, want, static_cast<FILE*>(_outFile));
+            size_t wrote = std::fwrite(_rxBuf.data(), 1, want, static_cast<FILE*>(_outFile));
             if (wrote != want) {
                 CloseClient("ERR:SD write error during transfer\n");
                 outProgress.active = false;
@@ -540,7 +543,7 @@ bool AuraLensPushServer::PollIncomingPush(ReceivedPush& outPush, InstallProgress
                 outProgress.statusLine = "SD write error";
                 return false;
             }
-            _sha256.Update(buf, want);
+            _sha256.Update(_rxBuf.data(), want);
             _bytesWritten += static_cast<uint64_t>(want);
 
             outProgress.active = true;

@@ -22,26 +22,37 @@
 #include <ctime>
 #include <limits>
 #include <malloc.h>
+#include <memory>
+
+#ifdef __3DS__
+extern "C" {
+u32 __stacksize__ = 0x40000;  // Match aura.rsf 256 KiB stack for .3dsx HBL builds.
+}
+#endif
 
 namespace {
 
 constexpr u32 kSocAlign = 0x1000;
 constexpr const char* kLibraryIndexPath = "sdmc:/_aura/library_index.bin";
 
-void RefreshHardwareTelemetry1Hz(aura3ds::AuraAppState& st) {
-    u8 bat = 5;
-    if (R_SUCCEEDED(PTMU_GetBatteryLevel(&bat))) {
-        st.batteryLevel = static_cast<uint8_t>((bat >= 4) ? 4 : bat);
+void RefreshHardwareTelemetry1Hz(aura3ds::AuraAppState& st, bool ptmuOk, bool acOk) {
+    if (ptmuOk) {
+        u8 bat = 5;
+        if (R_SUCCEEDED(PTMU_GetBatteryLevel(&bat))) {
+            st.batteryLevel = static_cast<uint8_t>((bat >= 4) ? 4 : bat);
+        }
+
+        u8 chg = 0;
+        if (R_SUCCEEDED(PTMU_GetBatteryChargeState(&chg))) {
+            st.isCharging = (chg != 0);
+        }
     }
 
-    u8 chg = 0;
-    if (R_SUCCEEDED(PTMU_GetBatteryChargeState(&chg))) {
-        st.isCharging = (chg != 0);
-    }
-
-    u32 wifi = 0;
-    if (R_SUCCEEDED(ACU_GetWifiStatus(&wifi))) {
-        st.wifiConnected = (wifi != 0);
+    if (acOk) {
+        u32 wifi = 0;
+        if (R_SUCCEEDED(ACU_GetWifiStatus(&wifi))) {
+            st.wifiConnected = (wifi != 0);
+        }
     }
 
     time_t now = std::time(nullptr);
@@ -127,34 +138,59 @@ void ReloadLibraryAndIndex(aura3ds::AuraController& controller) {
 int main(int, char**) {
     gfxInitDefault();
     gfxSet3D(true);
-    romfsInit();
-    amInit();
-    ptmuInit();
-    acInit();
-    cfguInit();
+    const bool romfsOk = R_SUCCEEDED(romfsInit());
+    const bool amOk = R_SUCCEEDED(amInit());
+    const bool ptmuOk = R_SUCCEEDED(ptmuInit());
+    const bool acOk = R_SUCCEEDED(acInit());
+    const bool cfguOk = R_SUCCEEDED(cfguInit());
 
     bool isNew3ds = false;
     APT_CheckNew3DS(&isNew3ds);
+    bool irrstOk = false;
     if (isNew3ds) {
         osSetSpeedupEnable(true);
-        irrstInit();
+        irrstOk = R_SUCCEEDED(irrstInit());
     } else {
         // Reserve 30% core #1 CPU slice for Old 3DS background worker installs.
         APT_SetAppCpuTimeLimit(30);
     }
 
     const aura3ds::HardwareProfile hw = aura3ds::HardwareProfile::ForHardware(isNew3ds);
-    const u32 socSize = isNew3ds ? 0x200000u : 0x100000u;
-    u32* socBuffer = static_cast<u32*>(memalign(kSocAlign, socSize));
-    bool socOk = (socBuffer != nullptr) && R_SUCCEEDED(socInit(socBuffer, socSize));
+    aura3ds::AuraLog(
+        aura3ds::LogLevel::Info,
+        std::string("Boot: start (") + (isNew3ds ? "N3DS 804MHz" : "O3DS") +
+            ", am=" + (amOk ? "1" : "0") +
+            ", ptmu=" + (ptmuOk ? "1" : "0") +
+            ", ac=" + (acOk ? "1" : "0") +
+            ", cfgu=" + (cfguOk ? "1" : "0") +
+            ", romfs=" + (romfsOk ? "1" : "0") +
+            ", irrst=" + (irrstOk ? "1" : "0") + ")");
 
-    aura3ds::AuraController controller;
+    auto rendererPtr = std::make_unique<aura3ds::AuraRenderer>();
+    auto& renderer = *rendererPtr;
+    if (!renderer.Init()) {
+        aura3ds::AuraLog(aura3ds::LogLevel::Error, "Boot: renderer Init failed");
+        if (irrstOk) irrstExit();
+        if (cfguOk) cfguExit();
+        if (acOk) acExit();
+        if (ptmuOk) ptmuExit();
+        if (amOk) amExit();
+        if (romfsOk) romfsExit();
+        gfxExit();
+        return 1;
+    }
+    aura3ds::AuraLog(aura3ds::LogLevel::Info, "Boot: renderer ready");
+    renderer.RenderBootSplash("Starting Aura...");
+
+    auto controllerPtr = std::make_unique<aura3ds::AuraController>();
+    auto& controller = *controllerPtr;
     controller.State().hw = hw;
     controller.State().hasHbldr = aura3ds::DetectLumaHbldr();
     aura3ds::AuraLog(
         aura3ds::LogLevel::Info,
-        std::string("Boot: ") + (isNew3ds ? "N3DS 804MHz" : "O3DS") +
-            (controller.State().hasHbldr ? " + hb:ldr" : ""));
+        std::string("Boot: controller ready") + (controller.State().hasHbldr ? " + hb:ldr" : ""));
+
+    renderer.RenderBootSplash("Loading themes & profiles...");
     // [N8] Run validated boot-time recovery before loading settings/shelves/backlog or restoring /_nds/nds-bootstrap.ini.
     auto recoverValidated = [](const char* path, aura_fs_validator_fn validator) {
         const AuraAtomicRecoverStatus st = aura_recover_atomic_file_validated(path, validator, nullptr);
@@ -194,7 +230,7 @@ int main(int, char**) {
     }
     aura3ds::LoadAuraSettings(controller.State().settings);
     controller.SetBackdropEffects(aura3ds::ScanBackdropEffects(
-        "romfs:/effects", "sdmc:/_aura/effects", hw.maxBackdropSpriteBytes));
+        romfsOk ? "romfs:/effects" : "", "sdmc:/_aura/effects", hw.maxBackdropSpriteBytes));
     if (auto th = aura::FindCanonicalTheme(controller.State().settings.themeId)) {
         controller.State().theme = *th;
     }
@@ -213,7 +249,7 @@ int main(int, char**) {
 
     aura3ds::LoadCustomShelves(controller.State().shelves);
     controller.LoadNotesFromSd();
-    RefreshHardwareTelemetry1Hz(controller.State());
+    RefreshHardwareTelemetry1Hz(controller.State(), ptmuOk, acOk);
     controller.ApplyAutoDayNightForHour(controller.State().clockHour);
 
     // Initialize Slot-1 state so we only fire Click-In Spotlight on physical insertion transitions.
@@ -221,10 +257,13 @@ int main(int, char**) {
     FSUSER_CardSlotIsInserted(&initialCart);
     controller.State().lastCartInserted = initialCart;
 
-    aura3ds::AuraAudioEngine audio;
+    auto audioPtr = std::make_unique<aura3ds::AuraAudioEngine>();
+    auto& audio = *audioPtr;
     audio.Init(controller.State().settings.audioMuted, controller.State().settings.bgmEnabled);
 
     // Fast boot path via binary v3 library + SMDH cache, falling back to full AM scan on signature mismatch.
+    renderer.RenderBootSplash("Scanning 3DS & DS library...");
+    aura3ds::AuraLog(aura3ds::LogLevel::Info, "Boot: scanning library");
     uint32_t bootSig = aura3ds::ComputeQuickLibrarySignature();
     std::vector<aura3ds::TitleEntry> titles;
     if (!aura3ds::LoadLibraryIndex(kLibraryIndexPath, bootSig, titles, hw.maxInlineAssetBytes) || titles.empty()) {
@@ -251,6 +290,8 @@ int main(int, char**) {
     }
 
     // Boot-time crash recovery for interrupted 3DS User SaveData swaps & Aura launch session trust.
+    renderer.RenderBootSplash("Checking save safety...");
+    aura3ds::AuraLog(aura3ds::LogLevel::Info, "Boot: checking save & pending CIA recovery");
     std::string swapRecoverNote;
     if (!aura3ds::RecoverInterrupted3dsSaveSwap("sdmc:", swapRecoverNote)) {
         controller.State().swapRecoveryBlocked = true;
@@ -262,9 +303,11 @@ int main(int, char**) {
     controller.State().quarantinedSaves = aura3ds::ScanQuarantinedSaves("sdmc:");
 
     // Boot recovery check for interrupted CIA installations.
-    controller.State().pendingRecoveryTitles = aura3ds::CheckPendingCiaRecovery();
-    if (!controller.State().pendingRecoveryTitles.empty()) {
-        controller.ShowToast("Interrupted CIA import detected (open Installer to clear)", 180);
+    if (amOk) {
+        controller.State().pendingRecoveryTitles = aura3ds::CheckPendingCiaRecovery();
+        if (!controller.State().pendingRecoveryTitles.empty()) {
+            controller.ShowToast("Interrupted CIA import detected (open Installer to clear)", 180);
+        }
     }
 
     // Apply backlog ribbons + per-profile favorites & playtime, then auto-open ProfilePicker only when 2+ profiles exist.
@@ -284,19 +327,40 @@ int main(int, char**) {
         controller.ShowToast(swapRecoverNote, 160);
     }
 
-    // Push v2 receiver stays OFF by default until the user opens the Receive sheet.
-    aura3ds::AuraLensPushServer pushServer;
-    aura3ds::QrCameraScanner qrScanner;
-    aura3ds::CiaInstallWorker installWorker;
+    // Push v2 receiver and SOC sockets stay OFF at boot and initialize lazily only on user opt-in.
+    auto pushServerPtr = std::make_unique<aura3ds::AuraLensPushServer>();
+    auto& pushServer = *pushServerPtr;
+    auto qrScannerPtr = std::make_unique<aura3ds::QrCameraScanner>();
+    auto& qrScanner = *qrScannerPtr;
+    auto installWorkerPtr = std::make_unique<aura3ds::CiaInstallWorker>();
+    auto& installWorker = *installWorkerPtr;
 
-    aura3ds::AuraRenderer renderer;
-    if (!renderer.Init()) {
-        if (socOk) socExit();
-        free(socBuffer);
-        if (isNew3ds) irrstExit();
-        cfguExit(); acExit(); ptmuExit(); amExit(); romfsExit(); gfxExit();
-        return 1;
-    }
+    u32* socBuffer = nullptr;
+    bool socOk = false;
+    auto ensureSocInit = [&]() -> bool {
+        if (socOk) return true;
+        const u32 socSize = isNew3ds ? 0x100000u : 0x80000u;
+        if (!socBuffer) {
+            socBuffer = static_cast<u32*>(memalign(kSocAlign, socSize));
+        }
+        if (!socBuffer) {
+            aura3ds::AuraLog(aura3ds::LogLevel::Error, "Lazy socInit failed: out of memory");
+            return false;
+        }
+        if (R_FAILED(socInit(socBuffer, socSize))) {
+            aura3ds::AuraLog(aura3ds::LogLevel::Error, "Lazy socInit failed");
+            free(socBuffer);
+            socBuffer = nullptr;
+            return false;
+        }
+        socOk = true;
+        aura3ds::AuraLog(aura3ds::LogLevel::Info, "Lazy socInit succeeded");
+        return true;
+    };
+
+    aura3ds::AuraLog(
+        aura3ds::LogLevel::Info,
+        "Boot: ready (" + std::to_string(controller.State().library.size()) + " titles)");
 
     bool touching = false;
     bool drawingNoteStroke = false;
@@ -320,11 +384,13 @@ int main(int, char**) {
         float tx = static_cast<float>(cpad.dx) / 156.0f;
         float ty = static_cast<float>(cpad.dy) / 156.0f;
         if (isNew3ds) {
-            irrstScanInput();
-            circlePosition cstick{};
-            irrstCstickRead(&cstick);
-            tx = std::clamp(tx + static_cast<float>(cstick.dx) / 180.0f, -1.0f, 1.0f);
-            ty = std::clamp(ty + static_cast<float>(cstick.dy) / 180.0f, -1.0f, 1.0f);
+            if (irrstOk) {
+                irrstScanInput();
+                circlePosition cstick{};
+                irrstCstickRead(&cstick);
+                tx = std::clamp(tx + static_cast<float>(cstick.dx) / 180.0f, -1.0f, 1.0f);
+                ty = std::clamp(ty + static_cast<float>(cstick.dy) / 180.0f, -1.0f, 1.0f);
+            }
             if (controller.State().view != aura3ds::AppView::QuarantinePicker &&
                 controller.State().view != aura3ds::AppView::ProfilePicker &&
                 !controller.State().HasBlockingModal()) {
@@ -339,7 +405,7 @@ int main(int, char**) {
         telemetryAccumSec += dt;
         if (telemetryAccumSec >= 1.0f) {
             telemetryAccumSec = 0.0f;
-            RefreshHardwareTelemetry1Hz(controller.State());
+            RefreshHardwareTelemetry1Hz(controller.State(), ptmuOk, acOk);
             controller.ApplyAutoDayNightForHour(controller.State().clockHour);
 
             bool nowCart = false;
@@ -646,11 +712,18 @@ int main(int, char**) {
         }
 
         // Opt-in Push v2 Receive Sheet lifecycle (active ONLY while Receive Sheet is open)
-        bool wantPushServer =
-            socOk &&
+        bool wantReceiveOpen =
             (controller.State().view == aura3ds::AppView::AuraInstaller) &&
             (controller.State().installerTab == aura3ds::InstallerTab::MacPush) &&
             controller.State().receiveSheetOpen;
+        if (wantReceiveOpen && !socOk) {
+            if (!ensureSocInit()) {
+                controller.State().receiveSheetOpen = false;
+                controller.ShowToast("Network socket unavailable");
+                wantReceiveOpen = false;
+            }
+        }
+        bool wantPushServer = socOk && wantReceiveOpen;
 
         if (wantPushServer && !pushServer.IsListening()) {
             std::string code = GenerateSixDigitPairingCode();
@@ -737,6 +810,11 @@ int main(int, char**) {
         if (controller.State().approvedQrDownload.has_value()) {
             aura3ds::QrInstallRequest req = *controller.State().approvedQrDownload;
             controller.State().approvedQrDownload.reset();
+            if (!ensureSocInit()) {
+                controller.State().installProgress.failed = true;
+                controller.State().installProgress.active = false;
+                controller.ShowToast("Network socket unavailable");
+            } else {
             std::string err;
             std::string effectiveOrigin;
             const std::string dlPath = "sdmc:/cias/" + req.filename;
@@ -773,6 +851,7 @@ int main(int, char**) {
                 controller.State().installProgress.failed = true;
                 controller.State().installProgress.active = false;
                 controller.ShowToast(err.empty() ? "QR download failed" : err);
+            }
             }
         }
 
@@ -1243,12 +1322,12 @@ int main(int, char**) {
 
     if (socOk) socExit();
     free(socBuffer);
-    if (isNew3ds) irrstExit();
-    cfguExit();
-    acExit();
-    ptmuExit();
-    amExit();
-    romfsExit();
+    if (irrstOk) irrstExit();
+    if (cfguOk) cfguExit();
+    if (acOk) acExit();
+    if (ptmuOk) ptmuExit();
+    if (amOk) amExit();
+    if (romfsOk) romfsExit();
     gfxExit();
 
     aura3ds::ExecuteArmedLaunch();

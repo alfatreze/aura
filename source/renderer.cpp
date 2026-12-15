@@ -58,12 +58,13 @@ inline void DrawRadialGlow(float cx, float cy, float maxRadius, aura::Rgb8 col, 
 }
 
 void DrawTextC2D(C2D_TextBuf buf, C2D_Font font, float x, float y, float scale, u32 color, u32 alignFlags, const char* str) {
-    if (!str || str[0] == '\0') return;
+    if (!buf || !str || str[0] == '\0') return;
     C2D_Text txt{};
     C2D_TextBufClear(buf);
-    C2D_TextFontParse(&txt, font, buf, str);
-    C2D_TextOptimize(&txt);
-    C2D_DrawText(&txt, C2D_WithColor | alignFlags, x, y, 0.5f, scale, scale, color);
+    if (C2D_TextFontParse(&txt, font, buf, str) != nullptr) {
+        C2D_TextOptimize(&txt);
+        C2D_DrawText(&txt, C2D_WithColor | alignFlags, x, y, 0.5f, scale, scale, color);
+    }
 }
 
 void DrawHeartGlyph(float cx, float cy, float r, u32 clr) {
@@ -1921,16 +1922,51 @@ AuraRenderer::~AuraRenderer() {
 bool AuraRenderer::Init() {
 #ifdef __3DS__
     if (_topLeft) return true;
-    C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
-    C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
+    if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE)) {
+        AuraLog(LogLevel::Error, "Renderer init failed: C3D_Init");
+        return false;
+    }
+    if (!C2D_Init(C2D_DEFAULT_MAX_OBJECTS)) {
+        AuraLog(LogLevel::Error, "Renderer init failed: C2D_Init");
+        C3D_Fini();
+        return false;
+    }
     C2D_Prepare();
 
     _topLeft = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
     _topRight = C2D_CreateScreenTarget(GFX_TOP, GFX_RIGHT);
     _botTarget = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
     _textBuf = C2D_TextBufNew(1024);
-    _sysFont = C2D_FontLoadSystem(CFG_REGION_USA);
-    return _topLeft && _topRight && _botTarget && _textBuf;
+
+    u8 region = CFG_REGION_USA;
+    if (R_SUCCEEDED(CFGU_SecureInfoGetRegion(&region))) {
+        _sysFont = C2D_FontLoadSystem(static_cast<CFG_Region>(region));
+    }
+    if (!_sysFont) {
+        _sysFont = C2D_FontLoadSystem(CFG_REGION_USA);
+    }
+    if (!_sysFont) {
+        AuraLog(LogLevel::Warn, "C2D_FontLoadSystem returned null — falling back to default system font");
+    }
+
+    if (!_topLeft || !_topRight || !_botTarget || !_textBuf) {
+        AuraLog(LogLevel::Error, "Renderer init failed: screen target or textBuf allocation");
+        if (_sysFont) {
+            C2D_FontFree(static_cast<C2D_Font>(_sysFont));
+            _sysFont = nullptr;
+        }
+        if (_textBuf) {
+            C2D_TextBufDelete(static_cast<C2D_TextBuf>(_textBuf));
+            _textBuf = nullptr;
+        }
+        _topLeft = nullptr;
+        _topRight = nullptr;
+        _botTarget = nullptr;
+        C2D_Fini();
+        C3D_Fini();
+        return false;
+    }
+    return true;
 #else
     return true;
 #endif
@@ -1956,6 +1992,54 @@ void AuraRenderer::Shutdown() {
 #endif
 }
 
+void AuraRenderer::RenderBootSplash(const char* statusLine) {
+#ifdef __3DS__
+    if (!_topLeft || !_botTarget || !_textBuf) return;
+    C2D_TextBuf buf = static_cast<C2D_TextBuf>(_textBuf);
+    C2D_Font font = static_cast<C2D_Font>(_sysFont);
+    const char* msg = (statusLine && statusLine[0] != '\0') ? statusLine : "Starting Aura...";
+
+    const u32 bgTop = C2D_Color32(22, 16, 36, 255);
+    const u32 bgBot = C2D_Color32(14, 10, 24, 255);
+    const u32 txtCol = C2D_Color32(248, 242, 252, 255);
+    const u32 subCol = C2D_Color32(204, 190, 224, 255);
+    const u32 accCol = C2D_Color32(255, 141, 184, 255);
+
+    auto drawTopSplash = [&]() {
+        C2D_DrawRectangle(0, 0, 0.5f, 400, 240, bgTop, bgTop, bgBot, bgBot);
+        DrawRadialGlow(200, 96, 86, aura::Rgb8(255, 141, 184), 85, 5);
+        DrawRoundedRect(92, 68, 216, 84, 18, C2D_Color32(36, 27, 56, 224));
+        DrawRoundedOutline(92, 68, 216, 84, 18, 1.2f, C2D_Color32(255, 141, 184, 110));
+        DrawTextC2D(buf, font, 200, 86, 0.72f, txtCol, C2D_AlignCenter, "Aura");
+        DrawTextC2D(buf, font, 200, 122, 0.38f, accCol, C2D_AlignCenter, msg);
+    };
+
+    C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+
+    C2D_TargetClear(static_cast<C3D_RenderTarget*>(_topLeft), bgBot);
+    C2D_SceneBegin(static_cast<C3D_RenderTarget*>(_topLeft));
+    drawTopSplash();
+
+    if (_topRight && osGet3DSliderState() > 0.05f) {
+        C2D_TargetClear(static_cast<C3D_RenderTarget*>(_topRight), bgBot);
+        C2D_SceneBegin(static_cast<C3D_RenderTarget*>(_topRight));
+        drawTopSplash();
+    }
+
+    C2D_TargetClear(static_cast<C3D_RenderTarget*>(_botTarget), bgBot);
+    C2D_SceneBegin(static_cast<C3D_RenderTarget*>(_botTarget));
+    C2D_DrawRectangle(0, 0, 0.5f, 320, 240, bgTop, bgTop, bgBot, bgBot);
+    DrawRoundedRect(32, 86, 256, 68, 16, C2D_Color32(36, 27, 56, 215));
+    DrawRoundedOutline(32, 86, 256, 68, 16, 1.0f, C2D_Color32(255, 255, 255, 42));
+    DrawTextC2D(buf, font, 160, 102, 0.44f, txtCol, C2D_AlignCenter, "Preparing your library...");
+    DrawTextC2D(buf, font, 160, 126, 0.34f, subCol, C2D_AlignCenter, msg);
+
+    C3D_FrameEnd(0);
+#else
+    (void)statusLine;
+#endif
+}
+
 void AuraRenderer::RenderFrame(const AuraController& controller, const uint16_t* cameraRgb565) {
 #ifdef __3DS__
     _iconCache.SetMaxEntries(controller.State().hw.iconCacheBudget);
@@ -1963,6 +2047,7 @@ void AuraRenderer::RenderFrame(const AuraController& controller, const uint16_t*
     C2D_Font font = static_cast<C2D_Font>(_sysFont);
 
     C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+    _iconCache.FlushPendingDeletes();
 
     C2D_TargetClear(static_cast<C3D_RenderTarget*>(_topLeft), C2D_Color32(16, 12, 24, 255));
     C2D_SceneBegin(static_cast<C3D_RenderTarget*>(_topLeft));

@@ -15,6 +15,9 @@ public:
     bool Init();
     void Shutdown();
 
+    /// @brief Renders a minimal Aura loading frame on both screens before heavy SD/AM startup work.
+    void RenderBootSplash(const char* statusLine);
+
     /// @brief Renders Top (left + optional stereoscopic right) and Bottom screens.
     void RenderFrame(const AuraController& controller, const uint16_t* cameraRgb565 = nullptr);
 

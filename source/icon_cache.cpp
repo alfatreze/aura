@@ -62,11 +62,23 @@ void GpuIconCache::EvictLruIfNeeded(size_t targetMax) {
         auto lruIt = std::min_element(
             _entries.begin(),
             _entries.end(),
-            [](const Entry& a, const Entry& b) { return a.lastUsedTick < b.lastUsedTick; });
+            [](const std::unique_ptr<Entry>& a, const std::unique_ptr<Entry>& b) {
+                return a->lastUsedTick < b->lastUsedTick;
+            });
         if (lruIt == _entries.end()) break;
-        if (lruIt->valid) C3D_TexDelete(&lruIt->tex);
+        if ((*lruIt)->valid) {
+            _pendingDeletes.push_back((*lruIt)->tex);
+            (*lruIt)->valid = false;
+        }
         _entries.erase(lruIt);
     }
+}
+
+void GpuIconCache::FlushPendingDeletes() {
+    for (auto& tex : _pendingDeletes) {
+        C3D_TexDelete(&tex);
+    }
+    _pendingDeletes.clear();
 }
 
 bool GpuIconCache::GetOrUpload(uint64_t titleId, const std::vector<uint8_t>& smdhTiled48, C2D_Image& outImg) {
@@ -74,28 +86,28 @@ bool GpuIconCache::GetOrUpload(uint64_t titleId, const std::vector<uint8_t>& smd
 
     ++_useCounter;
     for (auto& e : _entries) {
-        if (e.valid && e.titleId == titleId) {
-            e.lastUsedTick = _useCounter;
-            outImg.tex = &e.tex;
-            outImg.subtex = &e.subtex;
+        if (e && e->valid && e->titleId == titleId) {
+            e->lastUsedTick = _useCounter;
+            outImg.tex = &e->tex;
+            outImg.subtex = &e->subtex;
             return true;
         }
     }
 
     EvictLruIfNeeded(_maxEntries > 0 ? _maxEntries - 1 : 0);
 
-    Entry entry;
-    entry.titleId = titleId;
-    entry.lastUsedTick = _useCounter;
-    if (!C3D_TexInit(&entry.tex, 64, 64, GPU_RGB565)) {
+    auto entry = std::make_unique<Entry>();
+    entry->titleId = titleId;
+    entry->lastUsedTick = _useCounter;
+    if (!C3D_TexInit(&entry->tex, 64, 64, GPU_RGB565)) {
         return false;
     }
-    C3D_TexSetFilter(&entry.tex, GPU_LINEAR, GPU_LINEAR);
-    std::memset(entry.tex.data, 0, entry.tex.size);
+    C3D_TexSetFilter(&entry->tex, GPU_LINEAR, GPU_LINEAR);
+    std::memset(entry->tex.data, 0, entry->tex.size);
 
     // SMDH large icon is 6x6 blocks of 8x8 Morton-tiled RGB565 pixels (64 u16s per tile).
     const u16* src = reinterpret_cast<const u16*>(smdhTiled48.data());
-    u16* dst = static_cast<u16*>(entry.tex.data);
+    u16* dst = static_cast<u16*>(entry->tex.data);
     for (int ty = 0; ty < 6; ++ty) {
         for (int tx = 0; tx < 6; ++tx) {
             const u16* sTile = src + (ty * 6 + tx) * 64;
@@ -103,18 +115,18 @@ bool GpuIconCache::GetOrUpload(uint64_t titleId, const std::vector<uint8_t>& smd
             std::memcpy(dTile, sTile, 64 * sizeof(u16));
         }
     }
-    GSPGPU_FlushDataCache(entry.tex.data, entry.tex.size);
+    GSPGPU_FlushDataCache(entry->tex.data, entry->tex.size);
 
-    entry.subtex.width = 48;
-    entry.subtex.height = 48;
-    entry.subtex.left = 0.0f;
-    entry.subtex.top = 1.0f;
-    entry.subtex.right = 48.0f / 64.0f;
-    entry.subtex.bottom = 1.0f - (48.0f / 64.0f);
-    entry.valid = true;
+    entry->subtex.width = 48;
+    entry->subtex.height = 48;
+    entry->subtex.left = 0.0f;
+    entry->subtex.top = 1.0f;
+    entry->subtex.right = 48.0f / 64.0f;
+    entry->subtex.bottom = 1.0f - (48.0f / 64.0f);
+    entry->valid = true;
 
     _entries.push_back(std::move(entry));
-    Entry& stored = _entries.back();
+    Entry& stored = *_entries.back();
     outImg.tex = &stored.tex;
     outImg.subtex = &stored.subtex;
     return true;
@@ -125,27 +137,27 @@ bool GpuIconCache::GetOrUploadRgb565_32(uint64_t cacheKey, const uint16_t* linea
 
     ++_useCounter;
     for (auto& e : _entries) {
-        if (e.valid && e.titleId == cacheKey) {
-            e.lastUsedTick = _useCounter;
-            outImg.tex = &e.tex;
-            outImg.subtex = &e.subtex;
+        if (e && e->valid && e->titleId == cacheKey) {
+            e->lastUsedTick = _useCounter;
+            outImg.tex = &e->tex;
+            outImg.subtex = &e->subtex;
             return true;
         }
     }
 
     EvictLruIfNeeded(_maxEntries > 0 ? _maxEntries - 1 : 0);
 
-    Entry entry;
-    entry.titleId = cacheKey;
-    entry.lastUsedTick = _useCounter;
-    if (!C3D_TexInit(&entry.tex, 64, 64, GPU_RGB565)) {
+    auto entry = std::make_unique<Entry>();
+    entry->titleId = cacheKey;
+    entry->lastUsedTick = _useCounter;
+    if (!C3D_TexInit(&entry->tex, 64, 64, GPU_RGB565)) {
         return false;
     }
-    C3D_TexSetFilter(&entry.tex, GPU_LINEAR, GPU_LINEAR);
-    std::memset(entry.tex.data, 0, entry.tex.size);
+    C3D_TexSetFilter(&entry->tex, GPU_LINEAR, GPU_LINEAR);
+    std::memset(entry->tex.data, 0, entry->tex.size);
 
     // Pack 32x32 linear RGB565 pixels into top-left 4x4 PICA200 8x8 Morton tiles.
-    u16* dst = static_cast<u16*>(entry.tex.data);
+    u16* dst = static_cast<u16*>(entry->tex.data);
     for (int ty = 0; ty < 4; ++ty) {
         for (int tx = 0; tx < 4; ++tx) {
             u16* dTile = dst + (ty * 8 + tx) * 64;
@@ -158,18 +170,18 @@ bool GpuIconCache::GetOrUploadRgb565_32(uint64_t cacheKey, const uint16_t* linea
             }
         }
     }
-    GSPGPU_FlushDataCache(entry.tex.data, entry.tex.size);
+    GSPGPU_FlushDataCache(entry->tex.data, entry->tex.size);
 
-    entry.subtex.width = 32;
-    entry.subtex.height = 32;
-    entry.subtex.left = 0.0f;
-    entry.subtex.top = 1.0f;
-    entry.subtex.right = 0.5f;
-    entry.subtex.bottom = 0.5f;
-    entry.valid = true;
+    entry->subtex.width = 32;
+    entry->subtex.height = 32;
+    entry->subtex.left = 0.0f;
+    entry->subtex.top = 1.0f;
+    entry->subtex.right = 0.5f;
+    entry->subtex.bottom = 0.5f;
+    entry->valid = true;
 
     _entries.push_back(std::move(entry));
-    Entry& stored = _entries.back();
+    Entry& stored = *_entries.back();
     outImg.tex = &stored.tex;
     outImg.subtex = &stored.subtex;
     return true;
@@ -181,26 +193,26 @@ bool GpuIconCache::GetOrUploadRgb565_128(
     if (!linearPixels || w <= 0 || w > 128 || h <= 0 || h > 128) return false;
     ++_useCounter;
     for (auto& e : _entries) {
-        if (e.valid && e.titleId == cacheKey) {
-            e.lastUsedTick = _useCounter;
-            outImg.tex = &e.tex;
-            outImg.subtex = &e.subtex;
+        if (e && e->valid && e->titleId == cacheKey) {
+            e->lastUsedTick = _useCounter;
+            outImg.tex = &e->tex;
+            outImg.subtex = &e->subtex;
             return true;
         }
     }
 
     EvictLruIfNeeded(_maxEntries > 0 ? _maxEntries - 1 : 0);
 
-    Entry entry;
-    entry.titleId = cacheKey;
-    entry.lastUsedTick = _useCounter;
-    if (!C3D_TexInit(&entry.tex, 128, 128, GPU_RGB565)) {
+    auto entry = std::make_unique<Entry>();
+    entry->titleId = cacheKey;
+    entry->lastUsedTick = _useCounter;
+    if (!C3D_TexInit(&entry->tex, 128, 128, GPU_RGB565)) {
         return false;
     }
-    C3D_TexSetFilter(&entry.tex, GPU_LINEAR, GPU_LINEAR);
-    std::memset(entry.tex.data, 0, entry.tex.size);
+    C3D_TexSetFilter(&entry->tex, GPU_LINEAR, GPU_LINEAR);
+    std::memset(entry->tex.data, 0, entry->tex.size);
 
-    u16* dst = static_cast<u16*>(entry.tex.data);
+    u16* dst = static_cast<u16*>(entry->tex.data);
     int tilesX = (w + 7) / 8;
     int tilesY = (h + 7) / 8;
     for (int ty = 0; ty < tilesY; ++ty) {
@@ -219,18 +231,18 @@ bool GpuIconCache::GetOrUploadRgb565_128(
             }
         }
     }
-    GSPGPU_FlushDataCache(entry.tex.data, entry.tex.size);
+    GSPGPU_FlushDataCache(entry->tex.data, entry->tex.size);
 
-    entry.subtex.width = static_cast<u16>(w);
-    entry.subtex.height = static_cast<u16>(h);
-    entry.subtex.left = 0.0f;
-    entry.subtex.top = 1.0f;
-    entry.subtex.right = static_cast<float>(w) / 128.0f;
-    entry.subtex.bottom = 1.0f - (static_cast<float>(h) / 128.0f);
-    entry.valid = true;
+    entry->subtex.width = static_cast<u16>(w);
+    entry->subtex.height = static_cast<u16>(h);
+    entry->subtex.left = 0.0f;
+    entry->subtex.top = 1.0f;
+    entry->subtex.right = static_cast<float>(w) / 128.0f;
+    entry->subtex.bottom = 1.0f - (static_cast<float>(h) / 128.0f);
+    entry->valid = true;
 
     _entries.push_back(std::move(entry));
-    Entry& stored = _entries.back();
+    Entry& stored = *_entries.back();
     outImg.tex = &stored.tex;
     outImg.subtex = &stored.subtex;
     return true;
@@ -242,26 +254,26 @@ bool GpuIconCache::GetOrUploadSprite64(
     if (!rgba4444Pixels || w <= 0 || w > 64 || h <= 0 || h > 64) return false;
     ++_useCounter;
     for (auto& e : _entries) {
-        if (e.valid && e.titleId == cacheKey) {
-            e.lastUsedTick = _useCounter;
-            outImg.tex = &e.tex;
-            outImg.subtex = &e.subtex;
+        if (e && e->valid && e->titleId == cacheKey) {
+            e->lastUsedTick = _useCounter;
+            outImg.tex = &e->tex;
+            outImg.subtex = &e->subtex;
             return true;
         }
     }
 
     EvictLruIfNeeded(_maxEntries > 0 ? _maxEntries - 1 : 0);
 
-    Entry entry;
-    entry.titleId = cacheKey;
-    entry.lastUsedTick = _useCounter;
-    if (!C3D_TexInit(&entry.tex, 64, 64, GPU_RGBA4)) {
+    auto entry = std::make_unique<Entry>();
+    entry->titleId = cacheKey;
+    entry->lastUsedTick = _useCounter;
+    if (!C3D_TexInit(&entry->tex, 64, 64, GPU_RGBA4)) {
         return false;
     }
-    C3D_TexSetFilter(&entry.tex, GPU_LINEAR, GPU_LINEAR);
-    std::memset(entry.tex.data, 0, entry.tex.size);
+    C3D_TexSetFilter(&entry->tex, GPU_LINEAR, GPU_LINEAR);
+    std::memset(entry->tex.data, 0, entry->tex.size);
 
-    u16* dst = static_cast<u16*>(entry.tex.data);
+    u16* dst = static_cast<u16*>(entry->tex.data);
     int tilesX = (w + 7) / 8;
     int tilesY = (h + 7) / 8;
     for (int ty = 0; ty < tilesY; ++ty) {
@@ -280,18 +292,18 @@ bool GpuIconCache::GetOrUploadSprite64(
             }
         }
     }
-    GSPGPU_FlushDataCache(entry.tex.data, entry.tex.size);
+    GSPGPU_FlushDataCache(entry->tex.data, entry->tex.size);
 
-    entry.subtex.width = static_cast<u16>(w);
-    entry.subtex.height = static_cast<u16>(h);
-    entry.subtex.left = 0.0f;
-    entry.subtex.top = 1.0f;
-    entry.subtex.right = static_cast<float>(w) / 64.0f;
-    entry.subtex.bottom = 1.0f - (static_cast<float>(h) / 64.0f);
-    entry.valid = true;
+    entry->subtex.width = static_cast<u16>(w);
+    entry->subtex.height = static_cast<u16>(h);
+    entry->subtex.left = 0.0f;
+    entry->subtex.top = 1.0f;
+    entry->subtex.right = static_cast<float>(w) / 64.0f;
+    entry->subtex.bottom = 1.0f - (static_cast<float>(h) / 64.0f);
+    entry->valid = true;
 
     _entries.push_back(std::move(entry));
-    Entry& stored = _entries.back();
+    Entry& stored = *_entries.back();
     outImg.tex = &stored.tex;
     outImg.subtex = &stored.subtex;
     return true;
@@ -299,9 +311,10 @@ bool GpuIconCache::GetOrUploadSprite64(
 
 void GpuIconCache::Clear() {
     for (auto& e : _entries) {
-        if (e.valid) C3D_TexDelete(&e.tex);
+        if (e && e->valid) C3D_TexDelete(&e->tex);
     }
     _entries.clear();
+    FlushPendingDeletes();
 }
 #endif
 

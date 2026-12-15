@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace aura3ds {
 
@@ -107,6 +108,7 @@ private:
     std::string _localIp = "192.168.1.42";
     std::string _effectsRoot = "sdmc:/_aura/effects";
     PushNonceGuard _nonceGuard{};
+    std::vector<uint8_t> _rxBuf;
     uint64_t _sessionStartMs = 0;
     uint64_t _clientConnectedMs = 0;
     uint64_t _lastProgressMs = 0;

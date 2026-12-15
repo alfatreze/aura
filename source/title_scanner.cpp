@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
+#include <memory>
 #include <sys/stat.h>
 
 #ifdef __3DS__
@@ -166,9 +167,9 @@ void ScanNdsDir(
                         size_t got = std::fread(raw.data(), 1, raw.size(), f);
                         if (got >= 0x0240) {
                             raw.resize(got);
-                            aura::NdsBannerAnim decoded;
-                            if (aura::DecodeNdsBanner32(raw.data(), raw.size(), decoded)) {
-                                e.coverAccent = ExtractDominantAccentFromRgb565(decoded.frames[0].data(), 32 * 32);
+                            auto decoded = std::make_unique<aura::NdsBannerAnim>();
+                            if (aura::DecodeNdsBanner32(raw.data(), raw.size(), *decoded)) {
+                                e.coverAccent = ExtractDominantAccentFromRgb565(decoded->frames[0].data(), 32 * 32);
                                 if (usedInlineAssetBytes + raw.size() <= maxInlineAssetBytes) {
                                     usedInlineAssetBytes += raw.size();
                                     e.ndsBannerRaw = std::move(raw);

@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #ifdef __3DS__
@@ -37,6 +38,9 @@ public:
     /// @brief Uploads or fetches a custom backdrop sprite <= 64x64 RGBA4444 into the LRU pool.
     bool GetOrUploadSprite64(uint64_t cacheKey, const uint16_t* rgba4444Pixels, int w, int h, C2D_Image& outImg);
 
+    /// @brief Deletes evicted C3D textures once the prior PICA200 frame has finished.
+    void FlushPendingDeletes();
+
     void Clear();
 
 private:
@@ -49,7 +53,8 @@ private:
     };
     size_t _maxEntries = 40;
     uint64_t _useCounter = 0;
-    std::vector<Entry> _entries;
+    std::vector<std::unique_ptr<Entry>> _entries;
+    std::vector<C3D_Tex> _pendingDeletes;
 
     void EvictLruIfNeeded(size_t targetMax);
 };
