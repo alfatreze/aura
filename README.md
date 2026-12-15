@@ -2,7 +2,7 @@
 
 # Aura (Calm & Safe · Multi-Profile & Save Engine)
 
-**Native Nintendo 3DS launcher & hardened `.cia` / QR / Push v2 installer powered by `citro2d`, stereoscopic 3D depth, and [`aura-core`](../aura-core/README.md).**
+**Native Nintendo 3DS launcher & hardened `.cia` / QR / Push v2 installer powered by `citro2d`, stereoscopic 3D depth, and [`aura-core`](https://github.com/alfatreze/aura-core).**
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-ff8db8.svg)](LICENSE)
 [![Platform: Nintendo 3DS / 2DS (Luma3DS)](https://img.shields.io/badge/Platform-3DS%20%2F%202DS%20(Luma3DS)-ff6fa8.svg)](#building--running)
@@ -52,7 +52,7 @@ make all-packages -j8
 ```
 
 ### Installing & Testing
-- **Aura Lens Desktop**: Click **Install Aura on 3DS SD** in [Aura Lens](../aura-lens/README.md) to atomically stage `/3ds/Aura/Aura.3dsx` and `/cias/Aura.cia` with SHA-256 verification.
+- **Aura Lens Desktop**: Click **Install Aura on 3DS SD** in [Aura Lens](https://github.com/alfatreze/aura-lens) to atomically stage `/3ds/Aura/Aura.3dsx`, `/cias/Aura.cia`, and `/_aura/AURA_TWL_BRIDGE.nds` with SHA-256 verification.
 - **Azahar Emulator / Real 3DS (Luma3DS)**: Load `Aura.3dsx` via Homebrew Launcher or install `Aura.cia` (`Title ID: 000400000A0A0000`).
 
 Licensed under **Apache License, Version 2.0** — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
