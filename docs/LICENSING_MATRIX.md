@@ -16,14 +16,15 @@
 
 ---
 
-## 2. Permissive Third-Party Libraries (Linked / Planned)
+## 2. Permissive Third-Party Libraries (Linked / Bundled)
 
 | Component | Usage | License | Policy |
 | --- | --- | --- | --- |
-| `libctru`, `citro2d`, `citro3d` | 3DS OS services, PICA200 2D/3D GPU rendering | **zlib** | Linked dynamically/statically at build time; attribution preserved in `NOTICE` |
+| `libctru`, `citro2d`, `citro3d` | 3DS OS services, PICA200 2D/3D GPU rendering | **zlib** | Linked statically at build time; attribution preserved in `NOTICE` |
+| `libcurl`, `mbedTLS`, `zlib`, `libpng` | HTTPS QR downloads, TLS validation, compression, asset/icon PNG handling | **curl (MIT/X-style) / Apache-2.0 / zlib / libpng** | Linked statically from devkitPro `portlibs/3ds` (`-lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz -lpng`); attribution preserved in `NOTICE` |
 | `BlocksDS` / `libnds` / `libfat` | Nintendo DS ARM7/ARM9 runtime for `aura-lite`, `lumen`, `twl-bridge` | **zlib / MIT** | Linked at build time; attribution preserved in `NOTICE` |
-| `quirc` *(optional/planned)* | On-device QR frame decoding (`cam:u`) | **ISC** | Permissive; compatible with Apache-2.0 |
-| `cacert.pem` (Mozilla / macOS trust store) | `romfs:/cacert.pem` TLS certificate validation for HTTPS QR `.cia` downloads | **MPL-2.0** (data bundle) | Bundled read-only inside `romfs`; no MPL source modifications needed |
+| `third_party/quirc/` | Compiled-in on-device QR frame decoding (`cam:u`) via `quirc.c`, `decode.c`, `identify.c`, `version_db.c` | **ISC** | Vendored unmodified (`third_party/quirc/LICENSE`) and compiled into `Aura.elf`; attribution preserved in `NOTICE` |
+| `romfs/cacert.pem` (OpenBSD / Mozilla CA trust store) | `romfs:/cacert.pem` TLS certificate validation for HTTPS QR `.cia` downloads (SHA-256: `a386d6cea5dc81a00217d48873a56c843511e05c60c203465aab85df34565bd5`) | **MPL-2.0** (data bundle) | Bundled read-only inside `romfs`; no MPL source modifications needed |
 
 ---
 
@@ -51,3 +52,31 @@ Interoperability is strictly restricted to:
 | --- | --- |
 | **GameTDB Cover Artwork** | Fetched strictly per-user at runtime/sync time inside Aura Lens (`v0.3`). **Never** check GameTDB artwork into git repositories or redistribute cover packs in releases. |
 | **Game ROMs / CIAs / Firmware Keys** | Never bundled, indexed from external stores, or fetched from unpinned URLs. Only user-owned local SD files, authenticated Push v2 transfers, and HTTPS+SHA-256 hash-pinned QR payloads are supported. |
+
+---
+
+## 5. Release Provenance & Distribution Inventory
+
+> **Disclaimer:** This table records factual build, linkage, and distribution provenance for release engineering. It is provenance documentation, **not** formal legal advice or legal clearance.
+
+| Component | Origin | License | Linkage / Distribution | Modifications | Notice / Attribution | GPL Corresponding-Source Duty |
+| --- | --- | --- | --- | --- | --- | --- |
+| `aura-core` | First-party (`../aura-core`, Abel Santos) | **Apache-2.0** | Header-only C++20 (`-I../aura-core/include`) compiled into `aura`, `aura-lite`, and host tests | First-party source | `aura-core/LICENSE`, `aura/NOTICE` | None (Apache-2.0) |
+| `aura` | First-party (`aura/`, Abel Santos) | **Apache-2.0** | Distributed as `Aura.3dsx`, `Aura.cia`, `Aura.smdh` | First-party source | `aura/LICENSE`, `aura/NOTICE` | None (Apache-2.0; zero GPL source linked) |
+| `AURA_TWL_BRIDGE.nds` | First-party (`aura/twl-bridge/`, Abel Santos) | **Apache-2.0** | Compiled ARM7/ARM9 `.nds` binary (`e832bd09a015fbdfacb2515f213b9f9379f28a73cfb34f69ce0da8a555c17a09`) staged for SD `.nds` handoff | First-party source | `aura/LICENSE`, `aura/NOTICE` | None (Apache-2.0; handoff only to external `nds-bootstrap`) |
+| `aura-lite` | First-party derivative of `LNH-team/pico-launcher` (`../aura-lite`) | **Apache-2.0** / Upstream **zlib & MIT** (+ BSD / FatFs permissive) | Standalone `LAUNCHER.nds` DS flashcart binary | Altered files tracked in `aura-lite` git history & `CHANGELOG.md` | `aura-lite/LICENSE`, `aura-lite/NOTICE`, `aura-lite/licenses/` | None (permissive licenses only) |
+| `lumen` / `LUMEN_SWITCHER.nds` | First-party (`../lumen`, Abel Santos) | **Apache-2.0** (+ SIL OFL 1.1 rasterized Nunito bitmaps) | Built `LUMEN_SWITCHER.nds` (`SHA-256: d31ffb89e981441dffcdb67ec3e37a9618483571f174f3b40cbebd74a07a892e`), embedded in `aura-lens` | First-party source + Pico-Loader ABI | `lumen/LICENSE`, `lumen/NOTICE` | None (Apache-2.0 + permissive SDK/font) |
+| `aura-lens` | First-party (`../aura-lens`, Abel Santos) | **Apache-2.0** | macOS desktop & CLI companion (Rust + Tauri 2 + Svelte 5) embedding `LUMEN_SWITCHER.nds` | First-party source | `aura-lens/LICENSE`, `aura-lens/NOTICE` | None for `aura-lens` itself; see external packs below if bundled |
+| `third_party/quirc` | Upstream Daniel Beer (`dlbeer@gmail.com`), vendored in `aura/third_party/quirc/` | **ISC** | Statically compiled C sources (`quirc.c`, `decode.c`, `identify.c`, `version_db.c`) into `Aura.elf` / `.3dsx` / `.cia` | None (verbatim vendored source) | `third_party/quirc/LICENSE`, `aura/NOTICE` | None (ISC) |
+| `romfs/cacert.pem` | OpenBSD `cert.pem` / Mozilla CA trust store (`SHA-256: a386d6cea5dc81a00217d48873a56c843511e05c60c203465aab85df34565bd5`) | **MPL-2.0** (data bundle) | Bundled read-only inside `build/romfs.bin` (`romfs:/cacert.pem`) | None (verbatim PEM data bundle) | `aura/NOTICE`, `docs/LICENSING_MATRIX.md` | None (MPL-2.0 data bundle, unmodified) |
+| `libctru` / `citro2d` / `citro3d` | devkitPro (`$(DEVKITPRO)/libctru`) | **zlib** | Statically linked into `Aura.elf` (`Aura.3dsx` / `Aura.cia`) | None (upstream SDK libs) | `aura/NOTICE` | None (zlib) |
+| `libcurl` / `mbedTLS` / `zlib` / `libpng` | devkitPro `portlibs/3ds` | **curl (MIT/X-style)** / **Apache-2.0** / **zlib** / **libpng** | Statically linked into `Aura.elf` (`-lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz -lpng`) | None (upstream portlibs) | `aura/NOTICE` | None (permissive / Apache-2.0) |
+| `BlocksDS` / `libnds` / `libfat` | BlocksDS / Wonderful Toolchain (`$(BLOCKSDS)`) | **zlib / MIT** (+ newlib BSD-style) | Statically linked into `AURA_TWL_BRIDGE.nds`, `LUMEN_SWITCHER.nds`, and `aura-lite` (`LAUNCHER.nds`) | None (upstream SDK libs) | `aura/NOTICE`, `lumen/NOTICE`, `aura-lite/NOTICE` | None (zlib / MIT / BSD) |
+| External downloadable / runtime packs (`nds-bootstrap`, `Luma3DS`, `GodMode9`, `boot9strap`, `AKMenu-Next`, `Pico-Loader`, `YSMenu`) | Upstream community maintainers | Mixed (**GPL-3.0**: `nds-bootstrap`, `Luma3DS`, `GodMode9`, `AKMenu-Next`; **MIT**: `boot9strap`; **zlib**: `Pico-Loader`; upstream package terms: `YSMenu`) | **Never** compiled into `aura` binaries; fetched on demand by user via `aura-lens` (SHA-256 verified) or invoked externally via SD/IPC | None | `aura-lens/NOTICE`, `docs/LICENSING_MATRIX.md` | **Triggered only if a release archive bundles GPL binaries offline** — any such archive **must** ship matching `COPYING` text plus complete corresponding source code or written source offer |
+
+### Release Gate Rule
+
+Before cutting or publishing any release artifact:
+1. **Block unknown-origin artifacts:** Any compiled, vendored, or bundled binary/data file without verified origin, license, and SHA-256 provenance in Section 5 must fail the release checklist until documented or removed.
+2. **Enforce GPL corresponding-source offer:** Verify zero GPL objects are linked into `Aura.3dsx`, `Aura.cia`, `AURA_TWL_BRIDGE.nds`, `LUMEN_SWITCHER.nds`, `LAUNCHER.nds`, or `aura-lens`. If any standalone release bundle includes an external GPL binary (e.g., offline CFW pack), block distribution unless matching GPL-3.0 `COPYING` text and complete corresponding source or a valid written source offer accompany the release.
+3. **Scope note:** This matrix and release gate record engineering provenance and distribution duties; they do not substitute for formal legal counsel review.

@@ -124,7 +124,7 @@ bool AuraController::SwitchActiveProfile(const std::string& uid8, const std::str
 
     if (!aura::VerifyKidLockPin(target, pinAttempt)) {
         _state.pinEntryBuffer.clear();
-        ShowToast("Incorrect Kid-Lock PIN");
+        ShowToast("Incorrect Kid-Lock PIN (convenience control — clearable locally)");
         return false;
     }
 
@@ -198,7 +198,21 @@ bool AuraController::BeginSetPinPrompt(const std::string& uid8) {
     _state.pinEntryBuffer.clear();
     _state.pinSetupMode = true;
     _state.pinPromptOpen = true;
+    ShowToast("Set Kid-Lock PIN (convenience only — clearable locally)");
     return true;
+}
+
+bool AuraController::ClearProfilePin(const std::string& uid8) {
+    for (auto& p : _state.profilesManifest.profiles) {
+        if (p.uid8 == uid8) {
+            if (p.pinCombo.empty()) return false;
+            p.pinCombo.clear();
+            _state.requestSaveProfiles = true;
+            ShowToast("Cleared Kid-Lock PIN (local convenience control)");
+            return true;
+        }
+    }
+    return false;
 }
 
 bool AuraController::PushPinInput(char keyChar) {
@@ -219,7 +233,7 @@ bool AuraController::PushPinInput(char keyChar) {
             if (p.uid8 == targetUid) {
                 p.pinCombo = newPin;
                 _state.requestSaveProfiles = true;
-                ShowToast("Set Kid-Lock PIN for " + p.displayName);
+                ShowToast("Set Kid-Lock PIN for " + p.displayName + " (convenience only — clearable locally)");
                 break;
             }
         }
@@ -689,7 +703,7 @@ void AuraController::SelectFilteredIndex(size_t idx) {
 
 void AuraController::OpenView(AppView v) {
     if (_state.settings.kioskMode && (v == AppView::AuraInstaller || v == AppView::DisplayStudio)) {
-        ShowToast("Guest Mode locked — unlock in System Sheet");
+        ShowToast("Guest Lock active (convenience only) — unlock locally in System Sheet");
         return;
     }
     if (_state.view == AppView::HomeGrid || _state.view == AppView::CoverFlow || _state.view == AppView::BannerList) {
@@ -797,13 +811,15 @@ aura::BacklogRibbon AuraController::CycleRibbon() {
 
 bool AuraController::ToggleGuestLock() {
     _state.settings.kioskMode = !_state.settings.kioskMode;
-    ShowToast(_state.settings.kioskMode ? "Guest Mode: LOCKED" : "Guest Mode: UNLOCKED");
+    ShowToast(_state.settings.kioskMode
+        ? "Guest Lock ON (convenience only — unlockable locally)"
+        : "Guest Lock OFF (local convenience mode)");
     return _state.settings.kioskMode;
 }
 
 bool AuraController::CanAccessAdminAction(std::string& outReason) const {
     if (_state.settings.kioskMode) {
-        outReason = "Guest Mode locked — unlock in System Sheet";
+        outReason = "Guest Lock active (convenience only) — unlock locally in System Sheet";
         return false;
     }
     outReason.clear();

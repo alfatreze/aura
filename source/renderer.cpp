@@ -888,6 +888,12 @@ void DrawTopScreenForEye(
         std::string titleLine = "Library Cache: " + std::to_string(st.library.size()) +
             " titles · Orphans: " + std::to_string(st.lastOrphanReport.orphanUserTickets);
         DrawTextC2D(buf, font, 40, 172, 0.36f, ToC2D(sub), C2D_AlignLeft, titleLine.c_str());
+
+        DrawTextC2D(buf, font, 40, 196, 0.33f,
+            st.settings.kioskMode ? C2D_Color32(235, 168, 52, 255) : ToC2D(sub), C2D_AlignLeft,
+            st.settings.kioskMode
+                ? "Guest Lock: ON (convenience only — unlockable locally)"
+                : "Guest Lock: OFF (convenience only — local toggle)");
     } else if (st.view == AppView::QuarantinePicker) {
         DrawRoundedRect(26, 36, 348, 170, 16, cardBg);
         DrawRoundedOutline(26, 36, 348, 170, 16, 1.5f, C2D_Color32(245, 168, 48, 240));
@@ -991,10 +997,12 @@ void DrawTopScreenForEye(
             if (auto th = aura::FindCanonicalTheme(prof.themeId)) thName = th->name;
             DrawTextC2D(buf, font, 132, 130, 0.35f, ToC2D(sub), C2D_AlignLeft,
                 ("Theme: " + thName + " · FX: " + prof.backdropFxId).c_str());
-            DrawTextC2D(buf, font, 132, 150, 0.34f,
+            DrawTextC2D(buf, font, 132, 150, 0.32f,
                 prof.pinCombo.empty() ? ToC2D(sub) : ToC2D(accInk),
                 C2D_AlignLeft,
-                prof.pinCombo.empty() ? "Kid-Lock PIN: Off" : "Kid-Lock PIN: Set (not security)");
+                prof.pinCombo.empty() ? "Kid-Lock PIN: Off (convenience)" : "Kid-Lock PIN: Set (clearable locally)");
+            DrawTextC2D(buf, font, 200, 184, 0.31f, ToC2D(sub), C2D_AlignCenter,
+                "Kid-Lock PIN (convenience only — clearable locally)");
         }
     }
 
@@ -1683,13 +1691,16 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
                 DrawTextC2D(buf, font, 22, ly, 0.31f, ToC2D(txt), C2D_AlignLeft, logs[i].c_str());
             }
         }
-        DrawRoundedRect(12, 178, 116, 24, 12, ToC2D(accInk));
-        DrawTextC2D(buf, font, 70, 182, 0.34f, ToC2D(onAcc), C2D_AlignCenter, "Rebuild Index");
-        DrawRoundedRect(134, 178, 102, 24, 12, st.settings.kioskMode ? C2D_Color32(235, 168, 52, 225) : pillBg);
-        DrawTextC2D(buf, font, 185, 182, 0.34f, st.settings.kioskMode ? C2D_Color32(28, 18, 8, 255) : ToC2D(txt), C2D_AlignCenter,
-            st.settings.kioskMode ? "Unlock Guest" : "Guest Lock");
-        DrawRoundedRect(242, 178, 66, 24, 12, pillBg);
-        DrawTextC2D(buf, font, 275, 182, 0.34f, ToC2D(txt), C2D_AlignCenter, aura::Tr(loc, aura::UiStr::Done));
+        DrawRoundedRect(12, 178, 104, 24, 12, ToC2D(accInk));
+        DrawTextC2D(buf, font, 64, 182, 0.33f, ToC2D(onAcc), C2D_AlignCenter, "Rebuild Index");
+        DrawRoundedRect(122, 178, 120, 24, 12, st.settings.kioskMode ? C2D_Color32(235, 168, 52, 225) : pillBg);
+        DrawTextC2D(buf, font, 182, 183, 0.31f, st.settings.kioskMode ? C2D_Color32(28, 18, 8, 255) : ToC2D(txt), C2D_AlignCenter,
+            st.settings.kioskMode ? "Unlock Guest" : "Guest Lock (Local)");
+        DrawRoundedRect(248, 178, 60, 24, 12, pillBg);
+        DrawTextC2D(buf, font, 278, 182, 0.33f, ToC2D(txt), C2D_AlignCenter, aura::Tr(loc, aura::UiStr::Done));
+        DrawTextC2D(buf, font, 160, 210, 0.30f,
+            st.settings.kioskMode ? C2D_Color32(235, 168, 52, 255) : ToC2D(sub), C2D_AlignCenter,
+            "Guest Lock is convenience-only; unlockable locally here");
     } else if (st.view == AppView::ProfilePicker) {
         DrawTextC2D(buf, font, 14, 7, 0.44f, ToC2D(txt), C2D_AlignLeft, "Who's playing?");
         DrawRoundedRect(256, 5, 54, 20, 10, pillBg);
@@ -1727,6 +1738,9 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             DrawTextC2D(buf, font, px + 34, py + 20, 0.27f, active ? ToC2D(accInk) : ToC2D(sub), C2D_AlignLeft, meta.c_str());
         }
 
+        DrawTextC2D(buf, font, 160, 190, 0.27f, ToC2D(sub), C2D_AlignCenter,
+            "Kid-Lock PIN (convenience only — clearable locally)");
+
         // Bottom actions: Create Profile | Set/Clr PIN | Boot Picker toggle
         bool canCreate = (profs.size() < 8);
         DrawRoundedRect(10, 202, 122, 28, 12, canCreate ? ToC2D(accInk) : pillBg);
@@ -1749,7 +1763,8 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             DrawRoundedOutline(22, 26, 276, 186, 14, 1.6f, ToC2D(accInk));
             DrawTextC2D(buf, font, 160, 34, 0.44f, ToC2D(txt), C2D_AlignCenter,
                 st.pinSetupMode ? "Set Kid-Lock PIN" : "Enter Kid-Lock PIN");
-            DrawTextC2D(buf, font, 160, 56, 0.33f, ToC2D(accInk), C2D_AlignCenter, "Kid-Lock PIN (not security)");
+            DrawTextC2D(buf, font, 160, 56, 0.29f, ToC2D(accInk), C2D_AlignCenter,
+                "Kid-Lock PIN (convenience only — clearable locally)");
 
             for (size_t k = 0; k < 4; ++k) {
                 float bx = 86.0f + static_cast<float>(k) * 38.0f;
@@ -2483,9 +2498,9 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
     } else if (st.view == AppView::SystemSheet) {
         if (tx >= 252 && ty <= 32) { controller.GoBack(); return; }
         if (ty >= 174 && ty <= 206) {
-            if (tx >= 12 && tx <= 128) { controller.State().requestReloadLibrary = true; return; }
-            if (tx >= 134 && tx <= 236) { controller.ToggleGuestLock(); return; }
-            if (tx >= 242) { controller.GoBack(); return; }
+            if (tx >= 12 && tx <= 116) { controller.State().requestReloadLibrary = true; return; }
+            if (tx >= 122 && tx <= 242) { controller.ToggleGuestLock(); return; }
+            if (tx >= 248) { controller.GoBack(); return; }
         }
     } else if (st.view == AppView::ProfilePicker) {
         if (st.pinPromptOpen) {
@@ -2532,9 +2547,7 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
             if (tx >= 138 && tx <= 216 && !profs.empty()) {
                 size_t idx = std::min(st.profilePickerCursor, profs.size() - 1);
                 if (!profs[idx].pinCombo.empty()) {
-                    controller.State().profilesManifest.profiles[idx].pinCombo.clear();
-                    controller.State().requestSaveProfiles = true;
-                    controller.ShowToast("Cleared Kid-Lock PIN");
+                    controller.ClearProfilePin(profs[idx].uid8);
                 } else {
                     controller.BeginSetPinPrompt(profs[idx].uid8);
                 }

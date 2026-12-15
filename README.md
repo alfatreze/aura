@@ -1,6 +1,6 @@
 <div align="center">
 
-# Aura (v0.1 + v0.2 — Calm & Safe · Safe Install)
+# Aura (Calm & Safe · Multi-Profile & Save Engine)
 
 **Native Nintendo 3DS launcher & hardened `.cia` / QR / Push v2 installer powered by `citro2d`, stereoscopic 3D depth, and [`aura-core`](../aura-core/README.md).**
 
@@ -11,7 +11,7 @@
 
 ---
 
-## Highlights (Shipped in v0.1 + v0.2)
+## Highlights (Shipped in v0.1–v0.3)
 
 - **Unified 3DS + Homebrew + DS + Cart Library (>300 Titles)**: Scans installed SD 3DS titles, Virtual Console / DSiWare (`AM`), `.3dsx` homebrew (`sdmc:/3ds` via Luma `hb:ldr` IPC), SD `.nds` ROMs with static & animated v0x0103 `32×32` DSi banner icons, and Slot-1 cartridges (`MEDIATYPE_GAME_CARD` / `Lumen`), backed by a warm-boot binary cache (`sdmc:/_aura/library_index.bin`) bypassing the 300-title HOME limit.
 - **Dynamic Old 3DS ↔ New 3DS Scaling (`APT_CheckNew3DS`)**:
@@ -26,7 +26,18 @@
   - **Read-Only Orphan Ticket Audit**: Inspects orphaned user application tickets cleanly without deleting tickets.
 - **Built-In Activity Log, 8-Page Game Notes & 10-Theme Studio**: Interactive dot-grid stylus notes (`/_aura/notes/notes.txt`), 14-day Activity Log, and 10 Aura 2.0 themes.
 - **Least-Privilege `aura.rsf` & Clean-Room Licensing**: Drops raw NAND/TWLN/WNAND mounts, `CategorySystemApplication`, `CreateSeed`, `Debug`, and kernel backdoor SVCs; fixes `ProcessDataCache` SVC IDs (`0x52`–`0x54`). See [GPL / Apache-2.0 Licensing Matrix](docs/LICENSING_MATRIX.md).
-- **Save Note & Aura-Native DS Roadmap**: In-drawer **Save Note (v0.3)** writes lightweight `.note.txt` metadata today (Checkpoint-compatible Save + ExtData backups ship in v0.3). SD `.nds` launches stage Aura's isolated `/_aura/nds-bootstrap.ini` without touching `/_nds/nds-bootstrap.ini`; includes the [Aura TWL Bridge Starter](docs/AURA_TWL_BRIDGE_SPIKE.md) (`twl-bridge/AURA_TWL_BRIDGE.nds`).
+- **Clean-Room Save + ExtData Engine & Multi-Profile Isolation**: In-drawer **Save Backup / Restore** targets Checkpoint-compatible `sdmc:/3ds/Checkpoint/saves|extdata/<TID> <Title>/` directories via `libctru` `FSUSER_OpenArchive` with restore preview and confirmation. Multi-user profiles isolate favorites, playtime, DS `.sav` files, and 3DS saves via a 6-step crash-safe save swap and external-change quarantine recovery (`QuarantinePicker`).
+- **Aura-Native DS & Local Convenience Controls**: SD `.nds` launches stage Aura's isolated `/_aura/nds-bootstrap.ini` without touching `/_nds/nds-bootstrap.ini` and hand off via `twl-bridge/AURA_TWL_BRIDGE.nds` ([Aura TWL Bridge Spike](docs/AURA_TWL_BRIDGE_SPIKE.md); requires external `nds-bootstrap` binary on SD). Includes Guest Lock and Kid-Lock PIN as local convenience controls (not strong security; both are toggleable/clearable locally).
+
+---
+
+## Capability & Verification Status Matrix
+
+| Status | Capabilities | Notes / Verification Basis |
+| --- | --- | --- |
+| **Integrated & Host-Verified (Hardware Pending)** | Clean-room Checkpoint-compatible Save + ExtData backup/restore; 6-step crash-safe 3DS save swap + quarantine recovery; Push v2 (OS CSPRNG pairing, `HMAC-SHA256` header & authenticated ACK, separate CIA inspect/confirm); HTTPS-only SHA-256 pinned QR downloads (`romfs:/cacert.pem` + `quirc`); fail-closed CIA worker + Aura-owned pending import recovery; O3DS/N3DS memory/LRU budgets; `AIDX` v3 binary cache; Backdrop FX loader & runtime; Guest Lock & Kid-Lock PIN convenience controls | Verified on macOS host with `make -f Makefile.host test` (ASan + UBSan) and compiled for 3DS with `make all-packages -j8`; real-hardware behavior remains subject to the hardware gates below |
+| **Staged / External Handoff** | SD `.nds` launch stages `/_aura/nds-bootstrap.ini` + `AURA_TWL_BRIDGE.nds`; `.3dsx` launch via Luma3DS `hb:ldr` IPC; Rosalina `Memories` screenshot viewer (`/luma/screenshots`) | Requires user-supplied external `nds-bootstrap` binary on SD for DS ROMs and Luma3DS `hb:ldr` at runtime for `.3dsx` titles |
+| **Pending Real-Hardware Gates** | Old 3DS `< 40 MB` peak heap verification; `.3dsx` vs `.cia` OS service permissions (`am:net`, `ptm:u`, `cam:u`, `ir:rst`, `fs:USER`); physical power-cut recovery during 6-step save swaps & CIA staging; 100-cycle `cam:u` QR camera + Push v2 receiver endurance | Not yet signed off on physical Old 3DS / New 3DS hardware |
 
 ---
 
@@ -37,7 +48,7 @@
 make -f Makefile.host test
 
 # Build Aura.3dsx, Aura.smdh, RomFS CA bundle, and Aura.cia
-make -j8 && make cia
+make all-packages -j8
 ```
 
 ### Installing & Testing

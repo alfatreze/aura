@@ -220,6 +220,7 @@ public:
     bool SwitchActiveProfile(const std::string& uid8, const std::string& pinAttempt = "");
     bool BeginSwitchOrPinPrompt(const std::string& uid8);
     bool BeginSetPinPrompt(const std::string& uid8);
+    bool ClearProfilePin(const std::string& uid8);
     bool PushPinInput(char keyChar);
     void CancelPinPrompt();
     bool CreateProfile(

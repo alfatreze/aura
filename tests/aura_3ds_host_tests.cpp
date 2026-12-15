@@ -2715,6 +2715,65 @@ void TestWave5HardeningAndRemediations() {
     ++gPassed;
 }
 
+void TestConvenienceLockAndPinDisclosures() {
+    using namespace aura3ds;
+
+    AuraController ctrl;
+    ctrl.InitDefaultDemoLibrary();
+
+    // 1. ToggleGuestLock + OpenView + CanAccessAdminAction convey convenience-only / local-unlock limits
+    CHECK(ctrl.ToggleGuestLock());
+    CHECK(ctrl.State().toastText.find("convenience") != std::string::npos);
+    CHECK(ctrl.State().toastText.find("unlockable locally") != std::string::npos);
+
+    ctrl.OpenView(AppView::AuraInstaller);
+    CHECK(ctrl.State().view != AppView::AuraInstaller);
+    CHECK(ctrl.State().toastText.find("convenience only") != std::string::npos);
+    CHECK(ctrl.State().toastText.find("unlock") != std::string::npos);
+
+    ctrl.OpenView(AppView::DisplayStudio);
+    CHECK(ctrl.State().view != AppView::DisplayStudio);
+    CHECK(ctrl.State().toastText.find("convenience only") != std::string::npos);
+
+    std::string reason;
+    CHECK(!ctrl.CanAccessAdminAction(reason));
+    CHECK(reason.find("convenience only") != std::string::npos);
+    CHECK(reason.find("unlock locally") != std::string::npos);
+
+    CHECK(!ctrl.ToggleGuestLock());
+    CHECK(ctrl.State().toastText.find("local convenience") != std::string::npos);
+    CHECK(ctrl.CanAccessAdminAction(reason) && reason.empty());
+
+    // 2. Kid-Lock PIN setup, wrong-PIN rejection, and local ClearProfilePin disclosures
+    CHECK(ctrl.CreateProfile("GuestKid", 1));
+    const std::string kidUid = ctrl.State().profilesManifest.profiles.back().uid8;
+
+    CHECK(ctrl.BeginSetPinPrompt(kidUid));
+    CHECK(ctrl.State().toastText.find("convenience only") != std::string::npos);
+    CHECK(ctrl.State().toastText.find("clearable locally") != std::string::npos);
+    CHECK(!ctrl.PushPinInput('U'));
+    CHECK(!ctrl.PushPinInput('D'));
+    CHECK(!ctrl.PushPinInput('L'));
+    CHECK(ctrl.PushPinInput('R'));
+    CHECK(!ctrl.State().pinPromptOpen);
+    CHECK(ctrl.State().toastText.find("convenience only") != std::string::npos);
+    CHECK(ctrl.State().toastText.find("clearable locally") != std::string::npos);
+
+    CHECK(!ctrl.SwitchActiveProfile(kidUid, "AAAA"));
+    CHECK(ctrl.State().toastText.find("convenience control") != std::string::npos);
+    CHECK(ctrl.State().toastText.find("clearable locally") != std::string::npos);
+
+    // Local clear requires no prior PIN and emits explicit local-convenience disclosure
+    CHECK(ctrl.ClearProfilePin(kidUid));
+    CHECK(ctrl.State().toastText == "Cleared Kid-Lock PIN (local convenience control)");
+    CHECK(ctrl.FindProfile(kidUid)->pinCombo.empty());
+    CHECK(!ctrl.ClearProfilePin(kidUid));  // Already cleared
+    CHECK(ctrl.SwitchActiveProfile(kidUid));
+    CHECK(ctrl.ActiveProfile().uid8 == kidUid);
+
+    ++gPassed;
+}
+
 }  // namespace
 
 int main() {
@@ -2737,6 +2796,7 @@ int main() {
     TestWave3SelectionModalsSafeguardsConsentAndManifestGuard();
     TestWave4SaveIdentityTransferAndBootstrapTx();
     TestWave5HardeningAndRemediations();
+    TestConvenienceLockAndPinDisclosures();
 
     std::printf("=== Aura 3DS Host Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;

@@ -10,5 +10,10 @@ You may obtain a copy of the License at
 Third-Party Components & Licenses:
 - aura-core — Apache License, Version 2.0
 - quirc (Daniel Beer) — ISC License (third_party/quirc/LICENSE)
+- romfs/cacert.pem (OpenBSD / Mozilla CA roots, SHA-256: a386d6cea5dc81a00217d48873a56c843511e05c60c203465aab85df34565bd5) — MPL-2.0 data file bundled read-only in RomFS
 - libctru / citro2d / citro3d — zlib License
-- libcurl / mbedTLS / zlib / libpng — MIT / Apache-2.0 / zlib Licenses
+- BlocksDS / libnds / libfat (used by twl-bridge/AURA_TWL_BRIDGE.nds) — zlib / MIT Licenses
+- libcurl / mbedTLS / zlib / libpng — curl (MIT/X-style) / Apache-2.0 / zlib / libpng Licenses
+
+For full ecosystem provenance, external GPL-3.0 clean-room boundaries, and
+release distribution duties, see docs/LICENSING_MATRIX.md.
