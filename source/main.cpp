@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <limits>
 #include <malloc.h>
 
 namespace {
@@ -73,21 +74,50 @@ void LoadActiveMemoryPair(aura3ds::AuraAppState& st) {
 }
 
 std::string GenerateSixDigitPairingCode() {
-    u64 tick = svcGetSystemTick();
-    u64 salt = static_cast<u64>(std::time(nullptr)) * 2654435761ULL;
-    u32 code = static_cast<u32>((tick ^ (tick >> 17) ^ salt) % 1000000ULL);
+    u32 code = 0;
+    bool ok = false;
+    if (R_SUCCEEDED(sslcInit(0))) {
+        constexpr u32 kLimit = std::numeric_limits<u32>::max() - (std::numeric_limits<u32>::max() % 1000000u);
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            u32 raw = 0;
+            if (R_FAILED(sslcGenerateRandomData(reinterpret_cast<u8*>(&raw), sizeof(raw)))) {
+                break;
+            }
+            if (raw < kLimit) {
+                code = raw % 1000000u;
+                ok = true;
+                break;
+            }
+        }
+        sslcExit();
+    }
+    if (!ok) {
+        u64 tick = svcGetSystemTick();
+        u64 salt = static_cast<u64>(std::time(nullptr)) * 2654435761ULL;
+        code = static_cast<u32>((tick ^ (tick >> 17) ^ salt) % 1000000ULL);
+    }
     char buf[8]{};
     std::snprintf(buf, sizeof(buf), "%06u", static_cast<unsigned>(code));
     return std::string(buf);
 }
 
+void ApplyActiveProfileTitleState(aura3ds::AuraController& controller) {
+    aura3ds::LoadBacklogRibbons(controller.State().library);
+    const auto& activeProf = controller.ActiveProfile();
+    aura3ds::LoadProfileFavorites("sdmc:", activeProf.uid8, activeProf.isOwner, controller.State().library);
+    aura3ds::LoadProfilePlaytime("sdmc:", activeProf.uid8, controller.State().library);
+    controller.RebuildFilter();
+}
+
 void ReloadLibraryAndIndex(aura3ds::AuraController& controller) {
     aura3ds::StorageSummary s2;
-    auto rescanned = aura3ds::ScanInstalledTitles(s2);
+    const size_t assetBudget = controller.State().hw.maxInlineAssetBytes;
+    auto rescanned = aura3ds::ScanInstalledTitles(s2, assetBudget);
     if (!rescanned.empty()) {
-        aura3ds::SaveLibraryIndex(kLibraryIndexPath, aura3ds::ComputeQuickLibrarySignature(), rescanned);
+        aura3ds::SaveLibraryIndex(kLibraryIndexPath, aura3ds::ComputeQuickLibrarySignature(), rescanned, assetBudget);
         controller.SetLibrary(std::move(rescanned));
         controller.State().storage = s2;
+        ApplyActiveProfileTitleState(controller);
     }
     controller.SetCiaFiles(aura3ds::ScanCiaFolder());
 }
@@ -163,7 +193,8 @@ int main(int, char**) {
         }
     }
     aura3ds::LoadAuraSettings(controller.State().settings);
-    controller.SetBackdropEffects(aura3ds::ScanBackdropEffects("romfs:/effects", "sdmc:/_aura/effects"));
+    controller.SetBackdropEffects(aura3ds::ScanBackdropEffects(
+        "romfs:/effects", "sdmc:/_aura/effects", hw.maxBackdropSpriteBytes));
     if (auto th = aura::FindCanonicalTheme(controller.State().settings.themeId)) {
         controller.State().theme = *th;
     }
@@ -193,14 +224,14 @@ int main(int, char**) {
     aura3ds::AuraAudioEngine audio;
     audio.Init(controller.State().settings.audioMuted, controller.State().settings.bgmEnabled);
 
-    // Fast boot path via binary library + SMDH cache, falling back to full AM scan on signature mismatch.
+    // Fast boot path via binary v3 library + SMDH cache, falling back to full AM scan on signature mismatch.
     uint32_t bootSig = aura3ds::ComputeQuickLibrarySignature();
     std::vector<aura3ds::TitleEntry> titles;
-    if (!aura3ds::LoadLibraryIndex(kLibraryIndexPath, bootSig, titles) || titles.empty()) {
+    if (!aura3ds::LoadLibraryIndex(kLibraryIndexPath, bootSig, titles, hw.maxInlineAssetBytes) || titles.empty()) {
         aura3ds::StorageSummary scannedStorage;
-        titles = aura3ds::ScanInstalledTitles(scannedStorage);
+        titles = aura3ds::ScanInstalledTitles(scannedStorage, hw.maxInlineAssetBytes);
         if (!titles.empty()) {
-            aura3ds::SaveLibraryIndex(kLibraryIndexPath, bootSig, titles);
+            aura3ds::SaveLibraryIndex(kLibraryIndexPath, bootSig, titles, hw.maxInlineAssetBytes);
             controller.SetLibrary(std::move(titles));
             controller.State().storage = scannedStorage;
             controller.SetCiaFiles(aura3ds::ScanCiaFolder());
@@ -208,8 +239,6 @@ int main(int, char**) {
             controller.InitDefaultDemoLibrary();
         }
     } else {
-        aura3ds::ApplySavedFavorites(titles);
-    aura3ds::LoadBacklogRibbons(titles);
         aura3ds::StorageSummary summary;
         summary.installedCount = static_cast<uint32_t>(titles.size());
         for (const auto& t : titles) {
@@ -238,12 +267,9 @@ int main(int, char**) {
         controller.ShowToast("Interrupted CIA import detected (open Installer to clear)", 180);
     }
 
-    // Apply per-profile favorites & playtime, then auto-open ProfilePicker only when 2+ profiles exist.
+    // Apply backlog ribbons + per-profile favorites & playtime, then auto-open ProfilePicker only when 2+ profiles exist.
     {
-        const auto& activeProf = controller.ActiveProfile();
-        aura3ds::LoadProfileFavorites("sdmc:", activeProf.uid8, activeProf.isOwner, controller.State().library);
-        aura3ds::LoadProfilePlaytime("sdmc:", activeProf.uid8, controller.State().library);
-        controller.RebuildFilter();
+        ApplyActiveProfileTitleState(controller);
         controller.ApplyBootProfilePolicy();
     }
     if (!controller.State().quarantinedSaves.empty()) {
@@ -463,6 +489,13 @@ int main(int, char**) {
                     st.pendingQrConfirm.reset();
                     controller.ShowToast("QR download cancelled");
                 }
+            } else if (st.pendingCiaConfirm.has_value()) {
+                if (kDown & KEY_A) {
+                    st.requestApproveCiaInstall = true;
+                    audio.PlayFocusTick();
+                } else if (kDown & KEY_B) {
+                    st.requestDeclineCiaInstall = true;
+                }
             }
         } else {
         if (kDown & KEY_START) {
@@ -606,6 +639,9 @@ int main(int, char**) {
                 } else {
                     controller.ShowToast(rejectReason.empty() ? "Blocked QR payload" : rejectReason);
                 }
+            } else if (!qrScanner.IsActive()) {
+                controller.State().qrCameraActive = false;
+                controller.ShowToast("QR camera stopped");
             }
         }
 
@@ -629,6 +665,7 @@ int main(int, char**) {
         } else if (!wantPushServer && pushServer.IsListening()) {
             pushServer.Stop();
             controller.State().receiveSheetOpen = false;
+            controller.State().pairingCode = "000000";
             controller.State().pendingPushConfirm.reset();
         }
 
@@ -650,13 +687,28 @@ int main(int, char**) {
             if (pushServer.PollIncomingPush(rxPush, controller.State().installProgress)) {
                 controller.State().pendingPushConfirm.reset();
                 if (rxPush.kind == aura3ds::PushKind::Cia) {
-                    controller.State().pendingCiaInstallPath = rxPush.savedPath;
-                    // Delete-after-install is strictly receiver-owned!
-                    controller.State().deleteCiaAfterInstall = controller.State().receiverDeleteCiaAfterInstall;
+                    controller.State().installProgress.active = false;
+                    controller.State().installProgress.done = true;
+                    std::string stageErr;
+                    if (!controller.StageReceivedCiaForConfirmation(
+                            rxPush.savedPath,
+                            rxPush.filename,
+                            "Push v2",
+                            "",
+                            rxPush.titleId,
+                            rxPush.sha256Hex,
+                            controller.State().receiverDeleteCiaAfterInstall,
+                            stageErr)) {
+                        aura3ds::AuraLog(
+                            aura3ds::LogLevel::Error,
+                            "Rejected received Push v2 CIA (" + rxPush.filename + "): " + stageErr);
+                    }
                 } else if (rxPush.kind == aura3ds::PushKind::EffectJson ||
                            rxPush.kind == aura3ds::PushKind::EffectSprite) {
                     controller.State().requestReloadEffects = true;
-                    controller.ShowToast("Installed Backdrop FX: " + rxPush.filename);
+                    controller.ShowToast(rxPush.kind == aura3ds::PushKind::EffectJson
+                        ? ("Installed Backdrop FX: " + rxPush.filename)
+                        : ("Staged FX sprite: " + rxPush.filename));
                     controller.State().installProgress.active = false;
                     controller.State().installProgress.done = true;
                 } else {
@@ -665,6 +717,15 @@ int main(int, char**) {
                     controller.State().installProgress.active = false;
                     controller.State().installProgress.done = true;
                 }
+            } else if (!pushServer.IsListening()) {
+                controller.State().receiveSheetOpen = false;
+                controller.State().pairingCode = "000000";
+                controller.State().pendingPushConfirm.reset();
+                if (pushServer.IsLockedOut()) {
+                    controller.ShowToast("Push locked (5 failed attempts) — reopen Receive", 180);
+                } else if (pushServer.IsSessionExpired()) {
+                    controller.ShowToast("Push session expired (5m) — reopen Receive", 180);
+                }
             } else if (pushServer.HasPendingApproval() && !controller.State().pendingPushConfirm.has_value()) {
                 controller.State().pendingPushConfirm = pushServer.PendingPush();
             } else if (!pushServer.HasPendingApproval()) {
@@ -672,11 +733,12 @@ int main(int, char**) {
             }
         }
 
-        // Confirmed HTTPS + SHA-256 QR download -> local .cia worker install
+        // Confirmed HTTPS + SHA-256 QR download -> separate CIA confirmation before install
         if (controller.State().approvedQrDownload.has_value()) {
             aura3ds::QrInstallRequest req = *controller.State().approvedQrDownload;
             controller.State().approvedQrDownload.reset();
             std::string err;
+            std::string effectiveOrigin;
             const std::string dlPath = "sdmc:/cias/" + req.filename;
             bool ok = aura3ds::DownloadUrlToCia(
                 req,
@@ -685,15 +747,39 @@ int main(int, char**) {
                     controller.State().installProgress = p;
                     renderer.RenderFrame(controller);
                 },
-                err);
+                err,
+                &effectiveOrigin);
             if (ok) {
-                controller.State().pendingCiaInstallPath = dlPath;
-                controller.State().deleteCiaAfterInstall = true;
+                controller.State().installProgress.active = false;
+                controller.State().installProgress.done = true;
+                const bool redirectedCrossOrigin =
+                    (!effectiveOrigin.empty() && !req.origin.empty() && effectiveOrigin != req.origin);
+                std::string srcLabel = redirectedCrossOrigin ? "QR Redirect" : "QR HTTPS";
+                std::string stageErr;
+                if (!controller.StageReceivedCiaForConfirmation(
+                        dlPath,
+                        req.filename,
+                        srcLabel,
+                        effectiveOrigin,
+                        0,
+                        req.expectedSha256Hex,
+                        true,
+                        stageErr)) {
+                    aura3ds::AuraLog(
+                        aura3ds::LogLevel::Error,
+                        "Rejected downloaded QR CIA (" + req.filename + "): " + stageErr);
+                }
             } else {
                 controller.State().installProgress.failed = true;
                 controller.State().installProgress.active = false;
                 controller.ShowToast(err.empty() ? "QR download failed" : err);
             }
+        }
+
+        if (controller.State().requestApproveCiaInstall) {
+            controller.ApprovePendingCiaInstall();
+        } else if (controller.State().requestDeclineCiaInstall) {
+            controller.DeclinePendingCiaInstall();
         }
 
         // Start non-blocking background worker thread for requested .cia installs
@@ -707,19 +793,18 @@ int main(int, char**) {
         if (installWorker.IsRunning()) {
             installWorker.Snapshot(controller.State().installProgress);
         }
-        bool installOk = false;
-        std::string installErr;
-        if (installWorker.TakeCompletion(installOk, installErr)) {
+        aura3ds::CiaInstallCompletion comp;
+        while (installWorker.TakeCompletion(comp)) {
             installWorker.Snapshot(controller.State().installProgress);
-            if (installOk) {
+            if (comp.succeeded) {
                 ReloadLibraryAndIndex(controller);
-                aura3ds::AuraLog(aura3ds::LogLevel::Info, "CIA worker completed install");
+                aura3ds::AuraLog(aura3ds::LogLevel::Info, "CIA worker completed install: " + comp.path);
                 controller.ShowToast("Installed! Ready to unwrap");
             } else {
                 controller.State().installProgress.failed = true;
                 controller.State().installProgress.active = false;
-                aura3ds::AuraLog(aura3ds::LogLevel::Error, "CIA worker failed: " + installErr);
-                controller.ShowToast(installErr.empty() ? "Install failed" : installErr);
+                aura3ds::AuraLog(aura3ds::LogLevel::Error, "CIA worker failed (" + comp.path + "): " + comp.error);
+                controller.ShowToast(comp.error.empty() ? "Install failed" : comp.error);
             }
         }
 
@@ -732,22 +817,27 @@ int main(int, char**) {
         }
         if (controller.State().requestReloadEffects) {
             controller.State().requestReloadEffects = false;
-            controller.SetBackdropEffects(aura3ds::ScanBackdropEffects("romfs:/effects", "sdmc:/_aura/effects"));
+            controller.SetBackdropEffects(aura3ds::ScanBackdropEffects(
+                "romfs:/effects", "sdmc:/_aura/effects", hw.maxBackdropSpriteBytes));
             aura3ds::AuraLog(aura3ds::LogLevel::Info, "Reloaded backdrop effects catalog");
         }
 
         // Crash-recovery pending title clear (user tap)
         if (controller.State().requestClearPendingRecovery) {
             controller.State().requestClearPendingRecovery = false;
-            std::string err;
-            for (uint64_t ptid : controller.State().pendingRecoveryTitles) {
-                aura3ds::ClearPendingCiaTitle(ptid, err);
+            if (installWorker.IsRunning()) {
+                controller.ShowToast("Wait for active CIA install to finish");
+            } else {
+                std::string err;
+                for (uint64_t ptid : controller.State().pendingRecoveryTitles) {
+                    aura3ds::ClearPendingCiaTitle(ptid, err);
+                }
+                controller.State().pendingRecoveryTitles = aura3ds::CheckPendingCiaRecovery();
+                controller.ShowToast(
+                    controller.State().pendingRecoveryTitles.empty()
+                        ? "Cleared interrupted CIA imports"
+                        : "Some pending imports remain");
             }
-            controller.State().pendingRecoveryTitles = aura3ds::CheckPendingCiaRecovery();
-            controller.ShowToast(
-                controller.State().pendingRecoveryTitles.empty()
-                    ? "Cleared interrupted CIA imports"
-                    : "Some pending imports remain");
         }
 
         // Profile picker, native 3DS Software Keyboard (swkbd), Audio Mute, & Rosalina Memories requests
@@ -877,7 +967,13 @@ int main(int, char**) {
                         controller.ShowToast("Save already belongs to " + controller.ActiveProfile().displayName);
                     } else {
                         auto res = aura3ds::SwapTitleSaveProfileOn3ds(
-                            "sdmc:", sel->titleId, sel->mediaType, info.ownerUid, controller.ActiveProfile().uid8);
+                            "sdmc:",
+                            sel->titleId,
+                            sel->mediaType,
+                            info.ownerUid,
+                            controller.ActiveProfile().uid8,
+                            "",
+                            hw.maxSaveTreeBytes);
                         if (res.outcome == aura::SwapOutcome::Swapped) {
                             audio.PlayGiftChime();
                             controller.State().requestRefreshCtrSaveInfo = true;
@@ -1084,7 +1180,8 @@ int main(int, char**) {
                             needsSharedConsent,
                             sharedOwnerDisplay,
                             sharedReason,
-                            swapErr)) {
+                            swapErr,
+                            hw.maxSaveTreeBytes)) {
                         if (needsSharedConsent) {
                             controller.State().pendingSharedLaunchConsent =
                                 aura3ds::PendingSharedLaunchConsent{target, sharedOwnerDisplay, sharedReason};

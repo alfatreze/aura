@@ -38,6 +38,20 @@ struct PendingSharedLaunchConsent {
     std::string reason;
 };
 
+struct PendingCiaConfirm {
+    std::string path;
+    std::string filename;
+    std::string sourceLabel;
+    std::string effectiveOrigin;
+    uint64_t declaredTitleId = 0;
+    uint64_t actualTitleId = 0;
+    uint16_t titleVersion = 0;
+    uint64_t fileSize = 0;
+    std::string sha256Hex;
+    bool titleIdMismatch = false;
+    bool deleteAfterInstall = false;
+};
+
 struct AuraAppState {
     aura::AuraSettings settings;
     aura::AuraTheme theme = aura::CanonicalThemes()[0];
@@ -83,6 +97,9 @@ struct AuraAppState {
 
     std::optional<QrInstallRequest> pendingQrConfirm;
     std::optional<QrInstallRequest> approvedQrDownload;
+    std::optional<PendingCiaConfirm> pendingCiaConfirm;
+    bool requestApproveCiaInstall = false;
+    bool requestDeclineCiaInstall = false;
 
     // Custom Shelves, Search, Cart Spotlight & Rosalina Memories
     std::vector<aura::CustomShelf> shelves;
@@ -182,6 +199,7 @@ struct AuraAppState {
                pendingSharedLaunchConsent.has_value() ||
                pendingPushConfirm.has_value() ||
                pendingQrConfirm.has_value() ||
+               pendingCiaConfirm.has_value() ||
                cartSpotlight.has_value();
     }
 };
@@ -284,6 +302,17 @@ public:
 
     bool RequestLaunchSelected();
     void RequestInstallSelectedCia(bool deleteAfter);
+    bool StageReceivedCiaForConfirmation(
+        const std::string& savedPath,
+        const std::string& filename,
+        const std::string& sourceLabel,
+        const std::string& effectiveOrigin,
+        uint64_t declaredTitleId,
+        const std::string& sha256Hex,
+        bool deleteAfterInstall,
+        std::string& outError);
+    bool ApprovePendingCiaInstall();
+    void DeclinePendingCiaInstall();
     void ShowToast(const std::string& msg, int frames = 110);
     void UpdateFrame(float dtSec);
 

@@ -116,7 +116,12 @@ bool TryReadTitleSmdh(uint64_t titleId, uint8_t mediaType, std::string& outName,
     return !name.empty();
 }
 
-void ScanNdsDir(const char* dirPath, std::vector<TitleEntry>& out, uint64_t& outNdsBytes) {
+void ScanNdsDir(
+    const char* dirPath,
+    std::vector<TitleEntry>& out,
+    uint64_t& outNdsBytes,
+    size_t& usedInlineAssetBytes,
+    size_t maxInlineAssetBytes) {
     DIR* dir = opendir(dirPath);
     if (!dir) return;
     struct dirent* ent = nullptr;
@@ -164,7 +169,10 @@ void ScanNdsDir(const char* dirPath, std::vector<TitleEntry>& out, uint64_t& out
                             aura::NdsBannerAnim decoded;
                             if (aura::DecodeNdsBanner32(raw.data(), raw.size(), decoded)) {
                                 e.coverAccent = ExtractDominantAccentFromRgb565(decoded.frames[0].data(), 32 * 32);
-                                e.ndsBannerRaw = std::move(raw);
+                                if (usedInlineAssetBytes + raw.size() <= maxInlineAssetBytes) {
+                                    usedInlineAssetBytes += raw.size();
+                                    e.ndsBannerRaw = std::move(raw);
+                                }
                             }
                         }
                     }
@@ -211,7 +219,12 @@ void TryLoad3dsxSmdh(const std::string& fullPath, std::string& outName, std::str
     std::fclose(f);
 }
 
-void Scan3dsxDir(const char* dirPath, std::vector<TitleEntry>& out, int depth = 0) {
+void Scan3dsxDir(
+    const char* dirPath,
+    std::vector<TitleEntry>& out,
+    size_t& usedInlineAssetBytes,
+    size_t maxInlineAssetBytes,
+    int depth = 0) {
     DIR* dir = opendir(dirPath);
     if (!dir) return;
     struct dirent* ent = nullptr;
@@ -222,7 +235,7 @@ void Scan3dsxDir(const char* dirPath, std::vector<TitleEntry>& out, int depth = 
         struct stat st{};
         if (stat(fullPath.c_str(), &st) != 0) continue;
         if (S_ISDIR(st.st_mode)) {
-            if (depth == 0) Scan3dsxDir(fullPath.c_str(), out, depth + 1);
+            if (depth == 0) Scan3dsxDir(fullPath.c_str(), out, usedInlineAssetBytes, maxInlineAssetBytes, depth + 1);
             continue;
         }
         if (!EndsWithCaseInsensitive(fname, ".3dsx")) continue;
@@ -239,6 +252,14 @@ void Scan3dsxDir(const char* dirPath, std::vector<TitleEntry>& out, int depth = 
         for (char c : e.homebrewPath) hash = (hash ^ static_cast<uint8_t>(c)) * 1099511628211ULL;
         e.coverAccent = AccentFromSeed(hash);
         TryLoad3dsxSmdh(fullPath, e.name, e.publisher, e.smdhIcon48, e.coverAccent);
+        if (!e.smdhIcon48.empty()) {
+            if (usedInlineAssetBytes + e.smdhIcon48.size() <= maxInlineAssetBytes) {
+                usedInlineAssetBytes += e.smdhIcon48.size();
+            } else {
+                e.smdhIcon48.clear();
+                e.smdhIcon48.shrink_to_fit();
+            }
+        }
         out.push_back(std::move(e));
     }
     closedir(dir);
@@ -247,9 +268,10 @@ void Scan3dsxDir(const char* dirPath, std::vector<TitleEntry>& out, int depth = 
 
 }  // namespace
 
-std::vector<TitleEntry> ScanInstalledTitles(StorageSummary& outStorage) {
+std::vector<TitleEntry> ScanInstalledTitles(StorageSummary& outStorage, size_t maxInlineAssetBytes) {
     outStorage = StorageSummary{};
     std::vector<TitleEntry> out;
+    size_t usedInlineAssetBytes = 0;
 
 #ifdef __3DS__
     struct statvfs vfs{};
@@ -298,6 +320,14 @@ std::vector<TitleEntry> ScanInstalledTitles(StorageSummary& outStorage) {
                 e.publisher = (e.platform == PlatformKind::VirtualConsole) ? "Virtual Console" : "Nintendo 3DS";
                 e.coverAccent = AccentFromSeed(tid);
                 TryReadTitleSmdh(tid, MEDIATYPE_SD, e.name, e.publisher, e.smdhIcon48, e.coverAccent);
+                if (!e.smdhIcon48.empty()) {
+                    if (usedInlineAssetBytes + e.smdhIcon48.size() <= maxInlineAssetBytes) {
+                        usedInlineAssetBytes += e.smdhIcon48.size();
+                    } else {
+                        e.smdhIcon48.clear();
+                        e.smdhIcon48.shrink_to_fit();
+                    }
+                }
                 out.push_back(std::move(e));
             }
         }
@@ -322,6 +352,14 @@ std::vector<TitleEntry> ScanInstalledTitles(StorageSummary& outStorage) {
                 e.productCode = "CTR-CART";
                 e.coverAccent = aura::Rgb8(184, 146, 255);
                 TryReadTitleSmdh(ctid, MEDIATYPE_GAME_CARD, e.name, e.publisher, e.smdhIcon48, e.coverAccent);
+                if (!e.smdhIcon48.empty()) {
+                    if (usedInlineAssetBytes + e.smdhIcon48.size() <= maxInlineAssetBytes) {
+                        usedInlineAssetBytes += e.smdhIcon48.size();
+                    } else {
+                        e.smdhIcon48.clear();
+                        e.smdhIcon48.shrink_to_fit();
+                    }
+                }
                 out.push_back(std::move(e));
             }
         } else {
@@ -338,13 +376,15 @@ std::vector<TitleEntry> ScanInstalledTitles(StorageSummary& outStorage) {
     }
 
     // 3. Scan SD .nds ROMs and /3ds/*.3dsx homebrew executables.
-    ScanNdsDir("sdmc:/roms/nds", out, outStorage.ndsBytes);
-    ScanNdsDir("sdmc:/nds", out, outStorage.ndsBytes);
-    Scan3dsxDir("sdmc:/3ds", out);
+    ScanNdsDir("sdmc:/roms/nds", out, outStorage.ndsBytes, usedInlineAssetBytes, maxInlineAssetBytes);
+    ScanNdsDir("sdmc:/nds", out, outStorage.ndsBytes, usedInlineAssetBytes, maxInlineAssetBytes);
+    Scan3dsxDir("sdmc:/3ds", out, usedInlineAssetBytes, maxInlineAssetBytes);
+#else
+    (void)usedInlineAssetBytes;
+    (void)maxInlineAssetBytes;
 #endif
 
     outStorage.installedCount = static_cast<uint32_t>(out.size());
-    ApplySavedFavorites(out);
     return out;
 }
 
@@ -395,7 +435,7 @@ bool ValidateAidxHeaderFn(const char* path, void* ctx) {
         std::fread(magic, 1, 4, f) == 4 &&
         std::memcmp(magic, "AIDX", 4) == 0 &&
         std::fread(&version, 4, 1, f) == 1 &&
-        version == 2u &&
+        version == 3u &&
         std::fread(&sig, 4, 1, f) == 1 &&
         std::fread(&count, 4, 1, f) == 1 &&
         count <= 4096u;
@@ -777,35 +817,170 @@ bool SaveCustomShelves(const std::vector<aura::CustomShelf>& shelves, const char
     return aura_atomic_write_bytes(path, json.data(), json.size());
 }
 
-uint32_t ComputeQuickLibrarySignature() {
-    uint32_t sig = 0x41555241u;
-#ifdef __3DS__
-    u32 sdCount = 0;
-    if (R_SUCCEEDED(AM_GetTitleCount(MEDIATYPE_SD, &sdCount))) {
-        sig ^= (sdCount * 0x9e3779b1u);
+namespace {
+
+uint64_t Fnv64Step(uint64_t h, const void* data, size_t len) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < len; ++i) {
+        h ^= static_cast<uint64_t>(p[i]);
+        h *= 1099511628211ULL;
     }
-    auto countNds = [](const char* dirPath) -> uint32_t {
-        DIR* dir = opendir(dirPath);
-        if (!dir) return 0;
-        uint32_t c = 0;
-        struct dirent* ent = nullptr;
-        while ((ent = readdir(dir)) != nullptr) {
-            if (ent->d_name[0] == '.') continue;
-            if (EndsWithCaseInsensitive(ent->d_name, ".nds")) ++c;
-        }
-        closedir(dir);
-        return c;
-    };
-    sig ^= (countNds("sdmc:/roms/nds") << 16) ^ (countNds("sdmc:/nds") << 8);
-    bool cardInserted = false;
-    if (R_SUCCEEDED(FSUSER_CardSlotIsInserted(&cardInserted)) && cardInserted) {
-        sig ^= 0x01000000u;
-    }
-#endif
-    return sig;
+    return h;
 }
 
-bool SaveLibraryIndex(const std::string& path, uint32_t signature, const std::vector<TitleEntry>& titles) {
+struct DirSigRecord {
+    std::string relPath;
+    uint64_t sizeBytes = 0;
+    int64_t mtimeSec = 0;
+};
+
+void CollectSigFiles(
+    const std::string& dirPath,
+    const char* ext,
+    int maxDepth,
+    int depth,
+    std::vector<DirSigRecord>& out) {
+
+    DIR* dir = opendir(dirPath.c_str());
+    if (!dir) return;
+    struct dirent* ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+        if (ent->d_name[0] == '.') continue;
+        std::string fname = ent->d_name;
+        std::string full = dirPath + "/" + fname;
+        struct stat st{};
+        if (stat(full.c_str(), &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (depth < maxDepth) {
+                CollectSigFiles(full, ext, maxDepth, depth + 1, out);
+            }
+            continue;
+        }
+        if (!EndsWithCaseInsensitive(fname, ext)) continue;
+        out.push_back(DirSigRecord{
+            full,
+            static_cast<uint64_t>(st.st_size),
+            static_cast<int64_t>(st.st_mtime),
+        });
+    }
+    closedir(dir);
+}
+
+}  // namespace
+
+uint32_t ComputeLibrarySignatureFromInputs(
+    const std::vector<uint64_t>& sdTitleIds,
+    const std::vector<std::string>& ndsDirs,
+    const std::vector<std::string>& hbDirs,
+    bool slot1Inserted,
+    bool slot1IsCtr,
+    uint64_t slot1TitleId) {
+
+    uint64_t h = 14695981039346656037ULL;
+    const char tag[] = "AURA_SIG_V3";
+    h = Fnv64Step(h, tag, sizeof(tag) - 1);
+
+    std::vector<uint64_t> sortedIds = sdTitleIds;
+    std::sort(sortedIds.begin(), sortedIds.end());
+    uint32_t idCount = static_cast<uint32_t>(sortedIds.size());
+    h = Fnv64Step(h, &idCount, sizeof(idCount));
+    for (uint64_t tid : sortedIds) {
+        h = Fnv64Step(h, &tid, sizeof(tid));
+    }
+
+    std::vector<DirSigRecord> ndsRecs;
+    for (const auto& d : ndsDirs) {
+        CollectSigFiles(d, ".nds", 0, 0, ndsRecs);
+    }
+    std::sort(ndsRecs.begin(), ndsRecs.end(), [](const DirSigRecord& a, const DirSigRecord& b) {
+        return a.relPath < b.relPath;
+    });
+    uint32_t ndsCount = static_cast<uint32_t>(ndsRecs.size());
+    h = Fnv64Step(h, &ndsCount, sizeof(ndsCount));
+    for (const auto& r : ndsRecs) {
+        h = Fnv64Step(h, r.relPath.data(), r.relPath.size());
+        uint8_t sep = 0;
+        h = Fnv64Step(h, &sep, 1);
+        h = Fnv64Step(h, &r.sizeBytes, sizeof(r.sizeBytes));
+        h = Fnv64Step(h, &r.mtimeSec, sizeof(r.mtimeSec));
+    }
+
+    std::vector<DirSigRecord> hbRecs;
+    for (const auto& d : hbDirs) {
+        CollectSigFiles(d, ".3dsx", 1, 0, hbRecs);
+    }
+    std::sort(hbRecs.begin(), hbRecs.end(), [](const DirSigRecord& a, const DirSigRecord& b) {
+        return a.relPath < b.relPath;
+    });
+    uint32_t hbCount = static_cast<uint32_t>(hbRecs.size());
+    h = Fnv64Step(h, &hbCount, sizeof(hbCount));
+    for (const auto& r : hbRecs) {
+        h = Fnv64Step(h, r.relPath.data(), r.relPath.size());
+        uint8_t sep = 0;
+        h = Fnv64Step(h, &sep, 1);
+        h = Fnv64Step(h, &r.sizeBytes, sizeof(r.sizeBytes));
+        h = Fnv64Step(h, &r.mtimeSec, sizeof(r.mtimeSec));
+    }
+
+    uint8_t slotFlags = static_cast<uint8_t>((slot1Inserted ? 1u : 0u) | (slot1IsCtr ? 2u : 0u));
+    h = Fnv64Step(h, &slotFlags, 1);
+    h = Fnv64Step(h, &slot1TitleId, sizeof(slot1TitleId));
+
+    uint32_t folded = static_cast<uint32_t>(h ^ (h >> 32));
+    return (folded == 0u) ? 0x41555241u : folded;
+}
+
+uint32_t ComputeQuickLibrarySignature() {
+    std::vector<uint64_t> sdTitleIds;
+    bool slot1Inserted = false;
+    bool slot1IsCtr = false;
+    uint64_t slot1Tid = 0;
+
+#ifdef __3DS__
+    u32 sdCount = 0;
+    if (R_SUCCEEDED(AM_GetTitleCount(MEDIATYPE_SD, &sdCount)) && sdCount > 0) {
+        std::vector<u64> ids(sdCount);
+        u32 read = 0;
+        if (R_SUCCEEDED(AM_GetTitleList(&read, MEDIATYPE_SD, sdCount, ids.data()))) {
+            for (u32 i = 0; i < read; ++i) {
+                uint32_t hi = static_cast<uint32_t>(ids[i] >> 32);
+                if (hi == 0x00040000u || hi == 0x00048004u) {
+                    sdTitleIds.push_back(ids[i]);
+                }
+            }
+        }
+    }
+
+    if (R_SUCCEEDED(FSUSER_CardSlotIsInserted(&slot1Inserted)) && slot1Inserted) {
+        FS_CardType cardType = CARD_CTR;
+        if (R_SUCCEEDED(FSUSER_GetCardType(&cardType)) && cardType == CARD_CTR) {
+            slot1IsCtr = true;
+            u32 cc = 0;
+            u64 ctid = 0;
+            if (R_SUCCEEDED(AM_GetTitleCount(MEDIATYPE_GAME_CARD, &cc)) && cc > 0 &&
+                R_SUCCEEDED(AM_GetTitleList(&cc, MEDIATYPE_GAME_CARD, 1, &ctid))) {
+                slot1Tid = ctid;
+            }
+        } else {
+            slot1Tid = 0x0004800000000000ULL;
+        }
+    }
+#endif
+
+    return ComputeLibrarySignatureFromInputs(
+        sdTitleIds,
+        {"sdmc:/roms/nds", "sdmc:/nds"},
+        {"sdmc:/3ds"},
+        slot1Inserted,
+        slot1IsCtr,
+        slot1Tid);
+}
+
+bool SaveLibraryIndex(
+    const std::string& path,
+    uint32_t signature,
+    const std::vector<TitleEntry>& titles,
+    size_t maxInlineAssetBytes) {
 #ifdef __3DS__
     mkdir("sdmc:/_aura", 0777);
 #endif
@@ -823,23 +998,33 @@ bool SaveLibraryIndex(const std::string& path, uint32_t signature, const std::ve
     };
 
     bool ok = (std::fwrite("AIDX", 1, 4, f) == 4) &&
-              writeU32(2u) &&
+              writeU32(3u) &&
               writeU32(signature) &&
               writeU32(static_cast<uint32_t>(titles.size()));
 
+    size_t usedAssetBytes = 0;
     for (size_t i = 0; ok && i < titles.size(); ++i) {
         const auto& t = titles[i];
-        uint8_t flags = (t.favorite ? 1u : 0u) | (t.lumaPatchOrWide ? 2u : 0u) | (t.giftWrapped ? 4u : 0u);
+        // AIDX v3 stores ONLY immutable title metadata: never persist per-profile favorite/playtime.
+        uint8_t flags = (t.lumaPatchOrWide ? 2u : 0u) | (t.giftWrapped ? 4u : 0u);
         uint32_t iconLen = static_cast<uint32_t>(std::min<size_t>(t.smdhIcon48.size(), 16384));
+        if (iconLen > 0 && usedAssetBytes + iconLen <= maxInlineAssetBytes) {
+            usedAssetBytes += iconLen;
+        } else {
+            iconLen = 0;
+        }
         uint32_t banLen = static_cast<uint32_t>(std::min<size_t>(t.ndsBannerRaw.size(), 0x23C0));
+        if (banLen > 0 && usedAssetBytes + banLen <= maxInlineAssetBytes) {
+            usedAssetBytes += banLen;
+        } else {
+            banLen = 0;
+        }
         ok = writeU64(t.titleId) &&
              writeU8(t.mediaType) &&
              writeU8(static_cast<uint8_t>(t.platform)) &&
              writeU8(t.saveSlot) &&
              writeU8(flags) &&
              writeU64(t.sizeBytes) &&
-             writeU32(t.playCount) &&
-             writeU32(t.playMinutes) &&
              writeU8(t.coverAccent.r) &&
              writeU8(t.coverAccent.g) &&
              writeU8(t.coverAccent.b) &&
@@ -872,7 +1057,11 @@ bool SaveLibraryIndex(const std::string& path, uint32_t signature, const std::ve
     return true;
 }
 
-bool LoadLibraryIndex(const std::string& path, uint32_t expectedSignature, std::vector<TitleEntry>& outTitles) {
+bool LoadLibraryIndex(
+    const std::string& path,
+    uint32_t expectedSignature,
+    std::vector<TitleEntry>& outTitles,
+    size_t maxInlineAssetBytes) {
     outTitles.clear();
     if (!RecoverBeforeLoad(path.c_str(), ValidateAidxHeaderFn)) {
         return false;
@@ -893,13 +1082,14 @@ bool LoadLibraryIndex(const std::string& path, uint32_t expectedSignature, std::
     char magic[4]{};
     uint32_t version = 0, sig = 0, count = 0;
     if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "AIDX", 4) != 0 ||
-        !readU32(version) || version != 2u ||
+        !readU32(version) || version != 3u ||
         !readU32(sig) || sig != expectedSignature ||
         !readU32(count) || count > 4096) {
         std::fclose(f);
         return false;
     }
 
+    size_t usedAssetBytes = 0;
     outTitles.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
         TitleEntry t;
@@ -911,8 +1101,6 @@ bool LoadLibraryIndex(const std::string& path, uint32_t expectedSignature, std::
             !readU8(t.saveSlot) ||
             !readU8(flags) ||
             !readU64(t.sizeBytes) ||
-            !readU32(t.playCount) ||
-            !readU32(t.playMinutes) ||
             !readU8(t.coverAccent.r) ||
             !readU8(t.coverAccent.g) ||
             !readU8(t.coverAccent.b) ||
@@ -928,12 +1116,21 @@ bool LoadLibraryIndex(const std::string& path, uint32_t expectedSignature, std::
             return false;
         }
         t.platform = static_cast<PlatformKind>(plat <= 4 ? plat : 0);
-        t.favorite = (flags & 1u) != 0;
+        t.favorite = false;
+        t.playCount = 0;
+        t.playMinutes = 0;
         t.lumaPatchOrWide = (flags & 2u) != 0;
         t.giftWrapped = (flags & 4u) != 0;
         if (iconLen > 0) {
-            t.smdhIcon48.resize(iconLen);
-            if (std::fread(t.smdhIcon48.data(), 1, iconLen, f) != iconLen) {
+            if (usedAssetBytes + iconLen <= maxInlineAssetBytes) {
+                t.smdhIcon48.resize(iconLen);
+                if (std::fread(t.smdhIcon48.data(), 1, iconLen, f) != iconLen) {
+                    outTitles.clear();
+                    std::fclose(f);
+                    return false;
+                }
+                usedAssetBytes += iconLen;
+            } else if (std::fseek(f, static_cast<long>(iconLen), SEEK_CUR) != 0) {
                 outTitles.clear();
                 std::fclose(f);
                 return false;
@@ -945,8 +1142,15 @@ bool LoadLibraryIndex(const std::string& path, uint32_t expectedSignature, std::
             return false;
         }
         if (banLen > 0) {
-            t.ndsBannerRaw.resize(banLen);
-            if (std::fread(t.ndsBannerRaw.data(), 1, banLen, f) != banLen) {
+            if (usedAssetBytes + banLen <= maxInlineAssetBytes) {
+                t.ndsBannerRaw.resize(banLen);
+                if (std::fread(t.ndsBannerRaw.data(), 1, banLen, f) != banLen) {
+                    outTitles.clear();
+                    std::fclose(f);
+                    return false;
+                }
+                usedAssetBytes += banLen;
+            } else if (std::fseek(f, static_cast<long>(banLen), SEEK_CUR) != 0) {
                 outTitles.clear();
                 std::fclose(f);
                 return false;

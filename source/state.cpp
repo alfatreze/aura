@@ -737,6 +737,10 @@ void AuraController::GoBack() {
         _state.sharedLaunchConsented = false;
         return;
     }
+    if (_state.pendingCiaConfirm.has_value()) {
+        DeclinePendingCiaInstall();
+        return;
+    }
     if (_state.pendingRestoreConfirm.has_value()) {
         _state.pendingRestoreConfirm.reset();
         return;
@@ -1260,6 +1264,59 @@ void AuraController::RequestInstallSelectedCia(bool deleteAfter) {
     }
     _state.deleteCiaAfterInstall = deleteAfter;
     _state.pendingCiaInstallPath = _state.ciaFiles[_state.selectedCiaIdx].path;
+}
+
+bool AuraController::StageReceivedCiaForConfirmation(
+    const std::string& savedPath,
+    const std::string& filename,
+    const std::string& sourceLabel,
+    const std::string& effectiveOrigin,
+    uint64_t declaredTitleId,
+    const std::string& sha256Hex,
+    bool deleteAfterInstall,
+    std::string& outError) {
+
+    CiaMetadata meta{};
+    if (!InspectCiaFileMetadata(savedPath, meta, outError)) {
+        if (outError.empty()) outError = "Corrupt or invalid CIA metadata";
+        ShowToast(outError, 180);
+        return false;
+    }
+
+    PendingCiaConfirm confirm;
+    confirm.path = savedPath;
+    confirm.filename = filename;
+    confirm.sourceLabel = sourceLabel;
+    confirm.effectiveOrigin = effectiveOrigin;
+    confirm.declaredTitleId = declaredTitleId;
+    confirm.actualTitleId = meta.titleId;
+    confirm.titleVersion = meta.titleVersion;
+    confirm.fileSize = meta.fileSize;
+    confirm.sha256Hex = sha256Hex;
+    confirm.titleIdMismatch = (declaredTitleId != 0 && meta.titleId != declaredTitleId);
+    confirm.deleteAfterInstall = deleteAfterInstall;
+    _state.pendingCiaConfirm = std::move(confirm);
+    _state.requestApproveCiaInstall = false;
+    _state.requestDeclineCiaInstall = false;
+    return true;
+}
+
+bool AuraController::ApprovePendingCiaInstall() {
+    if (!_state.pendingCiaConfirm.has_value()) return false;
+    _state.deleteCiaAfterInstall = _state.pendingCiaConfirm->deleteAfterInstall;
+    _state.pendingCiaInstallPath = _state.pendingCiaConfirm->path;
+    _state.pendingCiaConfirm.reset();
+    _state.requestApproveCiaInstall = false;
+    _state.requestDeclineCiaInstall = false;
+    return true;
+}
+
+void AuraController::DeclinePendingCiaInstall() {
+    if (!_state.pendingCiaConfirm.has_value()) return;
+    _state.pendingCiaConfirm.reset();
+    _state.requestApproveCiaInstall = false;
+    _state.requestDeclineCiaInstall = false;
+    ShowToast("CIA saved in sdmc:/cias (install deferred)");
 }
 
 void AuraController::ShowToast(const std::string& msg, int frames) {

@@ -1396,10 +1396,12 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
                 const auto& p = *st.pendingPushConfirm;
                 DrawRoundedRect(14, 42, 292, 186, 14, cardBg);
                 DrawRoundedOutline(14, 42, 292, 186, 14, 1.5f, ToC2D(accInk));
-                DrawTextC2D(buf, font, 160, 50, 0.44f, ToC2D(txt), C2D_AlignCenter, "Tap-to-Accept Push v2");
+                DrawTextC2D(buf, font, 160, 50, 0.44f, ToC2D(txt), C2D_AlignCenter,
+                    p.replacesExisting ? "Replace Existing FX?" : "Tap-to-Accept Push v2");
                 DrawTextC2D(buf, font, 26, 76, 0.38f, ToC2D(txt), C2D_AlignLeft, p.filename.c_str());
                 std::string meta = (p.titleId != 0 ? ("TID " + aura::FormatTitleIdHex(p.titleId) + " · ") : "") +
-                                   AuraController::FormatBytesHuman(p.payloadSize);
+                                   AuraController::FormatBytesHuman(p.payloadSize) +
+                                   (p.replacesExisting ? " · Replaces live" : "");
                 DrawTextC2D(buf, font, 26, 98, 0.35f, ToC2D(sub), C2D_AlignLeft, meta.c_str());
                 DrawRoundedRect(26, 126, 268, 28, 10, pillBg);
                 DrawTextC2D(buf, font, 160, 132, 0.36f, ToC2D(txt), C2D_AlignCenter,
@@ -1855,6 +1857,42 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
         DrawTextC2D(buf, font, 92, 186, 0.38f, ToC2D(onAcc), C2D_AlignCenter, "Launch (A)");
         DrawRoundedRect(166, 178, 124, 30, 12, pillBg);
         DrawTextC2D(buf, font, 228, 186, 0.38f, ToC2D(txt), C2D_AlignCenter, "Cancel (B)");
+    } else if (st.pendingCiaConfirm.has_value()) {
+        const auto& c = *st.pendingCiaConfirm;
+        C2D_DrawRectSolid(0, 0, 0.5f, 320, 240, C2D_Color32(8, 6, 16, 180));
+        DrawRoundedRect(14, 24, 292, 196, 14, cardBg);
+        u32 outlineCol = c.titleIdMismatch ? C2D_Color32(235, 72, 96, 245) : ToC2D(accInk);
+        DrawRoundedOutline(14, 24, 292, 196, 14, 1.6f, outlineCol);
+        DrawTextC2D(buf, font, 160, 32, 0.44f,
+            c.titleIdMismatch ? C2D_Color32(255, 120, 140, 255) : ToC2D(txt),
+            C2D_AlignCenter,
+            c.titleIdMismatch ? "TID Mismatch — Confirm Install" : "Confirm CIA Install");
+        DrawTextC2D(buf, font, 26, 58, 0.36f, ToC2D(txt), C2D_AlignLeft, c.filename.c_str());
+        std::string actualLine = "Actual TID: " + aura::FormatTitleIdHex(c.actualTitleId) +
+            " v" + std::to_string(static_cast<unsigned>(c.titleVersion));
+        DrawTextC2D(buf, font, 26, 78, 0.32f, ToC2D(accInk), C2D_AlignLeft, actualLine.c_str());
+        std::string sizeSrc = AuraController::FormatBytesHuman(c.fileSize) + " · " + c.sourceLabel;
+        if (sizeSrc.size() > 42) sizeSrc.resize(42);
+        DrawTextC2D(buf, font, 26, 98, 0.31f, ToC2D(sub), C2D_AlignLeft, sizeSrc.c_str());
+        if (c.titleIdMismatch) {
+            std::string decLine = "Declared TID: " + aura::FormatTitleIdHex(c.declaredTitleId) + " (DIFFERS!)";
+            DrawTextC2D(buf, font, 26, 118, 0.31f, C2D_Color32(255, 130, 145, 255), C2D_AlignLeft, decLine.c_str());
+        } else if (!c.effectiveOrigin.empty()) {
+            std::string origLine = "Origin: " + c.effectiveOrigin;
+            if (origLine.size() > 42) origLine.resize(42);
+            DrawTextC2D(buf, font, 26, 118, 0.31f, ToC2D(sub), C2D_AlignLeft, origLine.c_str());
+        }
+        std::string shaLine = c.sha256Hex.size() >= 16
+            ? ("SHA256: " + c.sha256Hex.substr(0, 12) + "..." + c.sha256Hex.substr(c.sha256Hex.size() - 8))
+            : "SHA256: verified";
+        DrawTextC2D(buf, font, 26, 138, 0.30f, ToC2D(sub), C2D_AlignLeft, shaLine.c_str());
+        DrawRoundedRect(26, 176, 126, 30, 12,
+            c.titleIdMismatch ? C2D_Color32(225, 64, 88, 245) : ToC2D(accInk));
+        DrawTextC2D(buf, font, 89, 184, 0.38f,
+            c.titleIdMismatch ? C2D_Color32(255, 255, 255, 255) : ToC2D(onAcc),
+            C2D_AlignCenter, "Install (A)");
+        DrawRoundedRect(168, 176, 126, 30, 12, pillBg);
+        DrawTextC2D(buf, font, 231, 184, 0.38f, ToC2D(txt), C2D_AlignCenter, "Decline (B)");
     }
 }
 #endif
@@ -2032,6 +2070,20 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
             if (tx >= 166 && tx <= 296) {
                 controller.State().pendingQrConfirm.reset();
                 controller.ShowToast("QR download cancelled");
+                return;
+            }
+        }
+        return;
+    }
+
+    if (st.pendingCiaConfirm.has_value()) {
+        if (ty >= 172 && ty <= 210) {
+            if (tx >= 24 && tx <= 154) {
+                controller.State().requestApproveCiaInstall = true;
+                return;
+            }
+            if (tx >= 166 && tx <= 296) {
+                controller.State().requestDeclineCiaInstall = true;
                 return;
             }
         }

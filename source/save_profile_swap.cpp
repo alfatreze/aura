@@ -640,10 +640,12 @@ aura::SwapResult SwapTitleSaveProfileOn3ds(
     uint8_t mediaType,
     const std::string& fromUid,
     const std::string& toUid,
-    const std::string& timestamp) {
+    const std::string& timestamp,
+    uint64_t maxSaveTreeBytes) {
 
     const std::string stamp = timestamp.empty() ? MakeSwapTimestamp() : timestamp;
-    aura::SwapResult res = aura::Swap3dsSaveProfile(sdRoot, host, titleId, mediaType, fromUid, toUid, stamp);
+    aura::SwapResult res = aura::Swap3dsSaveProfile(
+        sdRoot, host, titleId, mediaType, fromUid, toUid, stamp, 0, maxSaveTreeBytes);
     if (res.outcome == aura::SwapOutcome::Swapped) {
         AuraLog(LogLevel::Info,
             "Swapped 3DS save " + res.titleIdHex + ": " + res.outgoingUid + " -> " + res.incomingUid);
@@ -814,7 +816,8 @@ bool PrepareCtr3dsSaveBeforeLaunch(
     bool& outNeedsSharedConsent,
     std::string& outSharedOwnerDisplay,
     std::string& outSharedReason,
-    std::string& outError) {
+    std::string& outError,
+    uint64_t maxSaveTreeBytes) {
 
     outBlockedByQuarantine = false;
     outNeedsSharedConsent = false;
@@ -936,7 +939,8 @@ bool PrepareCtr3dsSaveBeforeLaunch(
         entry.mediaType,
         outgoingUid,
         activeUid,
-        timestamp);
+        timestamp,
+        maxSaveTreeBytes);
 
     switch (outSwapResult.outcome) {
         case aura::SwapOutcome::Swapped:
@@ -1020,10 +1024,11 @@ aura::SwapResult SwapTitleSaveProfileOn3ds(
     uint8_t mediaType,
     const std::string& fromUid,
     const std::string& toUid,
-    const std::string& timestamp) {
+    const std::string& timestamp,
+    uint64_t maxSaveTreeBytes) {
 
     Ctr3dsSaveSwapHost host;
-    return SwapTitleSaveProfileOn3ds(sdRoot, host, titleId, mediaType, fromUid, toUid, timestamp);
+    return SwapTitleSaveProfileOn3ds(sdRoot, host, titleId, mediaType, fromUid, toUid, timestamp, maxSaveTreeBytes);
 }
 
 SelectedCtrSaveInfo QuerySelectedCtrSaveInfo(
@@ -1045,7 +1050,8 @@ bool PrepareCtr3dsSaveBeforeLaunch(
     bool& outNeedsSharedConsent,
     std::string& outSharedOwnerDisplay,
     std::string& outSharedReason,
-    std::string& outError) {
+    std::string& outError,
+    uint64_t maxSaveTreeBytes) {
 
     Ctr3dsSaveSwapHost host;
     return PrepareCtr3dsSaveBeforeLaunch(
@@ -1060,7 +1066,8 @@ bool PrepareCtr3dsSaveBeforeLaunch(
         outNeedsSharedConsent,
         outSharedOwnerDisplay,
         outSharedReason,
-        outError);
+        outError,
+        maxSaveTreeBytes);
 }
 
 bool PrepareCtr3dsSaveBeforeLaunch(

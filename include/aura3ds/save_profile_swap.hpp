@@ -82,7 +82,8 @@ aura::SwapResult SwapTitleSaveProfileOn3ds(
     uint8_t mediaType,
     const std::string& fromUid,
     const std::string& toUid,
-    const std::string& timestamp = "20261215_000000");
+    const std::string& timestamp = "20261215_000000",
+    uint64_t maxSaveTreeBytes = 8ULL * 1024ULL * 1024ULL);
 
 /// @brief Scans /_aura/profiles/.quarantine for HOME-Menu-modified saves awaiting owner assignment.
 std::vector<QuarantinedSaveEntry> ScanQuarantinedSaves(const std::string& sdRoot);
@@ -124,7 +125,8 @@ bool PrepareCtr3dsSaveBeforeLaunch(
     bool& outNeedsSharedConsent,
     std::string& outSharedOwnerDisplay,
     std::string& outSharedReason,
-    std::string& outError);
+    std::string& outError,
+    uint64_t maxSaveTreeBytes = 8ULL * 1024ULL * 1024ULL);
 
 /// @brief Backwards-compatible pre-flight wrapper (sharedLaunchConsented=false).
 bool PrepareCtr3dsSaveBeforeLaunch(
@@ -146,7 +148,8 @@ aura::SwapResult SwapTitleSaveProfileOn3ds(
     uint8_t mediaType,
     const std::string& fromUid,
     const std::string& toUid,
-    const std::string& timestamp = "");
+    const std::string& timestamp = "",
+    uint64_t maxSaveTreeBytes = 8ULL * 1024ULL * 1024ULL);
 
 SelectedCtrSaveInfo QuerySelectedCtrSaveInfo(
     const std::string& sdRoot,
@@ -163,7 +166,8 @@ bool PrepareCtr3dsSaveBeforeLaunch(
     bool& outNeedsSharedConsent,
     std::string& outSharedOwnerDisplay,
     std::string& outSharedReason,
-    std::string& outError);
+    std::string& outError,
+    uint64_t maxSaveTreeBytes = 8ULL * 1024ULL * 1024ULL);
 
 bool PrepareCtr3dsSaveBeforeLaunch(
     const std::string& sdRoot,

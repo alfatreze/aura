@@ -65,6 +65,9 @@ struct HardwareProfile {
     uint8_t maxPetals = 3;
     uint8_t glowRings = 3;
     uint32_t socRecvBufBytes = 128 * 1024;
+    size_t maxInlineAssetBytes = 8u * 1024u * 1024u;
+    size_t maxBackdropSpriteBytes = 256u * 1024u;
+    uint64_t maxSaveTreeBytes = 8ULL * 1024ULL * 1024ULL;
 
     static constexpr HardwareProfile ForHardware(bool isNew3dsModel) {
         HardwareProfile p;
@@ -73,6 +76,9 @@ struct HardwareProfile {
         p.maxPetals = isNew3dsModel ? 8 : 3;
         p.glowRings = isNew3dsModel ? 5 : 3;
         p.socRecvBufBytes = isNew3dsModel ? (256 * 1024) : (128 * 1024);
+        p.maxInlineAssetBytes = isNew3dsModel ? (24u * 1024u * 1024u) : (8u * 1024u * 1024u);
+        p.maxBackdropSpriteBytes = isNew3dsModel ? (1024u * 1024u) : (256u * 1024u);
+        p.maxSaveTreeBytes = isNew3dsModel ? (16ULL * 1024ULL * 1024ULL) : (8ULL * 1024ULL * 1024ULL);
         return p;
     }
 };

@@ -1,5 +1,8 @@
 #pragma once
 
+#include "aura/aura_atomic_fs.h"
+
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <cstddef>
@@ -318,6 +321,255 @@ inline bool VerifyPushV2Hmac(
     return ConstantTimeEquals(expected.data(), decoded.headerHmac.data(), 32);
 }
 
+inline std::array<uint8_t, 32> ComputePushV2AckHmac(
+    const std::array<uint8_t, 8>& nonce,
+    const std::array<uint8_t, 32>& payloadSha256,
+    std::string_view pairingCode) {
+
+    std::array<uint8_t, 3 + 8 + 32> msg{};
+    msg[0] = 'O';
+    msg[1] = 'K';
+    msg[2] = '|';
+    std::memcpy(msg.data() + 3, nonce.data(), 8);
+    std::memcpy(msg.data() + 11, payloadSha256.data(), 32);
+    return HmacSha256(
+        reinterpret_cast<const uint8_t*>(pairingCode.data()),
+        pairingCode.size(),
+        msg.data(),
+        msg.size());
+}
+
+inline std::string FormatAuthenticatedPushAck(
+    const std::array<uint8_t, 8>& nonce,
+    const std::array<uint8_t, 32>& payloadSha256,
+    std::string_view pairingCode) {
+
+    auto mac = ComputePushV2AckHmac(nonce, payloadSha256, pairingCode);
+    return std::string("OK:") + Sha256ToHex(mac) + "\n";
+}
+
+inline bool VerifyAuthenticatedPushAck(
+    std::string_view ackLine,
+    const std::array<uint8_t, 8>& nonce,
+    const std::array<uint8_t, 32>& payloadSha256,
+    std::string_view pairingCode) {
+
+    if (!IsValidPairingCode(pairingCode)) return false;
+    while (!ackLine.empty() && (ackLine.back() == '\n' || ackLine.back() == '\r')) {
+        ackLine.remove_suffix(1);
+    }
+    if (ackLine.size() != 3 + 64 || ackLine.rfind("OK:", 0) != 0) {
+        return false;
+    }
+    std::array<uint8_t, 32> provided{};
+    if (!ParseHexSha256(ackLine.substr(3), provided)) {
+        return false;
+    }
+    auto expected = ComputePushV2AckHmac(nonce, payloadSha256, pairingCode);
+    return ConstantTimeEquals(expected.data(), provided.data(), 32);
+}
+
+inline bool ComputeFileSha256(
+    const std::string& path,
+    std::array<uint8_t, 32>& outDigest,
+    uint64_t& outBytes) {
+
+    outDigest.fill(0);
+    outBytes = 0;
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0 || S_ISDIR(st.st_mode)) {
+        return false;
+    }
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+
+    Sha256 ctx;
+    std::array<uint8_t, 8192> buf{};
+    bool ioErr = false;
+    for (;;) {
+        size_t n = std::fread(buf.data(), 1, buf.size(), f);
+        if (n > 0) {
+            ctx.Update(buf.data(), n);
+            outBytes += static_cast<uint64_t>(n);
+        }
+        if (n < buf.size()) {
+            if (std::ferror(f) != 0) ioErr = true;
+            break;
+        }
+    }
+    if (std::fclose(f) != 0 || ioErr) {
+        outDigest.fill(0);
+        outBytes = 0;
+        return false;
+    }
+    outDigest = ctx.Final();
+    return true;
+}
+
+struct CiaMetadata {
+    uint64_t titleId = 0;
+    uint16_t titleVersion = 0;
+    uint64_t contentSize = 0;
+    uint64_t fileSize = 0;
+};
+
+inline bool InspectCiaFileMetadata(const std::string& path, CiaMetadata& outMeta, std::string& outErr) {
+    outMeta = CiaMetadata{};
+    outErr.clear();
+
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0 || S_ISDIR(st.st_mode) || st.st_size < 0x20) {
+        outErr = "CIA file missing or too small";
+        return false;
+    }
+    const uint64_t fileSize = static_cast<uint64_t>(st.st_size);
+
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        outErr = "Cannot open CIA file";
+        return false;
+    }
+
+    uint8_t hdr[0x20]{};
+    if (std::fread(hdr, 1, sizeof(hdr), f) != sizeof(hdr)) {
+        std::fclose(f);
+        outErr = "Failed reading CIA header";
+        return false;
+    }
+
+    auto readLe16 = [](const uint8_t* p) -> uint16_t {
+        return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+    };
+    auto readLe32 = [](const uint8_t* p) -> uint32_t {
+        return static_cast<uint32_t>(p[0]) |
+               (static_cast<uint32_t>(p[1]) << 8) |
+               (static_cast<uint32_t>(p[2]) << 16) |
+               (static_cast<uint32_t>(p[3]) << 24);
+    };
+    auto readLe64 = [](const uint8_t* p) -> uint64_t {
+        uint64_t v = 0;
+        for (int i = 7; i >= 0; --i) v = (v << 8) | static_cast<uint64_t>(p[i]);
+        return v;
+    };
+    auto readBe16 = [](const uint8_t* p) -> uint16_t {
+        return (static_cast<uint16_t>(p[0]) << 8) | static_cast<uint16_t>(p[1]);
+    };
+    auto readBe64 = [](const uint8_t* p) -> uint64_t {
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) v = (v << 8) | static_cast<uint64_t>(p[i]);
+        return v;
+    };
+    auto align64 = [](uint64_t v, uint64_t& out) -> bool {
+        if (v > UINT64_MAX - 63ULL) return false;
+        out = (v + 63ULL) & ~63ULL;
+        return true;
+    };
+    (void)readLe16;
+
+    const uint32_t hdrSize = readLe32(hdr + 0x00);
+    const uint32_t certSize = readLe32(hdr + 0x08);
+    const uint32_t tikSize = readLe32(hdr + 0x0C);
+    const uint32_t tmdSize = readLe32(hdr + 0x10);
+    const uint64_t hdrContentSize = readLe64(hdr + 0x18);
+
+    if (hdrSize < 0x20 || hdrSize > 0x10000u) {
+        std::fclose(f);
+        outErr = "Invalid CIA header size";
+        return false;
+    }
+
+    uint64_t hdrAligned = 0, certAligned = 0, tikAligned = 0, tmdAligned = 0;
+    if (!align64(hdrSize, hdrAligned) ||
+        !align64(certSize, certAligned) ||
+        !align64(tikSize, tikAligned) ||
+        !align64(tmdSize, tmdAligned)) {
+        std::fclose(f);
+        outErr = "CIA section size overflow";
+        return false;
+    }
+
+    if (hdrAligned > fileSize ||
+        certAligned > fileSize - hdrAligned ||
+        tikAligned > fileSize - hdrAligned - certAligned) {
+        std::fclose(f);
+        outErr = "CIA section offsets exceed file size";
+        return false;
+    }
+    const uint64_t tmdOffset = hdrAligned + certAligned + tikAligned;
+    if (tmdSize < 0xB34u || tmdSize > 1024u * 1024u || static_cast<uint64_t>(tmdSize) > fileSize - tmdOffset) {
+        std::fclose(f);
+        outErr = "CIA TMD missing or out of bounds";
+        return false;
+    }
+    if (tmdAligned > fileSize - tmdOffset) {
+        std::fclose(f);
+        outErr = "CIA content offset exceeds file size";
+        return false;
+    }
+    const uint64_t contentOffset = tmdOffset + tmdAligned;
+
+    if (std::fseek(f, static_cast<long>(tmdOffset), SEEK_SET) != 0) {
+        std::fclose(f);
+        outErr = "Failed seeking to CIA TMD";
+        return false;
+    }
+    // Read TMD header + content records
+    std::array<uint8_t, 0xB34> tmdHead{};
+    if (std::fread(tmdHead.data(), 1, tmdHead.size(), f) != tmdHead.size()) {
+        std::fclose(f);
+        outErr = "Failed reading CIA TMD";
+        return false;
+    }
+
+    const uint64_t titleId = readBe64(tmdHead.data() + 0x18C);
+    const uint16_t titleVersion = readBe16(tmdHead.data() + 0x1DC);
+    const uint16_t contentCount = readBe16(tmdHead.data() + 0x1DE);
+    if (titleId == 0 || contentCount == 0) {
+        std::fclose(f);
+        outErr = "CIA TMD has invalid Title ID or zero contents";
+        return false;
+    }
+    const uint64_t requiredTmd = 0xB04ULL + static_cast<uint64_t>(contentCount) * 0x30ULL;
+    if (requiredTmd > static_cast<uint64_t>(tmdSize)) {
+        std::fclose(f);
+        outErr = "CIA TMD content table exceeds TMD size";
+        return false;
+    }
+
+    uint64_t totalContentSize = readBe64(tmdHead.data() + 0xB0C);
+    for (uint16_t ci = 1; ci < contentCount; ++ci) {
+        uint8_t rec[0x30]{};
+        if (std::fread(rec, 1, sizeof(rec), f) != sizeof(rec)) {
+            std::fclose(f);
+            outErr = "Truncated CIA TMD content records";
+            return false;
+        }
+        const uint64_t recSz = readBe64(rec + 0x08);
+        if (recSz > UINT64_MAX - totalContentSize) {
+            std::fclose(f);
+            outErr = "CIA content size overflow";
+            return false;
+        }
+        totalContentSize += recSz;
+    }
+    std::fclose(f);
+
+    if (totalContentSize == 0 || totalContentSize > fileSize - contentOffset) {
+        outErr = "CIA content truncated or empty";
+        return false;
+    }
+    if (hdrContentSize != 0 && hdrContentSize != totalContentSize) {
+        outErr = "CIA header content size disagrees with TMD";
+        return false;
+    }
+
+    outMeta.titleId = titleId;
+    outMeta.titleVersion = titleVersion;
+    outMeta.contentSize = totalContentSize;
+    outMeta.fileSize = fileSize;
+    return true;
+}
+
 inline bool SanitizePushFilename(std::string_view raw, std::string& outSafe) {
     if (raw.empty() || raw.size() > 128) return false;
     if (raw.front() == '.' || raw.back() == '.' || raw.back() == ' ') return false;
@@ -356,6 +608,75 @@ inline bool SanitizePushFilename(std::string_view raw, std::string& outSafe) {
     return true;
 }
 
+inline bool IsValidEffectId(std::string_view id) {
+    if (id.empty() || id.size() > 40) return false;
+    if (id.find("__") != std::string_view::npos) return false;
+    auto isLowerAlnum = [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+    };
+    if (!isLowerAlnum(static_cast<unsigned char>(id.front()))) return false;
+    for (size_t i = 1; i < id.size(); ++i) {
+        unsigned char uc = static_cast<unsigned char>(id[i]);
+        if (!isLowerAlnum(uc) && uc != '_' && uc != '-') return false;
+    }
+    return true;
+}
+
+inline bool EndsWithAsciiInsensitive(std::string_view s, std::string_view suffix) {
+    if (s.size() < suffix.size()) return false;
+    size_t off = s.size() - suffix.size();
+    for (size_t i = 0; i < suffix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[off + i])) !=
+            std::tolower(static_cast<unsigned char>(suffix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool ParseEffectWireFilename(
+    PushKind kind,
+    std::string_view safeName,
+    std::string& outEffectId,
+    std::string& outTargetFilename) {
+
+    outEffectId.clear();
+    outTargetFilename.clear();
+    std::string cleaned;
+    if (!SanitizePushFilename(safeName, cleaned)) return false;
+
+    if (kind == PushKind::EffectJson) {
+        if (!EndsWithAsciiInsensitive(cleaned, ".json")) return false;
+        if (cleaned.find("__") != std::string::npos) return false;
+        std::string_view idPart = std::string_view(cleaned).substr(0, cleaned.size() - 5);
+        if (!IsValidEffectId(idPart)) return false;
+        outEffectId = std::string(idPart);
+        outTargetFilename = "effect.json";
+        return true;
+    }
+
+    if (kind == PushKind::EffectSprite) {
+        size_t sep = cleaned.find("__");
+        if (sep == std::string::npos) return false;
+        std::string_view idPart = std::string_view(cleaned).substr(0, sep);
+        std::string_view spritePart = std::string_view(cleaned).substr(sep + 2);
+        if (!IsValidEffectId(idPart)) return false;
+        if (spritePart.empty() || spritePart.size() > 48) return false;
+        if (spritePart.find("__") != std::string_view::npos) return false;
+        std::string spriteClean;
+        if (!SanitizePushFilename(spritePart, spriteClean)) return false;
+        if (!EndsWithAsciiInsensitive(spriteClean, ".png") &&
+            !EndsWithAsciiInsensitive(spriteClean, ".bmp")) {
+            return false;
+        }
+        outEffectId = std::string(idPart);
+        outTargetFilename = std::move(spriteClean);
+        return true;
+    }
+
+    return false;
+}
+
 inline std::string SanitizeEffectIdSlug(std::string_view raw) {
     std::string out;
     out.reserve(std::min<size_t>(raw.size(), 40));
@@ -387,31 +708,22 @@ inline std::string ResolvePushDestination(PushKind kind, std::string_view safeNa
         }
         case PushKind::CoverBmp:
             return std::string("sdmc:/_aura/covers/nds/") + std::string(safeName);
-        case PushKind::EffectJson: {
-            std::string stem(safeName);
-            size_t dot = stem.find_last_of('.');
-            if (dot != std::string::npos) stem = stem.substr(0, dot);
-            size_t sep = stem.find("__");
-            if (sep != std::string::npos) stem = stem.substr(0, sep);
-            return std::string("sdmc:/_aura/effects/") + SanitizeEffectIdSlug(stem) + "/effect.json";
-        }
+        case PushKind::EffectJson:
         case PushKind::EffectSprite: {
-            size_t sep = safeName.find("__");
-            std::string idSlug = (sep != std::string_view::npos)
-                ? SanitizeEffectIdSlug(safeName.substr(0, sep))
-                : std::string("custom");
-            std::string filePart = (sep != std::string_view::npos)
-                ? std::string(safeName.substr(sep + 2))
-                : std::string(safeName);
-            if (filePart.empty()) filePart = "sprite.png";
-            return std::string("sdmc:/_aura/effects/") + idSlug + "/" + filePart;
+            std::string effectId;
+            std::string targetFile;
+            if (!ParseEffectWireFilename(kind, safeName, effectId, targetFile)) {
+                return {};
+            }
+            return std::string("sdmc:/_aura/effects/") + effectId + "/" + targetFile;
         }
         default:
             return {};
     }
 }
 
-/// @brief Commits a verified .part file to destPath; refuses silent overwrite unless allowReplace is true (approved packs).
+/// @brief Commits a verified .part file to destPath; refuses silent overwrite unless allowReplace is true.
+///        When allowReplace is true, swaps via .bak and restores .bak on failure (never unlinks dest before rename).
 inline bool SafeCommitPartFile(
     const std::string& partPath,
     const std::string& destPath,
@@ -423,12 +735,17 @@ inline bool SafeCommitPartFile(
             outError = "Destination file already exists (refusing overwrite)";
             return false;
         }
-        std::remove(destPath.c_str());
+        if (!aura_atomic_replace_file_validated(partPath.c_str(), destPath.c_str(), nullptr, nullptr)) {
+            outError = "Failed committing .part file";
+            return false;
+        }
+        return true;
     }
     if (std::rename(partPath.c_str(), destPath.c_str()) != 0) {
         outError = "Failed committing .part file";
         return false;
     }
+    aura_fs_sync_parent_dir(destPath.c_str());
     return true;
 }
 

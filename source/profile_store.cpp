@@ -1,11 +1,11 @@
 #include "aura3ds/profile_store.hpp"
 #include "aura/aura_atomic_fs.h"
 #include "aura/metadata.hpp"
+#include "aura/profile_state_format.hpp"
 #include "aura/theme.hpp"
 
 #include <algorithm>
 #include <cstdio>
-#include <sstream>
 #include <sys/stat.h>
 
 namespace aura3ds {
@@ -15,27 +15,49 @@ std::string TitleKey(const TitleEntry& t) {
     return !t.ndsPath.empty() ? t.ndsPath : aura::FormatTitleIdHex(t.titleId);
 }
 
-std::string JsonEscape(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-        if (c == '"' || c == '\\') out.push_back('\\');
-        if (static_cast<unsigned char>(c) >= 32) out.push_back(c);
-    }
-    return out;
-}
-
 bool ReadSmallTextFile(const std::string& path, std::string& outText) {
     outText.clear();
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return false;
     char buf[1024];
     while (size_t n = std::fread(buf, 1, sizeof(buf), f)) {
+        if (outText.size() + n > 256u * 1024u) {
+            std::fclose(f);
+            outText.clear();
+            return false;
+        }
         outText.append(buf, n);
-        if (outText.size() > 256u * 1024u) break;
     }
-    std::fclose(f);
+    bool ioErr = std::ferror(f) != 0;
+    if (std::fclose(f) != 0 || ioErr) {
+        outText.clear();
+        return false;
+    }
     return true;
+}
+
+bool LoadPlaytimeDocInternal(const std::string& sdRoot, const std::string& cleanUid, aura::ProfilePlaytimeDoc& outDoc) {
+    std::string jsonPath = JoinProfileSdPath(sdRoot, aura::ProfilePaths::PlaytimePath(cleanUid));
+    const AuraAtomicRecoverStatus rec =
+        aura_recover_atomic_file_validated(jsonPath.c_str(), aura_validate_json_object_file, nullptr);
+    std::string text;
+    if (rec != AURA_RECOVER_BLOCKED_CORRUPT &&
+        ReadSmallTextFile(jsonPath, text) &&
+        aura::ParseProfilePlaytimeJson(text, outDoc)) {
+        return true;
+    }
+
+    std::string legacyProfTxt = JoinProfileSdPath(sdRoot, aura::ProfilePaths::ProfileDir(cleanUid) + "/playtime.txt");
+    if (ReadSmallTextFile(legacyProfTxt, text)) {
+        return aura::ParseLegacyPlaytimeTxt(text, cleanUid, outDoc);
+    }
+    if (cleanUid == "owner001") {
+        std::string legacyGlobalTxt = JoinProfileSdPath(sdRoot, "/_aura/playtime.txt");
+        if (ReadSmallTextFile(legacyGlobalTxt, text)) {
+            return aura::ParseLegacyPlaytimeTxt(text, cleanUid, outDoc);
+        }
+    }
+    return false;
 }
 
 }  // namespace
@@ -145,40 +167,12 @@ bool LoadProfileFavorites(
 
     std::vector<std::string> keys;
     std::string text;
-    if (ReadSmallTextFile(jsonPath, text)) {
-        size_t pos = aura::detail::SkipWs(text, 0);
-        if (pos < text.size() && text[pos] == '{') {
-            ++pos;
-            while (pos < text.size()) {
-                pos = aura::detail::SkipWs(text, pos);
-                if (pos >= text.size() || text[pos] == '}') break;
-                if (text[pos] == ',') { ++pos; continue; }
-                std::string k;
-                if (!aura::detail::ParseJsonString(text, pos, k)) break;
-                pos = aura::detail::SkipWs(text, pos);
-                if (pos >= text.size() || text[pos] != ':') break;
-                ++pos;
-                pos = aura::detail::SkipWs(text, pos);
-                if (k == "keys" && pos < text.size() && text[pos] == '[') {
-                    ++pos;
-                    while (pos < text.size()) {
-                        pos = aura::detail::SkipWs(text, pos);
-                        if (pos >= text.size() || text[pos] == ']') { ++pos; break; }
-                        if (text[pos] == ',') { ++pos; continue; }
-                        std::string item;
-                        if (!aura::detail::ParseJsonString(text, pos, item)) break;
-                        if (!item.empty()) keys.push_back(std::move(item));
-                    }
-                } else {
-                    if (!aura::detail::SkipJsonValue(text, pos)) break;
-                }
-            }
-            for (auto& t : titles) {
-                std::string tk = TitleKey(t);
-                t.favorite = (std::find(keys.begin(), keys.end(), tk) != keys.end());
-            }
-            return true;
+    if (ReadSmallTextFile(jsonPath, text) && aura::ParseProfileFavoritesJson(text, keys)) {
+        for (auto& t : titles) {
+            std::string tk = TitleKey(t);
+            t.favorite = (std::find(keys.begin(), keys.end(), tk) != keys.end());
         }
+        return true;
     }
 
     if (isOwner) {
@@ -213,27 +207,19 @@ bool SaveProfileFavorites(
     std::string cleanUid = aura::SanitizeProfileUid8(uid8);
     EnsureDirRecursive(JoinProfileSdPath(sdRoot, aura::ProfilePaths::ProfileDir(cleanUid)));
 
-    std::ostringstream oss;
-    oss << "{\n"
-        << "  \"schemaVersion\": 1,\n"
-        << "  \"uid8\": \"" << cleanUid << "\",\n"
-        << "  \"keys\": [";
-    bool first = true;
+    std::vector<std::string> keys;
     std::string legacyTxt;
     for (const auto& t : titles) {
         if (!t.favorite) continue;
         std::string tk = TitleKey(t);
-        if (!first) oss << ", ";
-        first = false;
-        oss << "\"" << JsonEscape(tk) << "\"";
+        keys.push_back(tk);
         if (isOwner) {
             legacyTxt += tk;
             legacyTxt.push_back('\n');
         }
     }
-    oss << "]\n}\n";
 
-    std::string jsonStr = oss.str();
+    std::string jsonStr = aura::SerializeProfileFavoritesJson(cleanUid, keys);
     std::string jsonPath = JoinProfileSdPath(sdRoot, aura::ProfilePaths::FavoritesPath(cleanUid));
     bool ok = aura_atomic_write_bytes(jsonPath.c_str(), jsonStr.data(), jsonStr.size());
 
@@ -252,85 +238,19 @@ bool LoadProfilePlaytime(
 
     if (sdRoot.empty()) return false;
     std::string cleanUid = aura::SanitizeProfileUid8(uid8);
-    std::string jsonPath = JoinProfileSdPath(sdRoot, aura::ProfilePaths::PlaytimePath(cleanUid));
-    aura_recover_atomic_file(jsonPath.c_str());
-
-    std::string text;
-    if (!ReadSmallTextFile(jsonPath, text)) return false;
-
-    struct PlayRecord {
-        std::string id;
-        uint32_t count = 0;
-        uint32_t minutes = 0;
-    };
-    std::vector<PlayRecord> recs;
-
-    size_t pos = aura::detail::SkipWs(text, 0);
-    if (pos >= text.size() || text[pos] != '{') return false;
-    ++pos;
-    bool sawEntries = false;
-    while (pos < text.size()) {
-        pos = aura::detail::SkipWs(text, pos);
-        if (pos >= text.size() || text[pos] == '}') break;
-        if (text[pos] == ',') { ++pos; continue; }
-        std::string k;
-        if (!aura::detail::ParseJsonString(text, pos, k)) break;
-        pos = aura::detail::SkipWs(text, pos);
-        if (pos >= text.size() || text[pos] != ':') break;
-        ++pos;
-        pos = aura::detail::SkipWs(text, pos);
-
-        if (k == "entries" && pos < text.size() && text[pos] == '[') {
-            sawEntries = true;
-            ++pos;
-            while (pos < text.size()) {
-                pos = aura::detail::SkipWs(text, pos);
-                if (pos >= text.size() || text[pos] == ']') { ++pos; break; }
-                if (text[pos] == ',') { ++pos; continue; }
-                if (text[pos] != '{') {
-                    if (!aura::detail::SkipJsonValue(text, pos)) break;
-                    continue;
-                }
-                ++pos;
-                PlayRecord rec;
-                while (pos < text.size()) {
-                    pos = aura::detail::SkipWs(text, pos);
-                    if (pos >= text.size() || text[pos] == '}') { ++pos; break; }
-                    if (text[pos] == ',') { ++pos; continue; }
-                    std::string ek;
-                    if (!aura::detail::ParseJsonString(text, pos, ek)) break;
-                    pos = aura::detail::SkipWs(text, pos);
-                    if (pos >= text.size() || text[pos] != ':') break;
-                    ++pos;
-                    pos = aura::detail::SkipWs(text, pos);
-                    if (ek == "id") {
-                        aura::detail::ParseJsonString(text, pos, rec.id);
-                    } else if (ek == "playCount") {
-                        int v = 0;
-                        if (aura::detail::ParseJsonInt(text, pos, v)) rec.count = static_cast<uint32_t>(std::max(0, v));
-                    } else if (ek == "playMinutes") {
-                        int v = 0;
-                        if (aura::detail::ParseJsonInt(text, pos, v)) rec.minutes = static_cast<uint32_t>(std::max(0, v));
-                    } else {
-                        aura::detail::SkipJsonValue(text, pos);
-                    }
-                }
-                if (!rec.id.empty()) recs.push_back(std::move(rec));
-            }
-        } else {
-            if (!aura::detail::SkipJsonValue(text, pos)) break;
-        }
+    aura::ProfilePlaytimeDoc doc;
+    if (!LoadPlaytimeDocInternal(sdRoot, cleanUid, doc)) {
+        return false;
     }
 
-    if (!sawEntries) return false;
     for (auto& t : titles) {
         std::string tk = TitleKey(t);
         t.playCount = 0;
         t.playMinutes = 0;
-        for (const auto& r : recs) {
-            if (r.id == tk) {
-                t.playCount = r.count;
-                t.playMinutes = r.minutes;
+        for (const auto& e : doc.entries) {
+            if (e.id == tk) {
+                t.playCount = e.playCount;
+                t.playMinutes = e.playMinutes;
                 break;
             }
         }
@@ -347,23 +267,29 @@ bool SaveProfilePlaytime(
     std::string cleanUid = aura::SanitizeProfileUid8(uid8);
     EnsureDirRecursive(JoinProfileSdPath(sdRoot, aura::ProfilePaths::ProfileDir(cleanUid)));
 
-    std::ostringstream oss;
-    oss << "{\n"
-        << "  \"schemaVersion\": 1,\n"
-        << "  \"uid8\": \"" << cleanUid << "\",\n"
-        << "  \"entries\": [\n";
-    bool first = true;
-    for (const auto& t : titles) {
-        if (t.playCount == 0 && t.playMinutes == 0) continue;
-        if (!first) oss << ",\n";
-        first = false;
-        oss << "    { \"id\": \"" << JsonEscape(TitleKey(t))
-            << "\", \"playCount\": " << t.playCount
-            << ", \"playMinutes\": " << t.playMinutes << " }";
-    }
-    oss << "\n  ]\n}\n";
+    aura::ProfilePlaytimeDoc doc;
+    LoadPlaytimeDocInternal(sdRoot, cleanUid, doc);
+    doc.schemaVersion = aura::ProfilePlaytimeDoc::kSchemaVersion;
+    doc.uid8 = cleanUid;
 
-    std::string jsonStr = oss.str();
+    for (const auto& t : titles) {
+        std::string tk = TitleKey(t);
+        if (tk.empty()) continue;
+        bool found = false;
+        for (auto& e : doc.entries) {
+            if (e.id == tk) {
+                e.playCount = t.playCount;
+                e.playMinutes = t.playMinutes;
+                found = true;
+                break;
+            }
+        }
+        if (!found && (t.playCount > 0 || t.playMinutes > 0)) {
+            doc.entries.push_back(aura::ProfilePlaytimeEntry{std::move(tk), t.playCount, t.playMinutes});
+        }
+    }
+
+    std::string jsonStr = aura::SerializeProfilePlaytimeJson(doc);
     std::string jsonPath = JoinProfileSdPath(sdRoot, aura::ProfilePaths::PlaytimePath(cleanUid));
     return aura_atomic_write_bytes(jsonPath.c_str(), jsonStr.data(), jsonStr.size());
 }

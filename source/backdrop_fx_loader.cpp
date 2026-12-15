@@ -1,10 +1,14 @@
 #include "aura3ds/backdrop_fx_loader.hpp"
+#include "aura3ds/push_protocol.hpp"
+#include "aura/aura_atomic_fs.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #ifdef __3DS__
 #include <png.h>
@@ -201,21 +205,88 @@ void TryLoadPackSprite(LoadedBackdropEffect& fx) {
     }
 }
 
+bool DirExists(const std::string& path) {
+    struct stat st{};
+    return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+bool RemoveDirRecursiveFx(const std::string& path) {
+    DIR* dir = opendir(path.c_str());
+    if (!dir) return true;
+    struct dirent* ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+        if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
+        std::string child = path + "/" + ent->d_name;
+        struct stat st{};
+        if (stat(child.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+            RemoveDirRecursiveFx(child);
+        } else {
+            std::remove(child.c_str());
+        }
+    }
+    closedir(dir);
+    return rmdir(path.c_str()) == 0;
+}
+
+void RestoreOrphanBackupDirs(const std::string& rootStr) {
+    DIR* dir = opendir(rootStr.c_str());
+    if (!dir) return;
+    std::vector<std::string> bakNames;
+    struct dirent* ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+        std::string name(ent->d_name);
+        if (name.size() > 4 && EndsWithInsensitive(name, ".bak")) {
+            std::string full = rootStr + "/" + name;
+            if (DirExists(full)) {
+                bakNames.push_back(std::move(name));
+            }
+        }
+    }
+    closedir(dir);
+
+    for (const auto& bak : bakNames) {
+        std::string id = bak.substr(0, bak.size() - 4);
+        if (!IsValidEffectId(id)) continue;
+        std::string liveDir = rootStr + "/" + id;
+        std::string bakDir = rootStr + "/" + bak;
+        if (!DirExists(liveDir)) {
+            std::rename(bakDir.c_str(), liveDir.c_str());
+        }
+    }
+}
+
+size_t ComputeTotalSpriteBytes(const std::vector<LoadedBackdropEffect>& list) {
+    size_t total = 0;
+    for (const auto& fx : list) {
+        total += fx.spriteRgba4444.size() * sizeof(uint16_t);
+    }
+    return total;
+}
+
 void ScanDirectoryPacks(
     std::string_view rootDir,
     bool isBuiltIn,
+    size_t maxSpriteBytes,
     std::vector<LoadedBackdropEffect>& out) {
 
     if (rootDir.empty()) return;
     std::string rootStr(rootDir);
+    if (!isBuiltIn) {
+        RestoreOrphanBackupDirs(rootStr);
+    }
+
     DIR* dir = opendir(rootStr.c_str());
     if (!dir) return;
 
     std::vector<std::string> subdirs;
     struct dirent* ent = nullptr;
     while ((ent = readdir(dir)) != nullptr) {
-        if (ent->d_name[0] == '.') continue;
-        subdirs.emplace_back(ent->d_name);
+        std::string name(ent->d_name);
+        if (name.empty() || name[0] == '.') continue;
+        if (name == ".staging" || EndsWithInsensitive(name, ".bak") || EndsWithInsensitive(name, ".part")) continue;
+        std::string full = rootStr + "/" + name;
+        if (!DirExists(full)) continue;
+        subdirs.push_back(std::move(name));
     }
     closedir(dir);
     std::sort(subdirs.begin(), subdirs.end());
@@ -233,7 +304,22 @@ void ScanDirectoryPacks(
         fx.spec = std::move(spec);
         fx.isBuiltIn = isBuiltIn;
         fx.dirPath = std::move(packDir);
+
+        size_t currentTotal = ComputeTotalSpriteBytes(out);
+        for (const auto& existing : out) {
+            if (existing.spec.id == fx.spec.id) {
+                currentTotal -= existing.spriteRgba4444.size() * sizeof(uint16_t);
+                break;
+            }
+        }
         TryLoadPackSprite(fx);
+        size_t fxBytes = fx.spriteRgba4444.size() * sizeof(uint16_t);
+        if (fxBytes > 0 && currentTotal + fxBytes > maxSpriteBytes) {
+            fx.spriteW = 0;
+            fx.spriteH = 0;
+            fx.spriteRgba4444.clear();
+            fx.spriteRgba4444.shrink_to_fit();
+        }
 
         bool replaced = false;
         for (auto& existing : out) {
@@ -266,7 +352,10 @@ bool LoadSpriteRgba4444(const std::string& path, int& outW, int& outH, std::vect
     return false;
 }
 
-std::vector<LoadedBackdropEffect> ScanBackdropEffects(std::string_view romfsRoot, std::string_view sdRoot) {
+std::vector<LoadedBackdropEffect> ScanBackdropEffects(
+    std::string_view romfsRoot,
+    std::string_view sdRoot,
+    size_t maxSpriteBytes) {
     std::vector<LoadedBackdropEffect> out;
 
     // Seed built-ins in canonical display order first (overridable by romfs/SD files).
@@ -277,13 +366,135 @@ std::vector<LoadedBackdropEffect> ScanBackdropEffects(std::string_view romfsRoot
         if (!romfsRoot.empty()) {
             fx.dirPath = std::string(romfsRoot) + "/" + fx.spec.id;
             TryLoadPackSprite(fx);
+            size_t fxBytes = fx.spriteRgba4444.size() * sizeof(uint16_t);
+            if (fxBytes > 0 && ComputeTotalSpriteBytes(out) + fxBytes > maxSpriteBytes) {
+                fx.spriteW = 0;
+                fx.spriteH = 0;
+                fx.spriteRgba4444.clear();
+                fx.spriteRgba4444.shrink_to_fit();
+            }
         }
         out.push_back(std::move(fx));
     }
 
-    ScanDirectoryPacks(romfsRoot, true, out);
-    ScanDirectoryPacks(sdRoot, false, out);
+    ScanDirectoryPacks(romfsRoot, true, maxSpriteBytes, out);
+    ScanDirectoryPacks(sdRoot, false, maxSpriteBytes, out);
     return out;
+}
+
+bool CommitStagedEffectBundle(
+    const std::string& effectsRoot,
+    const std::string& effectId,
+    std::string& outError) {
+
+    outError.clear();
+    if (!IsValidEffectId(effectId)) {
+        outError = "Invalid effect ID";
+        return false;
+    }
+
+    const std::string stagingDir = effectsRoot + "/.staging/" + effectId;
+    const std::string liveDir = effectsRoot + "/" + effectId;
+    const std::string bakDir = effectsRoot + "/" + effectId + ".bak";
+    const std::string stagedJsonPath = stagingDir + "/effect.json";
+
+    if (!DirExists(stagingDir)) {
+        outError = "Staged effect directory missing";
+        return false;
+    }
+
+    std::string rawJson = ReadSmallFile(stagedJsonPath, kMaxEffectJsonBytes + 1);
+    if (rawJson.empty() || rawJson.size() > kMaxEffectJsonBytes) {
+        outError = "Staged effect.json missing or oversized";
+        return false;
+    }
+
+    aura::BackdropEffectSpec spec;
+    std::string parseErr;
+    if (!aura::ParseBackdropEffectJson(rawJson, effectId, spec, &parseErr)) {
+        outError = parseErr.empty() ? "Invalid effect.json" : parseErr;
+        return false;
+    }
+    if (spec.id != effectId) {
+        outError = "effect.json id mismatches bundle ID";
+        return false;
+    }
+
+    // Validate all referenced sprites (copying unmodified sprites from liveDir when absent in staging).
+    for (const auto& layer : spec.layers) {
+        if (layer.kind != aura::FxLayerKind::Particles || layer.shape != aura::FxParticleShape::Sprite) {
+            continue;
+        }
+        if (layer.spriteFile.empty() || layer.spriteFile.find("__") != std::string::npos) {
+            outError = "Effect sprite layer missing valid sprite filename";
+            return false;
+        }
+        const std::string stagedSprite = stagingDir + "/" + layer.spriteFile;
+        if (!aura_fs_file_exists(stagedSprite.c_str())) {
+            const std::string liveSprite = liveDir + "/" + layer.spriteFile;
+            if (!aura_fs_file_exists(liveSprite.c_str())) {
+                outError = "Missing referenced sprite: " + layer.spriteFile;
+                return false;
+            }
+            if (!aura_atomic_copy_file(liveSprite.c_str(), stagedSprite.c_str())) {
+                outError = "Failed copying existing sprite into staging";
+                return false;
+            }
+        }
+        int sw = 0, sh = 0;
+        std::vector<uint16_t> spPx;
+        if (!LoadSpriteRgba4444(stagedSprite, sw, sh, spPx) ||
+            sw <= 0 || sh <= 0 ||
+            sw > aura::BackdropEffectSpec::kMaxSpriteDim ||
+            sh > aura::BackdropEffectSpec::kMaxSpriteDim) {
+            outError = "Sprite failed validation or exceeds 64x64";
+            return false;
+        }
+    }
+
+    const bool hadLive = DirExists(liveDir);
+    if (DirExists(bakDir)) {
+        if (hadLive) {
+            RemoveDirRecursiveFx(bakDir);
+        } else {
+            // Live was missing while .bak existed; preserve .bak until commit succeeds or restore?
+            // We'll overwrite .bak only after ensuring we know what to roll back to.
+        }
+    }
+
+    if (hadLive) {
+        if (std::rename(liveDir.c_str(), bakDir.c_str()) != 0) {
+            outError = "Failed backing up existing effect directory";
+            return false;
+        }
+    }
+
+    if (std::rename(stagingDir.c_str(), liveDir.c_str()) != 0) {
+        if (hadLive && DirExists(bakDir) && !DirExists(liveDir)) {
+            std::rename(bakDir.c_str(), liveDir.c_str());
+        }
+        outError = "Failed committing staged effect directory";
+        return false;
+    }
+
+    // Re-open and validate live effect.json before retiring .bak.
+    const std::string liveJson = ReadSmallFile(liveDir + "/effect.json", kMaxEffectJsonBytes + 1);
+    aura::BackdropEffectSpec verifySpec;
+    if (liveJson.empty() || liveJson.size() > kMaxEffectJsonBytes ||
+        !aura::ParseBackdropEffectJson(liveJson, effectId, verifySpec) ||
+        verifySpec.id != effectId) {
+        RemoveDirRecursiveFx(liveDir);
+        if (hadLive && DirExists(bakDir)) {
+            std::rename(bakDir.c_str(), liveDir.c_str());
+        }
+        outError = "Post-commit effect.json verification failed (rolled back)";
+        return false;
+    }
+
+    if (DirExists(bakDir)) {
+        RemoveDirRecursiveFx(bakDir);
+    }
+    return true;
 }
 
 }  // namespace aura3ds

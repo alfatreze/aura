@@ -1,7 +1,10 @@
 #include "aura3ds/net_receiver.hpp"
+#include "aura3ds/backdrop_fx_loader.hpp"
+#include "aura/aura_atomic_fs.h"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <sys/stat.h>
@@ -20,20 +23,40 @@
 namespace aura3ds {
 namespace {
 
+uint64_t MonotonicNowMs() {
 #ifdef __3DS__
-void EnsurePushParentDirs(PushKind kind, const std::string& destPath) {
-    mkdir("sdmc:/cias", 0777);
-    mkdir("sdmc:/roms", 0777);
-    mkdir("sdmc:/roms/nds", 0777);
-    mkdir("sdmc:/_aura", 0777);
-    mkdir("sdmc:/_aura/themes", 0777);
-    mkdir("sdmc:/_aura/effects", 0777);
-    mkdir("sdmc:/_aura/covers", 0777);
-    mkdir("sdmc:/_aura/covers/nds", 0777);
+    const u64 ticks = svcGetSystemTick();
+    return static_cast<uint64_t>(
+        (ticks / SYSCLOCK_ARM11) * 1000ULL +
+        ((ticks % SYSCLOCK_ARM11) * 1000ULL) / SYSCLOCK_ARM11);
+#else
+    using namespace std::chrono;
+    return static_cast<uint64_t>(
+        duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+#endif
+}
+
+#ifdef __3DS__
+void EnsureDirSingle(const std::string& p) {
+    mkdir(p.c_str(), 0777);
+}
+
+void EnsurePushParentDirs(PushKind kind, const std::string& destPath, const std::string& effectsRoot) {
+    EnsureDirSingle("sdmc:/cias");
+    EnsureDirSingle("sdmc:/roms");
+    EnsureDirSingle("sdmc:/roms/nds");
+    EnsureDirSingle("sdmc:/_aura");
+    EnsureDirSingle("sdmc:/_aura/themes");
+    EnsureDirSingle(effectsRoot);
+    EnsureDirSingle("sdmc:/_aura/covers");
+    EnsureDirSingle("sdmc:/_aura/covers/nds");
+    if (kind == PushKind::EffectJson || kind == PushKind::EffectSprite) {
+        EnsureDirSingle(effectsRoot + "/.staging");
+    }
     if (kind == PushKind::ThemeJson || kind == PushKind::EffectJson || kind == PushKind::EffectSprite) {
         size_t slash = destPath.find_last_of('/');
         if (slash != std::string::npos) {
-            mkdir(destPath.substr(0, slash).c_str(), 0777);
+            EnsureDirSingle(destPath.substr(0, slash));
         }
     }
 }
@@ -76,6 +99,8 @@ void AuraLensPushServer::CloseClient(const char* replyLine) {
     _hdrRead = 0;
     _nameRead = 0;
     _bytesWritten = 0;
+    _clientConnectedMs = 0;
+    _lastProgressMs = 0;
     _pending = PendingIncomingPush{};
     _activeDestPath.clear();
     _partPath.clear();
@@ -90,7 +115,12 @@ bool AuraLensPushServer::Start(uint16_t port, std::string pairingCode, std::stri
     _pairingCode = std::move(pairingCode);
     _modelLabel = modelLabel.empty() ? "Nintendo 3DS" : std::move(modelLabel);
     _recvBufBytes = std::max<uint32_t>(recvBufBytes, 64 * 1024);
+    _effectsRoot = "sdmc:/_aura/effects";
     _nonceGuard.Reset();
+    _authFailures = 0;
+    _sessionExpired = false;
+    _lockedOut = false;
+    _sessionStartMs = MonotonicNowMs();
 
     int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
     if (fd < 0) return false;
@@ -143,6 +173,10 @@ bool AuraLensPushServer::Start(uint16_t port, std::string pairingCode, std::stri
 #else
     (void)port; (void)modelLabel; (void)recvBufBytes;
     _pairingCode = std::move(pairingCode);
+    _sessionStartMs = MonotonicNowMs();
+    _authFailures = 0;
+    _sessionExpired = false;
+    _lockedOut = false;
     return false;
 #endif
 }
@@ -175,10 +209,192 @@ void AuraLensPushServer::PollUdpDiscovery() {
 #endif
 }
 
+void AuraLensPushServer::BeginHostTestSession(std::string pairingCode, std::string effectsRoot, uint64_t nowMs) {
+    _pairingCode = std::move(pairingCode);
+    _effectsRoot = effectsRoot.empty() ? "sdmc:/_aura/effects" : std::move(effectsRoot);
+    _nonceGuard.Reset();
+    _authFailures = 0;
+    _sessionExpired = false;
+    _lockedOut = false;
+    _sessionStartMs = nowMs;
+    _stage = RxStage::Idle;
+    _clientConnectedMs = 0;
+    _lastProgressMs = 0;
+}
+
+void AuraLensPushServer::RecordClientConnectedForTests(uint64_t nowMs, bool readingPayload) {
+    _clientConnectedMs = nowMs;
+    _lastProgressMs = nowMs;
+    _stage = readingPayload ? RxStage::ReadingPayload : RxStage::ReadingHeader;
+}
+
+void AuraLensPushServer::RecordPayloadProgressForTests(uint64_t nowMs) {
+    _lastProgressMs = nowMs;
+}
+
+bool AuraLensPushServer::CheckSessionAndDeadlines(uint64_t nowMs, std::string* outCloseReply) {
+    if (outCloseReply) outCloseReply->clear();
+    if (_lockedOut) {
+        if (outCloseReply) *outCloseReply = "ERR:Session locked out\n";
+        return false;
+    }
+    if (_sessionStartMs != 0 && nowMs >= _sessionStartMs &&
+        (nowMs - _sessionStartMs) >= kSessionTtlMs &&
+        _stage != RxStage::ReadingPayload) {
+        _sessionExpired = true;
+        if (outCloseReply) *outCloseReply = "ERR:Session expired\n";
+        return false;
+    }
+    if ((_stage == RxStage::ReadingHeader || _stage == RxStage::ReadingName) &&
+        _clientConnectedMs != 0 && nowMs >= _clientConnectedMs &&
+        (nowMs - _clientConnectedMs) > kHeaderDeadlineMs) {
+        if (outCloseReply) *outCloseReply = "ERR:Header timeout\n";
+        return false;
+    }
+    if (_stage == RxStage::ReadingPayload &&
+        _lastProgressMs != 0 && nowMs >= _lastProgressMs &&
+        (nowMs - _lastProgressMs) > kPayloadStallDeadlineMs) {
+        if (outCloseReply) *outCloseReply = "ERR:Payload stall timeout\n";
+        return false;
+    }
+    return true;
+}
+
+bool AuraLensPushServer::ProcessReceivedHeaderAndName(
+    const uint8_t rawHdr[kPushV2HeaderSize],
+    std::string_view rawName,
+    uint64_t sdFreeBytes,
+    std::string& outErrReply) {
+
+    outErrReply.clear();
+    if (_lockedOut) {
+        outErrReply = "ERR:Push locked after 5 failed attempts\n";
+        return false;
+    }
+    PushV2Header hdr{};
+    if (!DecodePushV2Header(rawHdr, hdr)) {
+        outErrReply = "ERR:Push v2 header invalid or unsupported version\n";
+        return false;
+    }
+    std::string safeName;
+    if (!SanitizePushFilename(rawName, safeName)) {
+        outErrReply = "ERR:Invalid filename\n";
+        return false;
+    }
+    if (!VerifyPushV2Hmac(rawHdr, safeName, _pairingCode)) {
+        ++_authFailures;
+        if (_authFailures >= kMaxAuthFailures) {
+            _lockedOut = true;
+            outErrReply = "ERR:Push locked after 5 failed attempts\n";
+        } else {
+            outErrReply = "ERR:Invalid pairing code HMAC\n";
+        }
+        return false;
+    }
+    if (!_nonceGuard.CheckAndRecord(hdr.nonce)) {
+        outErrReply = "ERR:Replayed nonce\n";
+        return false;
+    }
+
+    std::string destPath;
+    std::string effectId;
+    bool replacesExisting = false;
+
+    if (hdr.kind == PushKind::EffectJson || hdr.kind == PushKind::EffectSprite) {
+        std::string targetFile;
+        if (!ParseEffectWireFilename(hdr.kind, safeName, effectId, targetFile)) {
+            outErrReply = "ERR:Invalid effect wire filename\n";
+            return false;
+        }
+        destPath = _effectsRoot + "/.staging/" + effectId + "/" + targetFile;
+        const std::string liveDir = _effectsRoot + "/" + effectId;
+        struct stat liveSt{};
+        if (stat(liveDir.c_str(), &liveSt) == 0 && S_ISDIR(liveSt.st_mode)) {
+            replacesExisting = true;
+        }
+    } else {
+        destPath = ResolvePushDestination(hdr.kind, safeName);
+        if (destPath.empty()) {
+            outErrReply = "ERR:Invalid destination path\n";
+            return false;
+        }
+        struct stat existing{};
+        if (stat(destPath.c_str(), &existing) == 0) {
+            outErrReply = "ERR:File already exists\n";
+            return false;
+        }
+    }
+
+    static constexpr uint64_t kHeadroom = 16ULL * 1024ULL * 1024ULL;
+    if (sdFreeBytes > 0 && sdFreeBytes < hdr.payloadSize + kHeadroom) {
+        outErrReply = "ERR:Insufficient SD free space\n";
+        return false;
+    }
+
+    _header = hdr;
+    _pending = PendingIncomingPush{};
+    _pending.kind = hdr.kind;
+    _pending.filename = safeName;
+    _pending.destPath = destPath;
+    _pending.effectId = effectId;
+    _pending.titleId = hdr.titleId;
+    _pending.payloadSize = hdr.payloadSize;
+    _pending.expectedSha256 = hdr.payloadSha256;
+    _pending.replacesExisting = replacesExisting;
+    _stage = RxStage::AwaitingApproval;
+    return true;
+}
+
+bool AuraLensPushServer::FinalizeClosedPartPayload(
+    const std::string& partPath,
+    const std::string& destPath,
+    PushKind kind,
+    const std::string& effectId,
+    const std::array<uint8_t, 8>& nonce,
+    const std::array<uint8_t, 32>& expectedSha,
+    uint64_t expectedSize,
+    std::string& outAckOrErrLine,
+    std::string& outShaHex,
+    std::string& outError) {
+
+    outAckOrErrLine.clear();
+    outShaHex.clear();
+    outError.clear();
+
+    std::array<uint8_t, 32> diskSha{};
+    uint64_t diskBytes = 0;
+    if (!ComputeFileSha256(partPath, diskSha, diskBytes) ||
+        diskBytes != expectedSize ||
+        !ConstantTimeEquals(diskSha.data(), expectedSha.data(), 32)) {
+        std::remove(partPath.c_str());
+        outError = "Closed-file SHA-256 verification failed";
+        outAckOrErrLine = "ERR:SHA256 mismatch\n";
+        return false;
+    }
+
+    const bool allowReplace = (kind == PushKind::EffectJson || kind == PushKind::EffectSprite);
+    if (!SafeCommitPartFile(partPath, destPath, outError, allowReplace)) {
+        std::remove(partPath.c_str());
+        outAckOrErrLine = "ERR:Failed finalizing file\n";
+        return false;
+    }
+
+    if (kind == PushKind::EffectJson) {
+        if (!CommitStagedEffectBundle(_effectsRoot, effectId, outError)) {
+            outAckOrErrLine = "ERR:Effect bundle validation failed\n";
+            return false;
+        }
+    }
+
+    outShaHex = Sha256ToHex(diskSha);
+    outAckOrErrLine = FormatAuthenticatedPushAck(nonce, diskSha, _pairingCode);
+    return true;
+}
+
 bool AuraLensPushServer::ApprovePendingPush() {
 #ifdef __3DS__
     if (_stage != RxStage::AwaitingApproval || _clientFd < 0) return false;
-    EnsurePushParentDirs(_pending.kind, _pending.destPath);
+    EnsurePushParentDirs(_pending.kind, _pending.destPath, _effectsRoot);
     _partPath = _pending.destPath + ".part";
     _activeDestPath = _pending.destPath;
 
@@ -204,6 +420,7 @@ bool AuraLensPushServer::ApprovePendingPush() {
 
     _sha256.Init();
     _bytesWritten = 0;
+    _lastProgressMs = MonotonicNowMs();
     _stage = RxStage::ReadingPayload;
     return true;
 #else
@@ -221,6 +438,18 @@ bool AuraLensPushServer::PollIncomingPush(ReceivedPush& outPush, InstallProgress
 #ifdef __3DS__
     if (_listenFd < 0) return false;
 
+    const uint64_t nowMs = MonotonicNowMs();
+    std::string deadlineReply;
+    if (!CheckSessionAndDeadlines(nowMs, &deadlineReply)) {
+        if (_sessionExpired || _lockedOut) {
+            CloseClient(deadlineReply.empty() ? nullptr : deadlineReply.c_str());
+            Stop();
+            return false;
+        }
+        CloseClient(deadlineReply.empty() ? nullptr : deadlineReply.c_str());
+        return false;
+    }
+
     PollUdpDiscovery();
 
     if (_clientFd < 0) {
@@ -236,6 +465,8 @@ bool AuraLensPushServer::PollIncomingPush(ReceivedPush& outPush, InstallProgress
             _hdrRead = 0;
             _nameRead = 0;
             _bytesWritten = 0;
+            _clientConnectedMs = nowMs;
+            _lastProgressMs = nowMs;
             outProgress = InstallProgress{};
             outProgress.active = true;
             outProgress.title = "Aura Lens Push v2";
@@ -268,48 +499,21 @@ bool AuraLensPushServer::PollIncomingPush(ReceivedPush& outPush, InstallProgress
             _nameRead += static_cast<size_t>(n);
             if (_nameRead == _header.nameLen) {
                 _nameBuf[_header.nameLen] = '\0';
-                std::string safeName;
-                if (!SanitizePushFilename(_nameBuf, safeName)) {
-                    CloseClient("ERR:Invalid filename\n");
+                std::string errReply;
+                if (!ProcessReceivedHeaderAndName(_hdrBuf, std::string_view(_nameBuf, _header.nameLen), QuerySdFreeBytes(), errReply)) {
+                    CloseClient(errReply.c_str());
+                    if (_lockedOut) {
+                        Stop();
+                    }
                     return false;
                 }
-                if (!VerifyPushV2Hmac(_hdrBuf, safeName, _pairingCode)) {
-                    CloseClient("ERR:Invalid pairing code HMAC\n");
-                    return false;
-                }
-                if (!_nonceGuard.CheckAndRecord(_header.nonce)) {
-                    CloseClient("ERR:Replayed nonce\n");
-                    return false;
-                }
-
-                std::string destPath = ResolvePushDestination(_header.kind, safeName);
-                const bool allowReplace = (_header.kind == PushKind::EffectJson || _header.kind == PushKind::EffectSprite);
-                struct stat existing{};
-                if (!allowReplace && stat(destPath.c_str(), &existing) == 0) {
-                    CloseClient("ERR:File already exists\n");
-                    return false;
-                }
-
-                uint64_t sdFree = QuerySdFreeBytes();
-                static constexpr uint64_t kHeadroom = 16ULL * 1024ULL * 1024ULL;
-                if (sdFree > 0 && sdFree < _header.payloadSize + kHeadroom) {
-                    CloseClient("ERR:Insufficient SD free space\n");
-                    return false;
-                }
-
-                _pending = PendingIncomingPush{};
-                _pending.kind = _header.kind;
-                _pending.filename = safeName;
-                _pending.destPath = destPath;
-                _pending.titleId = _header.titleId;
-                _pending.payloadSize = _header.payloadSize;
-                _pending.expectedSha256 = _header.payloadSha256;
-                _stage = RxStage::AwaitingApproval;
 
                 outProgress.active = true;
-                outProgress.title = safeName;
+                outProgress.title = _pending.filename;
                 outProgress.bytesTotal = _header.payloadSize;
-                outProgress.statusLine = "Tap Accept on 3DS to receive...";
+                outProgress.statusLine = _pending.replacesExisting
+                    ? "Replaces existing FX — tap Accept"
+                    : "Tap Accept on 3DS to receive...";
             }
         } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
             CloseClient(nullptr);
@@ -326,6 +530,7 @@ bool AuraLensPushServer::PollIncomingPush(ReceivedPush& outPush, InstallProgress
         size_t toRead = static_cast<size_t>(std::min<uint64_t>(sizeof(buf), _header.payloadSize - _bytesWritten));
         ssize_t n = recv(_clientFd, buf, toRead, 0);
         if (n > 0) {
+            _lastProgressMs = nowMs;
             size_t want = static_cast<size_t>(n);
             size_t wrote = std::fwrite(buf, 1, want, static_cast<FILE*>(_outFile));
             if (wrote != want) {
@@ -345,8 +550,18 @@ bool AuraLensPushServer::PollIncomingPush(ReceivedPush& outPush, InstallProgress
             outProgress.statusLine = "Receiving Push v2...";
 
             if (_bytesWritten == _header.payloadSize) {
-                std::fclose(static_cast<FILE*>(_outFile));
+                FILE* outFp = static_cast<FILE*>(_outFile);
                 _outFile = nullptr;
+                bool syncOk = aura_fs_sync_file(outFp);
+                bool closeOk = (std::fclose(outFp) == 0);
+                if (!syncOk || !closeOk) {
+                    CloseClient("ERR:SD sync/close error\n");
+                    outProgress.active = false;
+                    outProgress.failed = true;
+                    outProgress.statusLine = "SD sync/close error";
+                    return false;
+                }
+                aura_fs_sync_parent_dir(_partPath.c_str());
 
                 auto computed = _sha256.Final();
                 if (!ConstantTimeEquals(computed.data(), _header.payloadSha256.data(), 32)) {
@@ -357,24 +572,37 @@ bool AuraLensPushServer::PollIncomingPush(ReceivedPush& outPush, InstallProgress
                     return false;
                 }
 
-                std::string commitErr;
-                const bool allowReplace = (_header.kind == PushKind::EffectJson || _header.kind == PushKind::EffectSprite);
-                if (!SafeCommitPartFile(_partPath, _activeDestPath, commitErr, allowReplace)) {
-                    CloseClient("ERR:Failed finalizing file\n");
+                std::string ackOrErr;
+                std::string shaHex;
+                std::string finErr;
+                if (!FinalizeClosedPartPayload(
+                        _partPath,
+                        _activeDestPath,
+                        _pending.kind,
+                        _pending.effectId,
+                        _header.nonce,
+                        _header.payloadSha256,
+                        _header.payloadSize,
+                        ackOrErr,
+                        shaHex,
+                        finErr)) {
+                    CloseClient(ackOrErr.c_str());
                     outProgress.active = false;
                     outProgress.failed = true;
-                    outProgress.statusLine = commitErr;
+                    outProgress.statusLine = finErr.empty() ? "Finalize failed" : finErr;
                     return false;
                 }
 
                 _partPath.clear();
                 outPush.kind = _header.kind;
                 outPush.filename = _pending.filename;
-                outPush.savedPath = _activeDestPath;
+                outPush.savedPath = (_pending.kind == PushKind::EffectJson)
+                    ? (_effectsRoot + "/" + _pending.effectId + "/effect.json")
+                    : _activeDestPath;
                 outPush.titleId = _header.titleId;
                 outPush.bytesWritten = _bytesWritten;
-                outPush.sha256Hex = Sha256ToHex(computed);
-                CloseClient("OK\n");
+                outPush.sha256Hex = shaHex;
+                CloseClient(ackOrErr.c_str());
                 return true;
             }
         } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
@@ -392,15 +620,21 @@ bool DownloadUrlToCia(
     const QrInstallRequest& req,
     const std::string& destPath,
     const InstallProgressCallback& cb,
-    std::string& outError) {
+    std::string& outError,
+    std::string* outEffectiveOrigin) {
+
+    if (outEffectiveOrigin) outEffectiveOrigin->clear();
 
     std::array<uint8_t, 32> expectedSha{};
     if (!ParseHexSha256(req.expectedSha256Hex, expectedSha)) {
         outError = "Missing or invalid SHA-256 pin";
         return false;
     }
-    if (req.url.rfind("https://", 0) != 0) {
-        outError = "Only HTTPS URLs are permitted";
+
+    ParsedHttpsUrl parsedInitial;
+    std::string urlErr;
+    if (!ParseHttpsUrlStrict(req.url, parsedInitial, urlErr)) {
+        outError = urlErr.empty() ? "Only strict HTTPS URLs are permitted" : urlErr;
         return false;
     }
 
@@ -414,7 +648,7 @@ bool DownloadUrlToCia(
     }
 
     uint64_t sdFree = QuerySdFreeBytes();
-    if (sdFree > 0 && sdFree < 32ULL * 1024ULL * 1024ULL) {
+    if (sdFree == 0 || sdFree < 32ULL * 1024ULL * 1024ULL) {
         outError = "Insufficient SD free space for download";
         return false;
     }
@@ -462,10 +696,20 @@ bool DownloadUrlToCia(
         return wrote;
     };
 
-    curl_easy_setopt(curl, CURLOPT_URL, req.url.c_str());
+    curl_easy_setopt(curl, CURLOPT_URL, parsedInitial.normalizedUrl.c_str());
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+#if defined(LIBCURL_VERSION_NUM) && LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+#else
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
+#endif
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 300L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 30L);
     curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(kPushMaxPayloadBytes));
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
@@ -486,16 +730,33 @@ bool DownloadUrlToCia(
     CURLcode res = curl_easy_perform(curl);
     long httpCode = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
-    std::fclose(f);
+    char* effUrlRaw = nullptr;
+    curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &effUrlRaw);
+    std::string effUrlStr = effUrlRaw ? std::string(effUrlRaw) : parsedInitial.normalizedUrl;
+
+    bool syncOk = aura_fs_sync_file(f);
+    bool closeOk = (std::fclose(f) == 0);
     curl_easy_cleanup(curl);
 
-    if (ctx.limitExceeded || ctx.writeError || res != CURLE_OK || (httpCode >= 400 && httpCode != 0) || ctx.totalBytes == 0) {
+    if (ctx.limitExceeded || ctx.writeError || !syncOk || !closeOk ||
+        res != CURLE_OK || (httpCode >= 400 && httpCode != 0) || ctx.totalBytes == 0) {
         std::remove(partPath.c_str());
         if (ctx.limitExceeded) outError = "Payload exceeds 4 GiB limit";
-        else if (ctx.writeError) outError = "SD write failure during download";
+        else if (ctx.writeError || !syncOk || !closeOk) outError = "SD write/sync failure during download";
         else if (res != CURLE_OK) outError = curl_easy_strerror(res);
         else outError = "HTTP " + std::to_string(httpCode);
         return false;
+    }
+
+    ParsedHttpsUrl effParsed;
+    std::string effErr;
+    if (!ParseHttpsUrlStrict(effUrlStr, effParsed, effErr)) {
+        std::remove(partPath.c_str());
+        outError = "Redirected URL failed HTTPS validation";
+        return false;
+    }
+    if (outEffectiveOrigin) {
+        *outEffectiveOrigin = effParsed.origin;
     }
 
     auto actualSha = ctx.sha.Final();
@@ -505,7 +766,18 @@ bool DownloadUrlToCia(
         return false;
     }
 
-    if (!SafeCommitPartFile(partPath, destPath, outError)) {
+    std::array<uint8_t, 32> diskSha{};
+    uint64_t diskBytes = 0;
+    if (!ComputeFileSha256(partPath, diskSha, diskBytes) ||
+        diskBytes != ctx.totalBytes ||
+        !ConstantTimeEquals(diskSha.data(), expectedSha.data(), 32)) {
+        std::remove(partPath.c_str());
+        outError = "Downloaded .part failed closed-file SHA-256 verification";
+        return false;
+    }
+    aura_fs_sync_parent_dir(partPath.c_str());
+
+    if (!SafeCommitPartFile(partPath, destPath, outError, false)) {
         std::remove(partPath.c_str());
         return false;
     }

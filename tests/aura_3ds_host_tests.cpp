@@ -3,6 +3,7 @@
 #include "aura/aura_resolve_save.h"
 #include "aura/nds_bootstrap_tx.hpp"
 #include "aura/pico_loader_header.h"
+#include "aura/profile_state_format.hpp"
 #include "aura/profiles.hpp"
 #include "aura3ds/audio_engine.hpp"
 #include "aura3ds/backdrop_fx_loader.hpp"
@@ -10,6 +11,7 @@
 #include "aura3ds/icon_cache.hpp"
 #include "aura3ds/logger.hpp"
 #include "aura3ds/memories.hpp"
+#include "aura3ds/net_receiver.hpp"
 #include "aura3ds/profile_store.hpp"
 #include "aura3ds/push_protocol.hpp"
 #include "aura3ds/qr_scanner.hpp"
@@ -2068,6 +2070,651 @@ void TestWave4SaveIdentityTransferAndBootstrapTx() {
     ++gPassed;
 }
 
+void WriteSyntheticCiaFile(
+    const std::string& path,
+    uint64_t titleId,
+    uint16_t titleVersion,
+    uint64_t contentSize,
+    bool truncateContent = false) {
+
+    const uint32_t hdrSize = 0x2020u;
+    const uint32_t certSize = 0x40u;
+    const uint32_t tikSize = 0x40u;
+    const uint32_t tmdSize = 0xB34u;
+    const uint32_t hdrAligned = 0x2040u;
+    const uint32_t certAligned = 0x40u;
+    const uint32_t tikAligned = 0x40u;
+    const uint32_t tmdAligned = 0xB40u;
+    const uint32_t tmdOffset = hdrAligned + certAligned + tikAligned;
+    const uint32_t contentOffset = tmdOffset + tmdAligned;
+    const size_t actualContent = truncateContent ? static_cast<size_t>(contentSize / 2) : static_cast<size_t>(contentSize);
+
+    std::vector<uint8_t> buf(contentOffset + actualContent, 0);
+    auto writeLe32 = [&](size_t off, uint32_t v) {
+        buf[off + 0] = static_cast<uint8_t>(v & 0xFFu);
+        buf[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        buf[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        buf[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+    };
+    auto writeLe64 = [&](size_t off, uint64_t v) {
+        for (int i = 0; i < 8; ++i) buf[off + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+    };
+    auto writeBe16 = [&](size_t off, uint16_t v) {
+        buf[off + 0] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        buf[off + 1] = static_cast<uint8_t>(v & 0xFFu);
+    };
+    auto writeBe64 = [&](size_t off, uint64_t v) {
+        for (int i = 0; i < 8; ++i) buf[off + i] = static_cast<uint8_t>((v >> ((7 - i) * 8)) & 0xFFu);
+    };
+
+    writeLe32(0x00, hdrSize);
+    writeLe32(0x08, certSize);
+    writeLe32(0x0C, tikSize);
+    writeLe32(0x10, tmdSize);
+    writeLe64(0x18, contentSize);
+
+    writeBe64(tmdOffset + 0x18C, titleId);
+    writeBe16(tmdOffset + 0x1DC, titleVersion);
+    writeBe16(tmdOffset + 0x1DE, 1);  // contentCount = 1
+    writeBe64(tmdOffset + 0xB0C, contentSize);
+
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (f) {
+        std::fwrite(buf.data(), 1, buf.size(), f);
+        std::fclose(f);
+    }
+}
+
+void TestWave5HardeningAndRemediations() {
+    using namespace aura3ds;
+    const std::string pidStr = std::to_string(static_cast<unsigned>(getpid()));
+
+    // 1. P1-11: Push v2 Authenticated ACK, CIA Metadata Inspection, SafeCommitPartFile,
+    //    Session TTL/Auth Lockout/Deadlines, Closed-File Verify & Separate CIA Confirmation
+    {
+        const std::array<uint8_t, 8> nonce{0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80};
+        const auto payloadSha = Sha256Compute("CIA_DATA", 8);
+        const std::string code = "739204";
+        const std::string ack = FormatAuthenticatedPushAck(nonce, payloadSha, code);
+        CHECK(ack.rfind("OK:", 0) == 0 && ack.back() == '\n');
+        CHECK(VerifyAuthenticatedPushAck(ack, nonce, payloadSha, code));
+        CHECK(!VerifyAuthenticatedPushAck("OK\n", nonce, payloadSha, code));
+        CHECK(!VerifyAuthenticatedPushAck(ack, nonce, payloadSha, "000000"));
+        auto badSha = payloadSha;
+        badSha[0] ^= 1u;
+        CHECK(!VerifyAuthenticatedPushAck(ack, nonce, badSha, code));
+
+        const std::string tmpDir = "/tmp/aura_test_p111_" + pidStr;
+        aura::swap_detail::RemoveDirRecursive(tmpDir);
+        aura::swap_detail::EnsureDirTree(tmpDir);
+
+        // Valid CIA metadata inspection + truncated rejection
+        const std::string goodCia = tmpDir + "/Game.cia";
+        const std::string truncCia = tmpDir + "/Trunc.cia";
+        const uint64_t actualTid = 0x00040000001BFB00ULL;
+        const uint64_t wrongDeclaredTid = 0x00040000000EC300ULL;
+        WriteSyntheticCiaFile(goodCia, actualTid, 1024, 512, false);
+        WriteSyntheticCiaFile(truncCia, actualTid, 1024, 512, true);
+
+        CiaMetadata meta{};
+        std::string metaErr;
+        CHECK(InspectCiaFileMetadata(goodCia, meta, metaErr));
+        CHECK(meta.titleId == actualTid && meta.titleVersion == 1024 && meta.contentSize == 512);
+        CHECK(!InspectCiaFileMetadata(truncCia, meta, metaErr));
+
+        // SafeCommitPartFile(allowReplace=true) preserves existing dest on failure
+        const std::string liveDest = tmpDir + "/keep.json";
+        const std::string missingPart = tmpDir + "/missing.part";
+        CHECK(aura_atomic_write_bytes(liveDest.c_str(), "KEEP_OLD", 8));
+        std::string commitErr;
+        CHECK(!SafeCommitPartFile(missingPart, liveDest, commitErr, true));
+        CHECK(aura::swap_detail::ReadTextFile(liveDest) == "KEEP_OLD");
+
+        // AuraLensPushServer TTL, Header Deadline, Payload Stall & 5-attempt Lockout
+        AuraLensPushServer srv;
+        srv.BeginHostTestSession(code, tmpDir + "/fx", 1000);
+        std::string closeReply;
+        CHECK(srv.CheckSessionAndDeadlines(300999, &closeReply));
+        CHECK(!srv.CheckSessionAndDeadlines(301000, &closeReply));
+        CHECK(srv.IsSessionExpired());
+
+        srv.BeginHostTestSession(code, tmpDir + "/fx", 1000);
+        srv.RecordClientConnectedForTests(2000, false);
+        CHECK(srv.CheckSessionAndDeadlines(17000, &closeReply));
+        CHECK(!srv.CheckSessionAndDeadlines(17001, &closeReply));
+
+        srv.BeginHostTestSession(code, tmpDir + "/fx", 1000);
+        srv.RecordClientConnectedForTests(2000, true);
+        srv.RecordPayloadProgressForTests(5000);
+        CHECK(srv.CheckSessionAndDeadlines(35000, &closeReply));
+        CHECK(!srv.CheckSessionAndDeadlines(35001, &closeReply));
+
+        // 5-attempt HMAC auth lockout
+        srv.BeginHostTestSession(code, tmpDir + "/fx", 1000);
+        PushV2Header h{};
+        h.kind = PushKind::Cia;
+        h.nameLen = 8;
+        h.payloadSize = 8;
+        h.titleId = actualTid;
+        h.nonce = nonce;
+        h.payloadSha256 = payloadSha;
+        uint8_t badWire[kPushV2HeaderSize]{};
+        CHECK(EncodePushV2Header(h, "Game.cia", "000000", badWire));  // wrong pairing code
+        std::string errReply;
+        for (int attempt = 1; attempt <= 4; ++attempt) {
+            CHECK(!srv.ProcessReceivedHeaderAndName(badWire, "Game.cia", 64ULL * 1024 * 1024, errReply));
+            CHECK(!srv.IsLockedOut());
+            CHECK(srv.AuthFailures() == static_cast<uint32_t>(attempt));
+        }
+        CHECK(!srv.ProcessReceivedHeaderAndName(badWire, "Game.cia", 64ULL * 1024 * 1024, errReply));
+        CHECK(srv.IsLockedOut());
+        uint8_t goodWire[kPushV2HeaderSize]{};
+        CHECK(EncodePushV2Header(h, "Game.cia", code, goodWire));
+        CHECK(!srv.ProcessReceivedHeaderAndName(goodWire, "Game.cia", 64ULL * 1024 * 1024, errReply));
+
+        // Closed-file SHA verification & authenticated ACK
+        srv.BeginHostTestSession(code, tmpDir + "/fx", 1000);
+        const std::string rxPart = tmpDir + "/rx.cia.part";
+        const std::string rxDest = tmpDir + "/rx.cia";
+        CHECK(aura_atomic_write_bytes(rxPart.c_str(), "CIA_DATA", 8));
+        std::string ackOut, shaOut, finErr;
+        CHECK(srv.ProcessReceivedHeaderAndName(goodWire, "Game.cia", 64ULL * 1024 * 1024, errReply));
+        CHECK(srv.FinalizeClosedPartPayload(
+            rxPart, rxDest, PushKind::Cia, "", nonce, payloadSha, 8, ackOut, shaOut, finErr));
+        CHECK(VerifyAuthenticatedPushAck(ackOut, nonce, payloadSha, code));
+        CHECK(aura_fs_file_exists(rxDest.c_str()));
+
+        // Tampered closed .part file rejected
+        const std::string badPart = tmpDir + "/bad.cia.part";
+        const std::string badDest = tmpDir + "/bad.cia";
+        CHECK(aura_atomic_write_bytes(badPart.c_str(), "TAMPERED", 8));
+        CHECK(!srv.FinalizeClosedPartPayload(
+            badPart, badDest, PushKind::Cia, "", nonce, payloadSha, 8, ackOut, shaOut, finErr));
+        CHECK(!aura_fs_file_exists(badDest.c_str()));
+
+        // Separate receipt from install + TID mismatch detection + Approve/Decline
+        AuraController ctrl;
+        ctrl.InitDefaultDemoLibrary();
+        std::string stageErr;
+        CHECK(!ctrl.StageReceivedCiaForConfirmation(
+            truncCia, "Trunc.cia", "Push v2", "", actualTid, shaOut, true, stageErr));
+        CHECK(!ctrl.State().pendingCiaConfirm.has_value());
+        CHECK(ctrl.State().pendingCiaInstallPath.empty());
+
+        CHECK(ctrl.StageReceivedCiaForConfirmation(
+            goodCia, "Game.cia", "Push v2", "", wrongDeclaredTid, shaOut, true, stageErr));
+        CHECK(ctrl.State().pendingCiaConfirm.has_value());
+        CHECK(ctrl.State().pendingCiaConfirm->titleIdMismatch);
+        CHECK(ctrl.State().pendingCiaConfirm->actualTitleId == actualTid);
+        CHECK(ctrl.State().pendingCiaConfirm->titleVersion == 1024);
+        CHECK(ctrl.State().pendingCiaInstallPath.empty());  // NEVER auto-queued on receipt!
+        CHECK(ctrl.State().HasBlockingModal());
+        CHECK(!ctrl.RequestLaunchSelected());
+
+        ctrl.DeclinePendingCiaInstall();
+        CHECK(!ctrl.State().pendingCiaConfirm.has_value());
+        CHECK(ctrl.State().pendingCiaInstallPath.empty());
+
+        CHECK(ctrl.StageReceivedCiaForConfirmation(
+            goodCia, "Game.cia", "QR Redirect", "https://mirror.example.net", actualTid, shaOut, true, stageErr));
+        CHECK(ctrl.State().pendingCiaConfirm.has_value());
+        CHECK(!ctrl.State().pendingCiaConfirm->titleIdMismatch);
+        CHECK(ctrl.State().pendingCiaConfirm->effectiveOrigin == "https://mirror.example.net");
+        CHECK(ctrl.ApprovePendingCiaInstall());
+        CHECK(!ctrl.State().pendingCiaConfirm.has_value());
+        CHECK(ctrl.State().pendingCiaInstallPath == goodCia);
+        CHECK(ctrl.State().deleteCiaAfterInstall);
+
+        aura::swap_detail::RemoveDirRecursive(tmpDir);
+    }
+
+    // 2. P1-12: Atomic Staged Effect Bundle Replacement & Loader Recovery
+    {
+        CHECK(IsValidEffectId("neon-petals"));
+        CHECK(IsValidEffectId("fx_01"));
+        CHECK(!IsValidEffectId(""));
+        CHECK(!IsValidEffectId("Neon"));
+        CHECK(!IsValidEffectId("bad__id"));
+        CHECK(!IsValidEffectId(".staging"));
+
+        std::string eid, sf;
+        CHECK(ParseEffectWireFilename(PushKind::EffectJson, "neon-petals.json", eid, sf) &&
+              eid == "neon-petals" && sf == "effect.json");
+        CHECK(ParseEffectWireFilename(PushKind::EffectSprite, "neon-petals__petal.png", eid, sf) &&
+              eid == "neon-petals" && sf == "petal.png");
+        CHECK(!ParseEffectWireFilename(PushKind::EffectJson, "bad__id.json", eid, sf));
+        CHECK(!ParseEffectWireFilename(PushKind::EffectSprite, "neon-petals__bad__petal.png", eid, sf));
+        CHECK(!ParseEffectWireFilename(PushKind::EffectSprite, "neon-petals__bad.txt", eid, sf));
+        CHECK(ResolvePushDestination(PushKind::EffectJson, "bad__id.json").empty());
+
+        const std::string fxRoot = "/tmp/aura_test_p112_" + pidStr;
+        aura::swap_detail::RemoveDirRecursive(fxRoot);
+        aura::swap_detail::EnsureDirTree(fxRoot + "/neon-petals");
+        aura::swap_detail::EnsureDirTree(fxRoot + "/.staging/neon-petals");
+
+        auto writeBmp = [](const std::string& p, int w, int h) {
+            size_t rowBytes = (static_cast<size_t>(w) * 3u + 3u) & ~3u;
+            std::vector<uint8_t> bmp(54 + rowBytes * static_cast<size_t>(h), 0);
+            bmp[0] = 'B'; bmp[1] = 'M';
+            bmp[10] = 54; bmp[14] = 40;
+            bmp[18] = static_cast<uint8_t>(w & 0xFF);
+            bmp[22] = static_cast<uint8_t>(h & 0xFF);
+            bmp[26] = 1; bmp[28] = 24;
+            aura_atomic_write_bytes(p.c_str(), bmp.data(), bmp.size());
+        };
+        const std::string liveJson = R"({
+          "schemaVersion": 1,
+          "id": "neon-petals",
+          "name": "Live Petals v1",
+          "targets": ["n3ds", "o3ds"],
+          "layers": [
+            { "kind": "particles", "shape": "sprite", "sprite": "petal.bmp", "tiers": { "n3ds": { "count": 8 } } }
+          ]
+        })";
+        CHECK(aura_atomic_write_bytes((fxRoot + "/neon-petals/effect.json").c_str(), liveJson.data(), liveJson.size()));
+        writeBmp(fxRoot + "/neon-petals/petal.bmp", 4, 4);
+
+        // Bad staged JSON must fail and keep Live Petals v1 untouched
+        const std::string badJson = "{broken";
+        CHECK(aura_atomic_write_bytes((fxRoot + "/.staging/neon-petals/effect.json").c_str(), badJson.data(), badJson.size()));
+        std::string bundleErr;
+        CHECK(!CommitStagedEffectBundle(fxRoot, "neon-petals", bundleErr));
+        CHECK(aura::swap_detail::ReadTextFile(fxRoot + "/neon-petals/effect.json").find("Live Petals v1") != std::string::npos);
+
+        // Valid staged JSON referencing live sprite copies unmodified sprite into staging and swaps atomically
+        const std::string v2Json = R"({
+          "schemaVersion": 1,
+          "id": "neon-petals",
+          "name": "Live Petals v2",
+          "targets": ["n3ds", "o3ds"],
+          "layers": [
+            { "kind": "particles", "shape": "sprite", "sprite": "petal.bmp", "tiers": { "n3ds": { "count": 12 } } }
+          ]
+        })";
+        CHECK(aura_atomic_write_bytes((fxRoot + "/.staging/neon-petals/effect.json").c_str(), v2Json.data(), v2Json.size()));
+        CHECK(CommitStagedEffectBundle(fxRoot, "neon-petals", bundleErr));
+        CHECK(aura::swap_detail::ReadTextFile(fxRoot + "/neon-petals/effect.json").find("Live Petals v2") != std::string::npos);
+        CHECK(!aura::swap_detail::DirExists(fxRoot + "/neon-petals.bak"));
+
+        // .staging and *.bak are skipped, and missing <id> with existing <id>.bak is restored on scan
+        aura::swap_detail::EnsureDirTree(fxRoot + "/.staging/ghost");
+        CHECK(aura_atomic_write_bytes((fxRoot + "/.staging/ghost/effect.json").c_str(), v2Json.data(), v2Json.size()));
+        CHECK(std::rename((fxRoot + "/neon-petals").c_str(), (fxRoot + "/neon-petals.bak").c_str()) == 0);
+        auto scannedFx = ScanBackdropEffects("", fxRoot);
+        bool foundRestored = false;
+        bool foundGhost = false;
+        for (const auto& fx : scannedFx) {
+            if (fx.spec.id == "neon-petals" && fx.spec.name == "Live Petals v2") foundRestored = true;
+            if (fx.spec.id == "ghost") foundGhost = true;
+        }
+        CHECK(foundRestored);
+        CHECK(!foundGhost);
+        CHECK(aura::swap_detail::DirExists(fxRoot + "/neon-petals"));
+        CHECK(!aura::swap_detail::DirExists(fxRoot + "/neon-petals.bak"));
+
+        aura::swap_detail::RemoveDirRecursive(fxRoot);
+    }
+
+    // 3. P1-13: Strict HTTPS URL Parsing
+    {
+        ParsedHttpsUrl parsed;
+        std::string rej;
+        CHECK(ParseHttpsUrlStrict("HTTPS://CDN.Example.ORG:8443/dl/App.cia#sha256=abc", parsed, rej));
+        CHECK(parsed.host == "cdn.example.org");
+        CHECK(parsed.port == 8443);
+        CHECK(parsed.origin == "https://cdn.example.org:8443");
+        CHECK(parsed.normalizedUrl == "https://cdn.example.org:8443/dl/App.cia");
+
+        CHECK(ParseHttpsUrlStrict("https://[2001:DB8::1]/app.cia", parsed, rej));
+        CHECK(parsed.host == "[2001:db8::1]");
+        CHECK(parsed.origin == "https://[2001:db8::1]");
+
+        CHECK(!ParseHttpsUrlStrict("http://cdn.example.org/a.cia", parsed, rej));
+        CHECK(!ParseHttpsUrlStrict("https://cdn.example.org /a.cia", parsed, rej));
+        CHECK(!ParseHttpsUrlStrict("https://cdn.example.org\\a.cia", parsed, rej));
+        CHECK(!ParseHttpsUrlStrict("https://trusted.com@evil.com/a.cia", parsed, rej));
+        CHECK(!ParseHttpsUrlStrict("https:///a.cia", parsed, rej));
+        CHECK(!ParseHttpsUrlStrict("https://cdn.example.org:0/a.cia", parsed, rej));
+        CHECK(!ParseHttpsUrlStrict("https://cdn.example.org:65536/a.cia", parsed, rej));
+        CHECK(!ParseHttpsUrlStrict("https://cdn.example.org:/a.cia", parsed, rej));
+        CHECK(!ParseHttpsUrlStrict("https://[2001:db8::1/a.cia", parsed, rej));
+        CHECK(!ParseHttpsUrlStrict("https://cdn.example.org./a.cia", parsed, rej));
+
+        QrInstallRequest badReq;
+        badReq.url = "https://good.com@evil.com/a.cia";
+        badReq.expectedSha256Hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        std::string dlErr;
+        CHECK(!DownloadUrlToCia(badReq, "/tmp/should_not_exist.cia", nullptr, dlErr));
+    }
+
+    // 4. P2-04: RAII Camera Cleanup across 120 failure-injection cycles (0 leaked handles)
+    {
+        struct MockCamCtx {
+            int failStep = 0;  // 1=camInit, 2=cfg, 3=frameBuf, 4=quirc, 5=capture, 6=recv, 7=rearm
+            int liveInits = 0;
+            int liveActivations = 0;
+            int liveCaptures = 0;
+            int liveEvents = 0;
+            int liveQuircs = 0;
+            int liveFrameBufs = 0;
+            uint32_t nextHandle = 1;
+        } camCtx;
+
+        CameraSessionOps ops{};
+        ops.camInit = [](void* p) -> bool {
+            auto* c = static_cast<MockCamCtx*>(p);
+            if (c->failStep == 1) return false;
+            ++c->liveInits;
+            return true;
+        };
+        ops.camExit = [](void* p) {
+            auto* c = static_cast<MockCamCtx*>(p);
+            --c->liveInits;
+        };
+        ops.configureAndActivate = [](void* p) -> bool {
+            auto* c = static_cast<MockCamCtx*>(p);
+            if (c->failStep == 2) return false;
+            ++c->liveActivations;
+            return true;
+        };
+        ops.deactivate = [](void* p) {
+            auto* c = static_cast<MockCamCtx*>(p);
+            --c->liveActivations;
+        };
+        ops.allocFrameBuf = [](void* p, size_t n) -> uint16_t* {
+            auto* c = static_cast<MockCamCtx*>(p);
+            if (c->failStep == 3) return nullptr;
+            ++c->liveFrameBufs;
+            return new uint16_t[n]();
+        };
+        ops.freeFrameBuf = [](void* p, uint16_t* b) {
+            auto* c = static_cast<MockCamCtx*>(p);
+            --c->liveFrameBufs;
+            delete[] b;
+        };
+        ops.allocQuirc = [](void* p, int, int) -> void* {
+            auto* c = static_cast<MockCamCtx*>(p);
+            if (c->failStep == 4) return nullptr;
+            ++c->liveQuircs;
+            return new int(42);
+        };
+        ops.freeQuirc = [](void* p, void* q) {
+            auto* c = static_cast<MockCamCtx*>(p);
+            --c->liveQuircs;
+            delete static_cast<int*>(q);
+        };
+        ops.startCapture = [](void* p) -> bool {
+            auto* c = static_cast<MockCamCtx*>(p);
+            if (c->failStep == 5) return false;
+            ++c->liveCaptures;
+            return true;
+        };
+        ops.stopCapture = [](void* p) {
+            auto* c = static_cast<MockCamCtx*>(p);
+            --c->liveCaptures;
+        };
+        ops.setReceiving = [](void* p, uint32_t& outEvt, uint16_t*) -> bool {
+            auto* c = static_cast<MockCamCtx*>(p);
+            if (c->failStep == 6 || c->failStep == 7) return false;
+            ++c->liveEvents;
+            outEvt = c->nextHandle++;
+            return true;
+        };
+        ops.closeEvent = [](void* p, uint32_t) {
+            auto* c = static_cast<MockCamCtx*>(p);
+            --c->liveEvents;
+        };
+
+        for (int cycle = 0; cycle < 120; ++cycle) {
+            CameraSessionState sess;
+            camCtx.failStep = cycle % 8;  // 0 = full success, 1..6 = start failures, 7 = rearm fail
+            if (camCtx.failStep == 7) {
+                camCtx.failStep = 0;
+                CHECK(sess.Start(ops, &camCtx, 400, 240));
+                ops.closeEvent(&camCtx, sess.recvEvent);
+                sess.recvEvent = 0;
+                camCtx.failStep = 7;
+                CHECK(!sess.RearmReceiving(ops, &camCtx));
+                CHECK(!sess.active);
+            } else if (camCtx.failStep == 0) {
+                CHECK(sess.Start(ops, &camCtx, 400, 240));
+                CHECK(sess.active);
+                sess.Stop(ops, &camCtx);
+            } else {
+                CHECK(!sess.Start(ops, &camCtx, 400, 240));
+                CHECK(!sess.active);
+            }
+            CHECK(camCtx.liveInits == 0);
+            CHECK(camCtx.liveActivations == 0);
+            CHECK(camCtx.liveCaptures == 0);
+            CHECK(camCtx.liveEvents == 0);
+            CHECK(camCtx.liveQuircs == 0);
+            CHECK(camCtx.liveFrameBufs == 0);
+        }
+    }
+
+    // 5. P2-05: Queued CIA Worker Completions (FIFO across rapid opposite-outcome jobs)
+    {
+        CiaInstallWorker worker;
+        worker.PushCompletionForTests("sdmc:/cias/One.cia", true, "");
+        worker.PushCompletionForTests("sdmc:/cias/Two.cia", false, "Disk full");
+
+        CiaInstallCompletion c1, c2, c3;
+        CHECK(worker.TakeCompletion(c1));
+        CHECK(c1.path == "sdmc:/cias/One.cia" && c1.succeeded && c1.error.empty());
+        CHECK(worker.TakeCompletion(c2));
+        CHECK(c2.path == "sdmc:/cias/Two.cia" && !c2.succeeded && c2.error == "Disk full");
+        CHECK(!worker.TakeCompletion(c3));
+    }
+
+    // 6. P2-06: Fail-Closed Installer Preflight
+    {
+        std::string reason;
+        const uint64_t k10MiB = 10ULL * 1024 * 1024;
+        const uint64_t k50MiB = 50ULL * 1024 * 1024;
+        CHECK(!CheckInstallPreflight(false, 4, true, true, true, k50MiB, k10MiB, reason));
+        CHECK(!CheckInstallPreflight(true, 4, false, true, true, k50MiB, k10MiB, reason));
+        CHECK(!CheckInstallPreflight(true, 4, true, false, false, k50MiB, k10MiB, reason));
+        CHECK(!CheckInstallPreflight(true, 1, true, false, true, k50MiB, k10MiB, reason));
+        CHECK(!CheckInstallPreflight(true, 4, true, false, true, k50MiB, 0, reason));
+        CHECK(!CheckInstallPreflight(true, 4, true, false, true, k10MiB + 32ULL * 1024 * 1024 - 1, k10MiB, reason));
+        CHECK(CheckInstallPreflight(true, 1, true, true, true, k10MiB + 32ULL * 1024 * 1024, k10MiB, reason));
+        CHECK(CheckInstallPreflight(true, 2, true, false, true, k50MiB, k10MiB, reason));
+    }
+
+    // 7. P2-07: App-Owned Pending-Install Ownership
+    {
+        const std::string txPath = "/tmp/aura_test_cia_tx_" + pidStr + ".json";
+        std::remove(txPath.c_str());
+        const uint64_t ownedTid = 0x00040000001BFB00ULL;
+        const uint64_t foreignTid = 0x0004000000086300ULL;
+
+        CHECK(RecordOwnedPendingInstallId(ownedTid, txPath));
+        std::vector<uint64_t> loaded;
+        CHECK(LoadOwnedPendingInstallIds(loaded, txPath));
+        CHECK(loaded.size() == 1 && loaded[0] == ownedTid);
+
+        std::vector<uint64_t> outOwned, outForeign;
+        FilterOwnedPendingTitles({foreignTid, ownedTid}, loaded, outOwned, outForeign);
+        CHECK(outOwned.size() == 1 && outOwned[0] == ownedTid);
+        CHECK(outForeign.size() == 1 && outForeign[0] == foreignTid);
+
+        std::string clrErr;
+        CHECK(!ClearPendingCiaTitle(foreignTid, clrErr, txPath));
+        CHECK(clrErr.find("foreign") != std::string::npos);
+
+        CHECK(RemoveOwnedPendingInstallId(ownedTid, txPath));
+        CHECK(LoadOwnedPendingInstallIds(loaded, txPath) && loaded.empty());
+        std::remove(txPath.c_str());
+    }
+
+    // 8. P1-08: Old 3DS Decoded Asset & Swap Budget
+    {
+        auto o3ds = HardwareProfile::ForHardware(false);
+        auto n3ds = HardwareProfile::ForHardware(true);
+        CHECK(o3ds.maxInlineAssetBytes == 8u * 1024u * 1024u);
+        CHECK(n3ds.maxInlineAssetBytes == 24u * 1024u * 1024u);
+        CHECK(o3ds.maxBackdropSpriteBytes == 256u * 1024u);
+        CHECK(n3ds.maxBackdropSpriteBytes == 1024u * 1024u);
+        CHECK(o3ds.maxSaveTreeBytes == 8ULL * 1024ULL * 1024ULL);
+        CHECK(n3ds.maxSaveTreeBytes == 16ULL * 1024ULL * 1024ULL);
+
+        // Enforce inline asset cap in SaveLibraryIndex / LoadLibraryIndex while keeping all metadata entries
+        std::vector<TitleEntry> lib(4);
+        for (size_t i = 0; i < 4; ++i) {
+            lib[i].titleId = 0x0004000000300000ULL + i;
+            lib[i].name = "AssetTitle" + std::to_string(i);
+            lib[i].smdhIcon48.assign(4608, static_cast<uint8_t>(i + 1));
+        }
+        const std::string capIdx = "/tmp/aura_test_p108_idx_" + pidStr + ".bin";
+        CHECK(SaveLibraryIndex(capIdx, 0x11223344u, lib, 10000u));  // only room for 2 * 4608 = 9216 bytes
+        std::vector<TitleEntry> capLoaded;
+        CHECK(LoadLibraryIndex(capIdx, 0x11223344u, capLoaded, 10000u));
+        CHECK(capLoaded.size() == 4);
+        CHECK(capLoaded[0].smdhIcon48.size() == 4608);
+        CHECK(capLoaded[1].smdhIcon48.size() == 4608);
+        CHECK(capLoaded[2].smdhIcon48.empty());
+        CHECK(capLoaded[3].smdhIcon48.empty());
+        CHECK(capLoaded[3].name == "AssetTitle3");
+        std::remove(capIdx.c_str());
+
+        // Enforce backdrop FX decoded sprite budget
+        const std::string fxBudgetRoot = "/tmp/aura_test_p108_fx_" + pidStr;
+        aura::swap_detail::RemoveDirRecursive(fxBudgetRoot);
+        aura::swap_detail::EnsureDirTree(fxBudgetRoot + "/alpha");
+        aura::swap_detail::EnsureDirTree(fxBudgetRoot + "/beta");
+        auto writeBmp = [](const std::string& p, int w, int h) {
+            size_t rowBytes = (static_cast<size_t>(w) * 3u + 3u) & ~3u;
+            std::vector<uint8_t> bmp(54 + rowBytes * static_cast<size_t>(h), 0);
+            bmp[0] = 'B'; bmp[1] = 'M';
+            bmp[10] = 54; bmp[14] = 40;
+            bmp[18] = static_cast<uint8_t>(w & 0xFF);
+            bmp[22] = static_cast<uint8_t>(h & 0xFF);
+            bmp[26] = 1; bmp[28] = 24;
+            aura_atomic_write_bytes(p.c_str(), bmp.data(), bmp.size());
+        };
+        writeBmp(fxBudgetRoot + "/alpha/sp.bmp", 4, 4);  // 32 bytes RGBA4444
+        writeBmp(fxBudgetRoot + "/beta/sp.bmp", 4, 4);   // 32 bytes RGBA4444
+        const char* jAlpha = R"({"schemaVersion":1,"id":"alpha","name":"Alpha","targets":["o3ds"],"layers":[{"kind":"particles","shape":"sprite","sprite":"sp.bmp"}]})";
+        const char* jBeta = R"({"schemaVersion":1,"id":"beta","name":"Beta","targets":["o3ds"],"layers":[{"kind":"particles","shape":"sprite","sprite":"sp.bmp"}]})";
+        CHECK(aura_atomic_write_bytes((fxBudgetRoot + "/alpha/effect.json").c_str(), jAlpha, std::strlen(jAlpha)));
+        CHECK(aura_atomic_write_bytes((fxBudgetRoot + "/beta/effect.json").c_str(), jBeta, std::strlen(jBeta)));
+
+        auto cappedFx = ScanBackdropEffects("", fxBudgetRoot, 40u);
+        size_t totalDecodedSpriteBytes = 0;
+        for (const auto& fx : cappedFx) {
+            totalDecodedSpriteBytes += fx.spriteRgba4444.size() * sizeof(uint16_t);
+        }
+        CHECK(totalDecodedSpriteBytes <= 40u);
+        aura::swap_detail::RemoveDirRecursive(fxBudgetRoot);
+
+        // Save swap budget enforcement
+        const std::string swapRoot = "/tmp/aura_test_p108_swap_" + pidStr;
+        aura::swap_detail::RemoveDirRecursive(swapRoot);
+        Mock3dsSaveSwapHost swapHost;
+        const uint64_t tid = 0x00040000000EC300ULL;
+        swapHost.archives.push_back({tid, {true, true, {{"/big.sav", std::vector<uint8_t>(2048, 0x5A)}}}});
+        auto budgetFail = SwapTitleSaveProfileOn3ds(
+            swapRoot, swapHost, tid, 1, "owner001", "alice002", "20261215_150000", 1024ULL);
+        CHECK(budgetFail.outcome == aura::SwapOutcome::StepFailed);
+        CHECK(budgetFail.error.find("budget") != std::string::npos);
+        aura::swap_detail::RemoveDirRecursive(swapRoot);
+    }
+
+    // 9. P2-02 & P2-03: Shared Profile Formats & Immutable Library Cache (AIDX v3) + Signature
+    {
+        const std::string sdRoot = "/tmp/aura_test_p202_" + pidStr;
+        aura::swap_detail::RemoveDirRecursive(sdRoot);
+        aura::swap_detail::EnsureDirTree(sdRoot + "/_aura/p/alice002");
+
+        TitleEntry t1{};
+        t1.titleId = 0x00040000000EC300ULL;
+        t1.mediaType = 1;
+        t1.platform = PlatformKind::Ctr3ds;
+        t1.name = "Zelda ALBW";
+        t1.favorite = true;
+        t1.playCount = 12;
+        t1.playMinutes = 420;
+
+        TitleEntry t2{};
+        t2.titleId = 0x0004000000086300ULL;
+        t2.mediaType = 1;
+        t2.platform = PlatformKind::Ctr3ds;
+        t2.name = "Animal Crossing";
+        t2.favorite = false;
+        t2.playCount = 5;
+        t2.playMinutes = 90;
+
+        // Legacy favorites JSON array format
+        const std::string favPath = JoinProfileSdPath(sdRoot, aura::ProfilePaths::FavoritesPath("alice002"));
+        const std::string legacyArr = R"(["0004000000086300"])";
+        CHECK(aura_atomic_write_bytes(favPath.c_str(), legacyArr.data(), legacyArr.size()));
+        std::vector<TitleEntry> lib = {t1, t2};
+        CHECK(LoadProfileFavorites(sdRoot, "alice002", false, lib));
+        CHECK(!lib[0].favorite && lib[1].favorite);
+
+        // Legacy playtime.txt fallback + SaveProfilePlaytime preserving absent entries & appliedSessions
+        const std::string ptTxtPath = JoinProfileSdPath(sdRoot, aura::ProfilePaths::ProfileDir("alice002") + "/playtime.txt");
+        const std::string legacyPt = "00040000000EC300=300\n0004000000999900=55\n";
+        CHECK(aura_atomic_write_bytes(ptTxtPath.c_str(), legacyPt.data(), legacyPt.size()));
+        CHECK(LoadProfilePlaytime(sdRoot, "alice002", lib));
+        CHECK(lib[0].playMinutes == 300);
+
+        // Write canonical playtime.json with an applied session and an absent title
+        aura::ProfilePlaytimeDoc seedDoc;
+        seedDoc.uid8 = "alice002";
+        seedDoc.appliedSessions = {"sess-001"};
+        seedDoc.entries = {
+            {"00040000000EC300", 12, 420},
+            {"0004000000777700", 3, 180},  // Not in `lib`! Must be preserved on SaveProfilePlaytime
+        };
+        const std::string ptJsonPath = JoinProfileSdPath(sdRoot, aura::ProfilePaths::PlaytimePath("alice002"));
+        const std::string seedJson = aura::SerializeProfilePlaytimeJson(seedDoc);
+        CHECK(aura_atomic_write_bytes(ptJsonPath.c_str(), seedJson.data(), seedJson.size()));
+
+        lib[0].playCount = 15;
+        lib[0].playMinutes = 500;
+        CHECK(SaveProfilePlaytime(sdRoot, "alice002", lib));
+
+        aura::ProfilePlaytimeDoc checkDoc;
+        CHECK(aura::ParseProfilePlaytimeJson(aura::swap_detail::ReadTextFile(ptJsonPath), checkDoc));
+        CHECK(checkDoc.appliedSessions.size() == 1 && checkDoc.appliedSessions[0] == "sess-001");
+        CHECK(aura::LookupPlaytimeMinutes(checkDoc, "00040000000EC300") == 500);
+        CHECK(aura::LookupPlaytimeMinutes(checkDoc, "0004000000777700") == 180);
+
+        // AIDX v3 zeros per-profile favorite/playCount/playMinutes and rejects v2
+        const std::string idxV3 = sdRoot + "/library_index.bin";
+        CHECK(SaveLibraryIndex(idxV3, 0xABCD1234u, {t1, t2}));
+        std::vector<TitleEntry> v3Loaded;
+        CHECK(LoadLibraryIndex(idxV3, 0xABCD1234u, v3Loaded));
+        CHECK(v3Loaded.size() == 2);
+        CHECK(!v3Loaded[0].favorite && v3Loaded[0].playCount == 0 && v3Loaded[0].playMinutes == 0);
+
+        std::string rawIdx = aura::swap_detail::ReadTextFile(idxV3);
+        CHECK(rawIdx.size() >= 16);
+        rawIdx[4] = 2;  // downgrade version to 2
+        const std::string idxV2 = sdRoot + "/library_v2.bin";
+        CHECK(aura_atomic_write_bytes(idxV2.c_str(), rawIdx.data(), rawIdx.size()));
+        CHECK(!LoadLibraryIndex(idxV2, 0xABCD1234u, v3Loaded));
+
+        // ComputeLibrarySignatureFromInputs detects same-count SD title & .nds substitutions
+        const std::string sigDir = sdRoot + "/nds";
+        aura::swap_detail::EnsureDirTree(sigDir);
+        CHECK(aura_atomic_write_bytes((sigDir + "/GameA.nds").c_str(), "ROM_A", 5));
+        uint32_t sig1 = ComputeLibrarySignatureFromInputs({0x00040000000EC300ULL}, {sigDir}, {}, false, false, 0);
+        std::remove((sigDir + "/GameA.nds").c_str());
+        CHECK(aura_atomic_write_bytes((sigDir + "/GameB.nds").c_str(), "ROM_B", 5));
+        uint32_t sig2 = ComputeLibrarySignatureFromInputs({0x00040000000EC300ULL}, {sigDir}, {}, false, false, 0);
+        uint32_t sig3 = ComputeLibrarySignatureFromInputs({0x0004000000086300ULL}, {sigDir}, {}, false, false, 0);
+        CHECK(sig1 != sig2);
+        CHECK(sig2 != sig3);
+
+        aura::swap_detail::RemoveDirRecursive(sdRoot);
+    }
+
+    ++gPassed;
+}
+
 }  // namespace
 
 int main() {
@@ -2089,6 +2736,7 @@ int main() {
     Test3dsSwapWave2RecoveryAndPreLaunchGuards();
     TestWave3SelectionModalsSafeguardsConsentAndManifestGuard();
     TestWave4SaveIdentityTransferAndBootstrapTx();
+    TestWave5HardeningAndRemediations();
 
     std::printf("=== Aura 3DS Host Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;

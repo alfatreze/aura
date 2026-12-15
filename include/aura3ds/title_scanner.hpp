@@ -10,17 +10,37 @@
 
 namespace aura3ds {
 
-/// @brief Computes a fast boot signature (AM SD title count + .nds count) to validate cached index.
+/// @brief Pure host-testable sorted FNV-1a library signature across SD title IDs, .nds/.3dsx files (name+size+mtime), and Slot-1 state.
+uint32_t ComputeLibrarySignatureFromInputs(
+    const std::vector<uint64_t>& sdTitleIds,
+    const std::vector<std::string>& ndsDirs,
+    const std::vector<std::string>& hbDirs,
+    bool slot1Inserted,
+    bool slot1IsCtr,
+    uint64_t slot1TitleId);
+
+/// @brief Computes a fast boot signature over SD title IDs, .nds/.3dsx metadata, and Slot-1 state.
 uint32_t ComputeQuickLibrarySignature();
 
-/// @brief Atomically writes a binary library + SMDH cache (.part -> rename) for fast warm boots.
-bool SaveLibraryIndex(const std::string& path, uint32_t signature, const std::vector<TitleEntry>& titles);
+/// @brief Atomically writes a binary v3 library + SMDH cache (.part -> rename) for fast warm boots.
+///        Stores ONLY immutable title metadata (omits per-profile favorite/playtime) and enforces maxInlineAssetBytes.
+bool SaveLibraryIndex(
+    const std::string& path,
+    uint32_t signature,
+    const std::vector<TitleEntry>& titles,
+    size_t maxInlineAssetBytes = 8u * 1024u * 1024u);
 
-/// @brief Loads cached binary library index when magic, version, and signature match cleanly.
-bool LoadLibraryIndex(const std::string& path, uint32_t expectedSignature, std::vector<TitleEntry>& outTitles);
+/// @brief Loads cached binary v3 library index when magic, version (3), and signature match cleanly.
+bool LoadLibraryIndex(
+    const std::string& path,
+    uint32_t expectedSignature,
+    std::vector<TitleEntry>& outTitles,
+    size_t maxInlineAssetBytes = 8u * 1024u * 1024u);
 
-/// @brief Scans installed 3DS titles (AM), Game Card slot, SD .nds ROMs, and /_aura settings.
-std::vector<TitleEntry> ScanInstalledTitles(StorageSummary& outStorage);
+/// @brief Scans installed 3DS titles (AM), Game Card slot, SD .nds ROMs, and /3ds/*.3dsx without applying profile favorites.
+std::vector<TitleEntry> ScanInstalledTitles(
+    StorageSummary& outStorage,
+    size_t maxInlineAssetBytes = 8u * 1024u * 1024u);
 
 /// @brief Scans a directory (default sdmc:/cias) for installable .cia packages.
 std::vector<CiaFileEntry> ScanCiaFolder(const std::string& dirPath = "sdmc:/cias");
