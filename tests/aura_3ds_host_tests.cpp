@@ -937,6 +937,7 @@ public:
 
     std::vector<std::pair<uint64_t, TitleArchive>> archives;
     int deleteSecureValueCalls = 0;
+    int writeAndCommitCalls = 0;
     uint64_t lastDeletedSecureTid = 0;
 
     TitleArchive* Find(uint64_t tid) {
@@ -980,6 +981,7 @@ public:
 
     bool WriteAndCommitLiveSaveFiles(
         uint64_t titleId, uint8_t mediaType, const std::vector<aura::SaveFileEntry>& files, std::string& outError) override {
+        ++writeAndCommitCalls;
         if (titleId == 0 || mediaType != 1) {
             outError = "Only SD digital 3DS titles supported";
             return false;
@@ -1297,6 +1299,214 @@ void TestValidatedAtomicRecoveryAndSaves() {
     ++gPassed;
 }
 
+void Test3dsSwapWave2RecoveryAndPreLaunchGuards() {
+    using namespace aura3ds;
+
+    const std::string pidStr = std::to_string(static_cast<unsigned>(getpid()));
+    const std::string sdRoot = "/tmp/aura_test_wave2_swap_" + pidStr;
+    aura::swap_detail::RemoveDirRecursive(sdRoot);
+
+    const uint64_t tid = 0x00040000000EC300ULL;
+    const std::string tidHex = aura::FormatTitleId16Hex(tid);
+    const std::vector<aura::SaveFileEntry> ownerSave{{"/main.dat", MakeBytes("OWNER_A_SAVE")}};
+    const std::vector<aura::SaveFileEntry> aliceSave{{"/main.dat", MakeBytes("ALICE_B_SAVE")}};
+    const std::vector<aura::SaveFileEntry> bobSave{{"/main.dat", MakeBytes("BOB_C_SAVE")}};
+    const std::vector<aura::SaveFileEntry> extCSave{{"/main.dat", MakeBytes("EXTERNAL_THIRD_STATE_C")}};
+
+    const std::string shaA = aura::ComputeSaveFingerprint(ownerSave);
+    const std::string shaB = aura::ComputeSaveFingerprint(aliceSave);
+    const std::string shaC = aura::ComputeSaveFingerprint(bobSave);
+
+    Mock3dsSaveSwapHost host;
+    host.archives.push_back({tid, {true, true, ownerSave}});
+
+    aura::ProfilesManifest manifest;
+    manifest.profiles.push_back(aura::DefaultOwnerProfile());
+    aura::UserProfile alice = aura::DefaultOwnerProfile();
+    alice.uid8 = "alice002";
+    alice.displayName = "Alice";
+    alice.isOwner = false;
+    manifest.profiles.push_back(alice);
+    aura::UserProfile bob = aura::DefaultOwnerProfile();
+    bob.uid8 = "bob00003";
+    bob.displayName = "Bob";
+    bob.isOwner = false;
+    manifest.profiles.push_back(bob);
+
+    TitleEntry entry{};
+    entry.titleId = tid;
+    entry.mediaType = 1;
+    entry.platform = PlatformKind::Ctr3ds;
+
+    // Seed valid snapshots for A, B, C and set active owner = owner001 with live A.
+    std::string seedErr;
+    CHECK(aura::WriteSnapshotWithManifestAtomic(
+        aura::Profile3dsTitleSaveDir(sdRoot, "owner001", tidHex),
+        aura::Profile3dsTitleMetaFile(sdRoot, "owner001", tidHex),
+        tidHex, ownerSave, shaA, seedErr));
+    CHECK(aura::WriteSnapshotWithManifestAtomic(
+        aura::Profile3dsTitleSaveDir(sdRoot, "alice002", tidHex),
+        aura::Profile3dsTitleMetaFile(sdRoot, "alice002", tidHex),
+        tidHex, aliceSave, shaB, seedErr));
+    CHECK(aura::WriteSnapshotWithManifestAtomic(
+        aura::Profile3dsTitleSaveDir(sdRoot, "bob00003", tidHex),
+        aura::Profile3dsTitleMetaFile(sdRoot, "bob00003", tidHex),
+        tidHex, bobSave, shaC, seedErr));
+    CHECK(aura::SaveActiveSaveOwners(
+        aura::ActiveSaveOwnersFile(sdRoot), {{tidHex, "owner001", shaA}}));
+
+    // P0-01: Corrupt incoming snapshot manifest / unreadable snapshot aborts PrepareCtr3dsSaveBeforeLaunch
+    // cleanly with zero archive clears/commits.
+    {
+        const std::string aliceMeta = aura::Profile3dsTitleMetaFile(sdRoot, "alice002", tidHex);
+        const std::string validAliceMeta = aura::swap_detail::ReadTextFile(aliceMeta);
+        CHECK(!validAliceMeta.empty());
+        CHECK(aura_atomic_write_bytes(aliceMeta.c_str(), "{corrupt_meta", 13));
+
+        manifest.activeUid = "alice002";
+        aura::SwapResult swapRes;
+        bool blockedByQuarantine = false;
+        std::string err;
+        const int writeBefore = host.writeAndCommitCalls;
+        const int secBefore = host.deleteSecureValueCalls;
+
+        CHECK(!PrepareCtr3dsSaveBeforeLaunch(
+            sdRoot, host, entry, manifest, "20261215_130000", swapRes, blockedByQuarantine, err));
+        CHECK(!blockedByQuarantine);
+        CHECK(swapRes.outcome == aura::SwapOutcome::CorruptIncomingSnapshot);
+        CHECK(!err.empty());
+        CHECK(host.writeAndCommitCalls == writeBefore);
+        CHECK(host.deleteSecureValueCalls == secBefore);
+        CHECK(host.Find(tid)->files.size() == 1);
+        CHECK(host.Find(tid)->files[0].data == MakeBytes("OWNER_A_SAVE"));
+        CHECK(!aura_fs_file_exists(aura::SwapJournalFile(sdRoot).c_str()));
+
+        // Restore valid Alice meta and test orphan .meta.json (unreadable/missing incoming dir).
+        CHECK(aura_atomic_write_bytes(aliceMeta.c_str(), validAliceMeta.data(), validAliceMeta.size()));
+        const std::string aliceDir = aura::Profile3dsTitleSaveDir(sdRoot, "alice002", tidHex);
+        const std::string aliceBackupDir = aliceDir + "_tmp_test";
+        CHECK(std::rename(aliceDir.c_str(), aliceBackupDir.c_str()) == 0);
+
+        CHECK(!PrepareCtr3dsSaveBeforeLaunch(
+            sdRoot, host, entry, manifest, "20261215_130100", swapRes, blockedByQuarantine, err));
+        CHECK(!blockedByQuarantine);
+        CHECK(swapRes.outcome == aura::SwapOutcome::CorruptIncomingSnapshot);
+        CHECK(host.writeAndCommitCalls == writeBefore);
+        CHECK(host.Find(tid)->files[0].data == MakeBytes("OWNER_A_SAVE"));
+        CHECK(std::rename(aliceBackupDir.c_str(), aliceDir.c_str()) == 0);
+    }
+
+    // P0-02: Interrupted swap with external third state C blocks PrepareCtr3dsSaveBeforeLaunch
+    // without overwriting live C or trusting pending launch session.
+    {
+        auto crash3 = aura::Swap3dsSaveProfile(
+            sdRoot, host, tid, 1, "owner001", "alice002", "20261215_131000", 3);
+        CHECK(crash3.outcome == aura::SwapOutcome::StepFailed);
+        CHECK(aura_fs_file_exists(aura::SwapJournalFile(sdRoot).c_str()));
+        CHECK(aura::RecordAuraCtrLaunchSession(sdRoot, tid, "owner001"));
+
+        // External third state C appears in live archive during interrupted swap.
+        host.Find(tid)->files = extCSave;
+
+        manifest.activeUid = "alice002";
+        aura::SwapResult swapRes;
+        bool blockedByQuarantine = false;
+        std::string err;
+        const int writeBefore = host.writeAndCommitCalls;
+
+        CHECK(!PrepareCtr3dsSaveBeforeLaunch(
+            sdRoot, host, entry, manifest, "20261215_131100", swapRes, blockedByQuarantine, err));
+        CHECK(swapRes.outcome == aura::SwapOutcome::BlockedByRecovery);
+        CHECK(blockedByQuarantine);
+        CHECK(!err.empty());
+        CHECK(host.writeAndCommitCalls == writeBefore);
+        CHECK(host.Find(tid)->files.size() == 1);
+        CHECK(host.Find(tid)->files[0].data == MakeBytes("EXTERNAL_THIRD_STATE_C"));
+        CHECK(aura_fs_file_exists(aura::SwapJournalFile(sdRoot).c_str()));
+        CHECK(aura_fs_file_exists(aura::CtrLaunchSessionFile(sdRoot).c_str()));
+        CHECK(!ScanQuarantinedSaves(sdRoot).empty());
+
+        std::string recNote;
+        CHECK(!RecoverInterrupted3dsSaveSwap(sdRoot, host, recNote));
+        CHECK(!recNote.empty());
+        CHECK(aura_fs_file_exists(aura::CtrLaunchSessionFile(sdRoot).c_str()));
+
+        // Clean up P0-02 test artifacts to leave A live & owner001 active for P0-03.
+        std::remove(aura::CtrLaunchSessionFile(sdRoot).c_str());
+        std::remove(aura::SwapJournalFile(sdRoot).c_str());
+        aura::swap_detail::RemoveDirRecursive(sdRoot + aura::ProfilePaths::QuarantineDir());
+        aura::swap_detail::RemoveDirRecursive(aura::Profile3dsTitleSaveDir(sdRoot, "owner001", tidHex) + ".bak");
+        std::remove((aura::Profile3dsTitleSaveDir(sdRoot, "owner001", tidHex) + ".bak.meta.json").c_str());
+        host.Find(tid)->files = ownerSave;
+        CHECK(aura::SaveActiveSaveOwners(aura::ActiveSaveOwnersFile(sdRoot), {{tidHex, "owner001", shaA}}));
+    }
+
+    // P0-03: Same-process retry immediately after Step 4 commit with stale owner
+    // (A selected & third profile selected) preserves A intact.
+    {
+        // Case 3a: Step 4 committed A -> B, stale owner still says owner001, retry with A ("owner001") selected.
+        auto crash4a = aura::Swap3dsSaveProfile(
+            sdRoot, host, tid, 1, "owner001", "alice002", "20261215_132000", 4);
+        CHECK(crash4a.outcome == aura::SwapOutcome::StepFailed);
+        CHECK(host.Find(tid)->files[0].data == MakeBytes("ALICE_B_SAVE"));
+        auto staleRec = LookupActive3dsSaveOwner(sdRoot, tid);
+        CHECK(staleRec.has_value() && staleRec->ownerUid == "owner001");
+
+        manifest.activeUid = "owner001";
+        aura::SwapResult swapRes;
+        bool blockedByQuarantine = false;
+        std::string err;
+        CHECK(PrepareCtr3dsSaveBeforeLaunch(
+            sdRoot, host, entry, manifest, "20261215_132100", swapRes, blockedByQuarantine, err));
+        CHECK(!blockedByQuarantine);
+        CHECK(swapRes.outcome == aura::SwapOutcome::Swapped);
+        CHECK(swapRes.outgoingUid == "alice002");
+        CHECK(swapRes.incomingUid == "owner001");
+        CHECK(host.Find(tid)->files.size() == 1);
+        CHECK(host.Find(tid)->files[0].data == MakeBytes("OWNER_A_SAVE"));
+        auto postRec = LookupActive3dsSaveOwner(sdRoot, tid);
+        CHECK(postRec.has_value() && postRec->ownerUid == "owner001");
+
+        std::vector<aura::SaveFileEntry> aliceSnap;
+        std::string snapSha, snapErr;
+        CHECK(aura::LoadProfileSnapshotStrict(sdRoot, "alice002", tidHex, aliceSnap, snapSha, snapErr) ==
+              aura::ProfileSnapshotState::Valid);
+        CHECK(snapSha == shaB);
+
+        // Case 3b: Step 4 committed A -> B, stale owner still says owner001, retry with third profile ("bob00003") selected.
+        auto crash4b = aura::Swap3dsSaveProfile(
+            sdRoot, host, tid, 1, "owner001", "alice002", "20261215_133000", 4);
+        CHECK(crash4b.outcome == aura::SwapOutcome::StepFailed);
+        CHECK(host.Find(tid)->files[0].data == MakeBytes("ALICE_B_SAVE"));
+        staleRec = LookupActive3dsSaveOwner(sdRoot, tid);
+        CHECK(staleRec.has_value() && staleRec->ownerUid == "owner001");
+
+        manifest.activeUid = "bob00003";
+        CHECK(PrepareCtr3dsSaveBeforeLaunch(
+            sdRoot, host, entry, manifest, "20261215_133100", swapRes, blockedByQuarantine, err));
+        CHECK(!blockedByQuarantine);
+        CHECK(swapRes.outcome == aura::SwapOutcome::Swapped);
+        CHECK(swapRes.outgoingUid == "alice002");
+        CHECK(swapRes.incomingUid == "bob00003");
+        CHECK(host.Find(tid)->files.size() == 1);
+        CHECK(host.Find(tid)->files[0].data == MakeBytes("BOB_C_SAVE"));
+        postRec = LookupActive3dsSaveOwner(sdRoot, tid);
+        CHECK(postRec.has_value() && postRec->ownerUid == "bob00003");
+
+        // Verify A's snapshot was NOT overwritten by Alice's live save during the retry!
+        std::vector<aura::SaveFileEntry> ownerSnap;
+        CHECK(aura::LoadProfileSnapshotStrict(sdRoot, "owner001", tidHex, ownerSnap, snapSha, snapErr) ==
+              aura::ProfileSnapshotState::Valid);
+        CHECK(snapSha == shaA);
+        CHECK(aura::LoadProfileSnapshotStrict(sdRoot, "alice002", tidHex, aliceSnap, snapSha, snapErr) ==
+              aura::ProfileSnapshotState::Valid);
+        CHECK(snapSha == shaB);
+    }
+
+    aura::swap_detail::RemoveDirRecursive(sdRoot);
+    ++gPassed;
+}
+
 }  // namespace
 
 int main() {
@@ -1315,6 +1525,7 @@ int main() {
     TestMultiProfilesPinThemesSaveTransferAndSharedBadge();
     Test3dsSaveProfileSwapAndRecovery();
     TestValidatedAtomicRecoveryAndSaves();
+    Test3dsSwapWave2RecoveryAndPreLaunchGuards();
 
     std::printf("=== Aura 3DS Host Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;

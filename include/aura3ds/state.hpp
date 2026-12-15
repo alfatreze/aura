@@ -148,6 +148,8 @@ struct AuraAppState {
     SelectedCtrSaveInfo selectedCtrSaveInfo;
     bool requestSwapCtrSave = false;
     bool requestRefreshCtrSaveInfo = false;
+    bool swapRecoveryBlocked = false;
+    std::string swapRecoveryError;
 #ifdef __3DS__
     std::string profileSdRoot = "sdmc:";
 #else

@@ -179,6 +179,7 @@ bool ExportArchiveDirRecursive(
     }
     dir.open = true;
 
+    uint32_t nonIgnoredChildren = 0;
     std::vector<u8> chunk(32 * 1024);
     FS_DirectoryEntry entries[16]{};
     for (;;) {
@@ -193,6 +194,7 @@ bool ExportArchiveDirRecursive(
         for (u32 i = 0; i < readCount; ++i) {
             std::string ename = Utf16ZToUtf8(entries[i].name, 0x106);
             if (ename.empty() || ename == "." || ename == "..") continue;
+            ++nonIgnoredChildren;
             std::string childPath = (archDir == "/") ? ("/" + ename) : (archDir + "/" + ename);
 
             if (entries[i].attributes & FS_ATTRIBUTE_DIRECTORY) {
@@ -222,6 +224,7 @@ bool ExportArchiveDirRecursive(
 
                 aura::SaveFileEntry sfe;
                 sfe.relPath = std::move(childPath);
+                sfe.isDir = false;
                 sfe.data.resize(static_cast<size_t>(fileSize));
 
                 u64 offset = 0;
@@ -239,6 +242,9 @@ bool ExportArchiveDirRecursive(
                 outFiles.push_back(std::move(sfe));
             }
         }
+    }
+    if (archDir != "/" && nonIgnoredChildren == 0) {
+        outFiles.push_back(aura::SaveFileEntry{archDir, {}, true});
     }
     return true;
 }
@@ -293,6 +299,31 @@ bool ClearArchiveRootContents(FS_Archive arch, std::string& outError) {
     return true;
 }
 
+bool EnsureArchiveDir(
+    FS_Archive arch,
+    const std::string& dirPath,
+    std::vector<std::string>& createdDirs,
+    const char* errorLabel,
+    std::string& outError) {
+
+    if (std::find(createdDirs.begin(), createdDirs.end(), dirPath) != createdDirs.end()) {
+        return true;
+    }
+    std::vector<u16> dirU16 = Utf8ToUtf16Z(dirPath);
+    FS_Path ap{PATH_UTF16, static_cast<u32>(dirU16.size() * sizeof(u16)), dirU16.data()};
+    Result rc = FSUSER_CreateDirectory(arch, ap, 0);
+    if (R_FAILED(rc) && R_SUMMARY(rc) != RS_INVALIDSTATE) {
+        DirGuard testDir;
+        if (R_FAILED(FSUSER_OpenDirectory(&testDir.handle, arch, ap))) {
+            outError = errorLabel;
+            return false;
+        }
+        testDir.open = true;
+    }
+    createdDirs.push_back(dirPath);
+    return true;
+}
+
 bool EnsureArchiveParentDirs(
     FS_Archive arch,
     const std::string& cleanRelPath,
@@ -304,19 +335,8 @@ bool EnsureArchiveParentDirs(
         size_t slash = cleanRelPath.find('/', pos);
         if (slash == std::string::npos) break;
         std::string dirPath = cleanRelPath.substr(0, slash);
-        if (std::find(createdDirs.begin(), createdDirs.end(), dirPath) == createdDirs.end()) {
-            std::vector<u16> dirU16 = Utf8ToUtf16Z(dirPath);
-            FS_Path ap{PATH_UTF16, static_cast<u32>(dirU16.size() * sizeof(u16)), dirU16.data()};
-            Result rc = FSUSER_CreateDirectory(arch, ap, 0);
-            if (R_FAILED(rc) && R_SUMMARY(rc) != RS_INVALIDSTATE) {
-                DirGuard testDir;
-                if (R_FAILED(FSUSER_OpenDirectory(&testDir.handle, arch, ap))) {
-                    outError = "FSUSER_CreateDirectory failed during save restore";
-                    return false;
-                }
-                testDir.open = true;
-            }
-            createdDirs.push_back(dirPath);
+        if (!EnsureArchiveDir(arch, dirPath, createdDirs, "FSUSER_CreateDirectory failed during save restore", outError)) {
+            return false;
         }
         pos = slash + 1;
     }
@@ -418,14 +438,27 @@ bool Ctr3dsSaveSwapHost::WriteAndCommitLiveSaveFiles(
     std::vector<std::string> createdDirs;
     for (const auto& f : files) {
         std::string rel = f.relPath;
+        while (rel.size() > 1 && rel.back() == '/') rel.pop_back();
         if (rel.empty()) continue;
         if (rel.front() != '/') rel.insert(rel.begin(), '/');
         if (rel.find("..") != std::string::npos) {
             outError = "Rejected invalid relative save path";
             return false;
         }
+        if (rel == "/") continue;
         if (!EnsureArchiveParentDirs(arch.handle, rel, createdDirs, outError)) {
             return false;
+        }
+        if (f.isDir) {
+            if (!EnsureArchiveDir(
+                    arch.handle,
+                    rel,
+                    createdDirs,
+                    "FSUSER_CreateDirectory failed restoring empty save directory",
+                    outError)) {
+                return false;
+            }
+            continue;
         }
 
         std::vector<u16> fileU16 = Utf8ToUtf16Z(rel);
@@ -531,14 +564,20 @@ bool RecoverInterrupted3dsSaveSwap(
     std::string& outNote) {
 
     outNote.clear();
-    bool ok = aura::RecoverInterruptedSwap(sdRoot, host, outNote);
+    const aura::RecoverOutcome outcome = aura::RecoverInterruptedSwapEx(sdRoot, host, outNote);
+    if (outcome == aura::RecoverOutcome::BlockedNeedsIntervention) {
+        if (!outNote.empty()) {
+            AuraLog(LogLevel::Warn, "3DS save recovery blocked: " + outNote);
+        }
+        return false;
+    }
     if (aura::ConsumeAndTrustPendingCtrLaunchSession(sdRoot, host)) {
         AuraLog(LogLevel::Info, "Trusted completed Aura 3DS play session save fingerprint");
     }
     if (!outNote.empty()) {
         AuraLog(LogLevel::Info, "3DS save recovery: " + outNote);
     }
-    return ok;
+    return true;
 }
 
 aura::SwapResult SwapTitleSaveProfileOn3ds(
@@ -683,6 +722,17 @@ bool PrepareCtr3dsSaveBeforeLaunch(
         return true;
     }
 
+    // P0-03 + P0-02: Always recover interrupted swaps BEFORE reading owner metadata or checking same-profile no-op.
+    std::string recNote;
+    if (!RecoverInterrupted3dsSaveSwap(sdRoot, host, recNote)) {
+        outError = recNote.empty() ? "Swap recovery blocked — evidence preserved" : recNote;
+        outBlockedByQuarantine = !ScanQuarantinedSaves(sdRoot).empty();
+        outSwapResult.outcome = aura::SwapOutcome::BlockedByRecovery;
+        outSwapResult.titleIdHex = aura::FormatTitleId16Hex(entry.titleId);
+        outSwapResult.error = outError;
+        return false;
+    }
+
     const auto quarantines = ScanQuarantinedSaves(sdRoot);
     for (const auto& q : quarantines) {
         if (q.titleId == entry.titleId) {
@@ -721,18 +771,36 @@ bool PrepareCtr3dsSaveBeforeLaunch(
         activeUid,
         timestamp);
 
-    if (outSwapResult.outcome == aura::SwapOutcome::Swapped ||
-        outSwapResult.outcome == aura::SwapOutcome::NoOpSameProfile) {
-        return true;
+    switch (outSwapResult.outcome) {
+        case aura::SwapOutcome::Swapped:
+        case aura::SwapOutcome::NoOpSameProfile:
+            return true;
+        case aura::SwapOutcome::QuarantinedNeedsOwnerChoice:
+            outBlockedByQuarantine = true;
+            outError = outSwapResult.error.empty()
+                ? "Quarantined save needs owner selection"
+                : outSwapResult.error;
+            return false;
+        case aura::SwapOutcome::BlockedByRecovery:
+            outBlockedByQuarantine = !ScanQuarantinedSaves(sdRoot).empty();
+            outError = outSwapResult.error.empty()
+                ? "Swap recovery blocked — evidence preserved"
+                : outSwapResult.error;
+            return false;
+        case aura::SwapOutcome::CorruptIncomingSnapshot:
+            outError = outSwapResult.error.empty()
+                ? "Incoming profile save snapshot is corrupt or unreadable"
+                : outSwapResult.error;
+            return false;
+        case aura::SwapOutcome::StaleOwnerNeedsRetry:
+            outError = outSwapResult.error.empty()
+                ? "Active save owner changed during recovery — retry swap"
+                : outSwapResult.error;
+            return false;
+        default:
+            outError = outSwapResult.error.empty() ? "3DS save profile swap failed" : outSwapResult.error;
+            return false;
     }
-    if (outSwapResult.outcome == aura::SwapOutcome::QuarantinedNeedsOwnerChoice) {
-        outBlockedByQuarantine = true;
-        outError = outSwapResult.error;
-        return false;
-    }
-
-    outError = outSwapResult.error.empty() ? "3DS save profile swap failed" : outSwapResult.error;
-    return false;
 }
 
 #ifdef __3DS__

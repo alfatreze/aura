@@ -205,7 +205,13 @@ int main(int, char**) {
 
     // Boot-time crash recovery for interrupted 3DS User SaveData swaps & Aura launch session trust.
     std::string swapRecoverNote;
-    aura3ds::RecoverInterrupted3dsSaveSwap("sdmc:", swapRecoverNote);
+    if (!aura3ds::RecoverInterrupted3dsSaveSwap("sdmc:", swapRecoverNote)) {
+        controller.State().swapRecoveryBlocked = true;
+        controller.State().swapRecoveryError = swapRecoverNote.empty()
+            ? "3DS save swap recovery blocked — evidence preserved"
+            : swapRecoverNote;
+        controller.ShowToast(controller.State().swapRecoveryError, 240);
+    }
     controller.State().quarantinedSaves = aura3ds::ScanQuarantinedSaves("sdmc:");
 
     // Boot recovery check for interrupted CIA installations.
@@ -226,7 +232,9 @@ int main(int, char**) {
         controller.State().quarantineProfileCursor = 0;
         controller.OpenView(aura3ds::AppView::QuarantinePicker);
         controller.ShowToast("Quarantined 3DS save found — choose owner", 180);
-    } else if (!swapRecoverNote.empty() && controller.State().pendingRecoveryTitles.empty()) {
+    } else if (!controller.State().swapRecoveryBlocked &&
+               !swapRecoverNote.empty() &&
+               controller.State().pendingRecoveryTitles.empty()) {
         controller.ShowToast(swapRecoverNote, 160);
     }
 
@@ -769,28 +777,54 @@ int main(int, char**) {
         if (controller.State().requestSwapCtrSave) {
             controller.State().requestSwapCtrSave = false;
             if (const auto* sel = controller.SelectedTitle()) {
-                auto info = aura3ds::QuerySelectedCtrSaveInfo("sdmc:", *sel, controller.State().profilesManifest);
-                controller.State().selectedCtrSaveInfo = info;
-                if (info.status == aura3ds::CtrSaveSwapStatus::CartOrSharedSave) {
-                    controller.ShowToast("Cart / Shared Save — 3DS swap not supported");
-                } else if (info.status != aura3ds::CtrSaveSwapStatus::Eligible) {
-                    controller.ShowToast("3DS Swap Unsupported for this title");
-                } else if (info.ownerUid == controller.ActiveProfile().uid8) {
-                    controller.ShowToast("Save already belongs to " + controller.ActiveProfile().displayName);
-                } else {
-                    auto res = aura3ds::SwapTitleSaveProfileOn3ds(
-                        "sdmc:", sel->titleId, sel->mediaType, info.ownerUid, controller.ActiveProfile().uid8);
-                    if (res.outcome == aura::SwapOutcome::Swapped) {
-                        audio.PlayGiftChime();
-                        controller.State().requestRefreshCtrSaveInfo = true;
-                        controller.ShowToast("Switched 3DS save -> " + controller.ActiveProfile().displayName);
-                    } else if (res.outcome == aura::SwapOutcome::QuarantinedNeedsOwnerChoice) {
+                bool recoveryStillBlocked = false;
+                if (controller.State().swapRecoveryBlocked) {
+                    std::string retryNote;
+                    if (!aura3ds::RecoverInterrupted3dsSaveSwap("sdmc:", retryNote)) {
+                        controller.State().swapRecoveryBlocked = true;
+                        controller.State().swapRecoveryError = retryNote.empty()
+                            ? "3DS save swap recovery blocked — evidence preserved"
+                            : retryNote;
                         controller.State().quarantinedSaves = aura3ds::ScanQuarantinedSaves("sdmc:");
-                        controller.State().quarantineProfileCursor = 0;
-                        controller.OpenView(aura3ds::AppView::QuarantinePicker);
-                        controller.ShowToast("Save modified outside Aura — choose owner");
+                        controller.ShowToast(controller.State().swapRecoveryError, 240);
+                        recoveryStillBlocked = true;
                     } else {
-                        controller.ShowToast(res.error.empty() ? "3DS save swap failed" : res.error);
+                        controller.State().swapRecoveryBlocked = false;
+                        controller.State().swapRecoveryError.clear();
+                    }
+                }
+                if (!recoveryStillBlocked) {
+                    auto info = aura3ds::QuerySelectedCtrSaveInfo("sdmc:", *sel, controller.State().profilesManifest);
+                    controller.State().selectedCtrSaveInfo = info;
+                    if (info.status == aura3ds::CtrSaveSwapStatus::CartOrSharedSave) {
+                        controller.ShowToast("Cart / Shared Save — 3DS swap not supported");
+                    } else if (info.status != aura3ds::CtrSaveSwapStatus::Eligible) {
+                        controller.ShowToast("3DS Swap Unsupported for this title");
+                    } else if (info.ownerUid == controller.ActiveProfile().uid8) {
+                        controller.ShowToast("Save already belongs to " + controller.ActiveProfile().displayName);
+                    } else {
+                        auto res = aura3ds::SwapTitleSaveProfileOn3ds(
+                            "sdmc:", sel->titleId, sel->mediaType, info.ownerUid, controller.ActiveProfile().uid8);
+                        if (res.outcome == aura::SwapOutcome::Swapped) {
+                            audio.PlayGiftChime();
+                            controller.State().requestRefreshCtrSaveInfo = true;
+                            controller.ShowToast("Switched 3DS save -> " + controller.ActiveProfile().displayName);
+                        } else if (res.outcome == aura::SwapOutcome::QuarantinedNeedsOwnerChoice) {
+                            controller.State().quarantinedSaves = aura3ds::ScanQuarantinedSaves("sdmc:");
+                            controller.State().quarantineProfileCursor = 0;
+                            controller.OpenView(aura3ds::AppView::QuarantinePicker);
+                            controller.ShowToast("Save modified outside Aura — choose owner");
+                        } else if (res.outcome == aura::SwapOutcome::BlockedByRecovery) {
+                            controller.State().swapRecoveryBlocked = true;
+                            controller.State().swapRecoveryError = res.error.empty()
+                                ? "3DS save swap recovery blocked — evidence preserved"
+                                : res.error;
+                            controller.State().quarantinedSaves = aura3ds::ScanQuarantinedSaves("sdmc:");
+                            controller.ShowToast(controller.State().swapRecoveryError, 240);
+                        } else {
+                            controller.State().requestRefreshCtrSaveInfo = true;
+                            controller.ShowToast(res.error.empty() ? "3DS save swap failed" : res.error);
+                        }
                     }
                 }
             }
@@ -810,9 +844,22 @@ int main(int, char**) {
                     controller.State().quarantinedSaves = aura3ds::ScanQuarantinedSaves("sdmc:");
                     controller.State().requestRefreshCtrSaveInfo = true;
                     controller.ShowToast(std::string("Assigned quarantined save -> ") + (prof ? prof->displayName : uid));
-                    if (controller.State().quarantinedSaves.empty() &&
-                        controller.State().view == aura3ds::AppView::QuarantinePicker) {
-                        controller.GoBack();
+                    if (controller.State().quarantinedSaves.empty()) {
+                        std::string retryNote;
+                        if (aura3ds::RecoverInterrupted3dsSaveSwap("sdmc:", retryNote)) {
+                            controller.State().swapRecoveryBlocked = false;
+                            controller.State().swapRecoveryError.clear();
+                        } else {
+                            controller.State().swapRecoveryBlocked = true;
+                            controller.State().swapRecoveryError = retryNote.empty()
+                                ? "3DS save swap recovery blocked — evidence preserved"
+                                : retryNote;
+                            controller.State().quarantinedSaves = aura3ds::ScanQuarantinedSaves("sdmc:");
+                        }
+                        if (controller.State().quarantinedSaves.empty() &&
+                            controller.State().view == aura3ds::AppView::QuarantinePicker) {
+                            controller.GoBack();
+                        }
                     }
                 } else {
                     controller.ShowToast(qErr.empty() ? "Failed assigning quarantine" : qErr);
@@ -895,25 +942,56 @@ int main(int, char**) {
             } else {
                 aura3ds::TitleEntry target = *controller.State().pendingLaunch;
                 controller.State().pendingLaunch.reset();
-                aura::SwapResult swapRes;
-                bool blockedByQuarantine = false;
-                std::string swapErr;
-                if (!aura3ds::PrepareCtr3dsSaveBeforeLaunch(
-                        "sdmc:", target, controller.State().profilesManifest, swapRes, blockedByQuarantine, swapErr)) {
-                    if (blockedByQuarantine) {
-                        controller.State().quarantinedSaves = aura3ds::ScanQuarantinedSaves("sdmc:");
-                        controller.State().quarantineProfileCursor = 0;
-                        controller.OpenView(aura3ds::AppView::QuarantinePicker);
-                        controller.ShowToast("Quarantined save — choose owner before launch");
+                const bool isCtrSdTitle =
+                    (target.platform == aura3ds::PlatformKind::Ctr3ds ||
+                     target.platform == aura3ds::PlatformKind::VirtualConsole) &&
+                    target.mediaType == 1 && target.titleId != 0;
+                bool blockedLaunchByRecovery = false;
+                if (isCtrSdTitle && controller.State().swapRecoveryBlocked) {
+                    std::string retryNote;
+                    if (!aura3ds::RecoverInterrupted3dsSaveSwap("sdmc:", retryNote)) {
+                        controller.State().swapRecoveryBlocked = true;
+                        controller.State().swapRecoveryError = retryNote.empty()
+                            ? "3DS save swap recovery blocked — evidence preserved"
+                            : retryNote;
+                        controller.ShowToast(controller.State().swapRecoveryError, 240);
+                        blockedLaunchByRecovery = true;
                     } else {
-                        controller.ShowToast(swapErr.empty() ? "3DS save swap failed" : swapErr);
+                        controller.State().swapRecoveryBlocked = false;
+                        controller.State().swapRecoveryError.clear();
                     }
-                } else {
-                    std::string err;
-                    if (aura3ds::PrepareLaunchTitle(target, controller.ActiveProfile(), err)) {
-                        controller.State().shouldExit = true;
+                }
+                if (!blockedLaunchByRecovery) {
+                    aura::SwapResult swapRes;
+                    bool blockedByQuarantine = false;
+                    std::string swapErr;
+                    if (!aura3ds::PrepareCtr3dsSaveBeforeLaunch(
+                            "sdmc:", target, controller.State().profilesManifest, swapRes, blockedByQuarantine, swapErr)) {
+                        if (swapRes.outcome == aura::SwapOutcome::BlockedByRecovery) {
+                            controller.State().swapRecoveryBlocked = true;
+                            controller.State().swapRecoveryError = swapErr.empty()
+                                ? "3DS save swap recovery blocked — evidence preserved"
+                                : swapErr;
+                        }
+                        if (blockedByQuarantine) {
+                            controller.State().quarantinedSaves = aura3ds::ScanQuarantinedSaves("sdmc:");
+                            controller.State().quarantineProfileCursor = 0;
+                            controller.OpenView(aura3ds::AppView::QuarantinePicker);
+                            controller.ShowToast("Quarantined save — choose owner before launch");
+                        } else {
+                            controller.ShowToast(swapErr.empty() ? "3DS save swap failed" : swapErr);
+                        }
                     } else {
-                        controller.ShowToast(err.empty() ? "Unable to launch title" : err);
+                        if (isCtrSdTitle) {
+                            controller.State().swapRecoveryBlocked = false;
+                            controller.State().swapRecoveryError.clear();
+                        }
+                        std::string err;
+                        if (aura3ds::PrepareLaunchTitle(target, controller.ActiveProfile(), err)) {
+                            controller.State().shouldExit = true;
+                        } else {
+                            controller.ShowToast(err.empty() ? "Unable to launch title" : err);
+                        }
                     }
                 }
             }
