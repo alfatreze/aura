@@ -7,10 +7,10 @@
 ## 1. Security Invariants
 
 1. **Off by default:** `AuraLensPushServer` never binds TCP/UDP sockets on boot. Sockets only open when the user explicitly opens the **Receive** sheet on the 3DS, and tear down immediately when the sheet closes (`AuraLensPushServer::Stop()`).
-2. **Paired authentication:** Opening the Receive sheet generates a fresh **6-digit numeric pairing code** shown only on the 3DS screen. The pairing code is **never** broadcast in UDP discovery replies.
-3. **Human-in-the-loop Tap-to-Accept:** Even with a valid `HMAC-SHA256`, the 3DS pauses at `AwaitingApproval`, displays the sanitized filename, parsed `Title ID` (if `.cia`), and exact byte size, and waits for the user to tap **Accept** (`ACCEPT\n`) or **Reject** (`ERR:Declined by user\n`).
-4. **Receiver-owned destructive actions:** Only the 3DS **Receive** toggle decides whether a `.cia` is deleted after a successful AM commit. The Mac sender cannot trigger remote deletion or auto-install.
-5. **Non-destructive SD I/O:** Payloads stream to `<dest>.part`, verify exact length + `SHA-256` digest, refuse to overwrite existing destinations (`SafeCommitPartFile`), check `FSUSER_GetArchiveResource` headroom (`+16 MiB` receive / `+32 MiB` CIA install), and enforce the FAT32 maximum `4 GiB − 1` (`0xFFFFFFFF` bytes).
+2. **Paired authentication:** Opening the Receive sheet requires `sslc` hardware CSPRNG (`sslcInit` + `sslcGenerateRandomData`; fails closed if unavailable) to generate a fresh **6-digit numeric pairing code** shown only on the 3DS screen. The pairing code is **never** broadcast in UDP discovery replies.
+3. **Human-in-the-loop Tap-to-Accept & Separate CIA Confirm:** Even with a valid `HMAC-SHA256`, the 3DS pauses at `AwaitingApproval`, displays the sanitized filename, parsed `Title ID` (if `.cia`), and exact byte size, and waits for the user to tap **Accept** (sending `ACCEPT:<64-hex HMAC>\n`) or **Reject** (`ERR:Declined by user\n`). Completed `.cia` payloads are NOT auto-installed — they enter a separate **Confirm CIA Install** modal displaying the inspected TMD Title ID, version, effective origin (for QR), SHA-256, and keep/delete toggle.
+4. **Receiver-owned destructive actions:** Only the 3DS **Receive** and **Confirm CIA Install** toggles decide whether a `.cia` is deleted after a successful AM commit. The Mac sender cannot trigger remote deletion or auto-install.
+5. **Non-destructive SD I/O:** Payloads stream into exclusively created `<dest>.part` files (`O_CREAT | O_EXCL | O_WRONLY`), emit `VERIFYING\n` heartbeats during closed-file `SHA-256` rehash, verify exact length + `SHA-256` digest, refuse to overwrite existing destinations (`SafeCommitPartFile` with `ENOENT` vs I/O error separation), check `FSUSER_GetArchiveResource` headroom (`+16 MiB` receive / `+32 MiB` CIA install, fail-closed on telemetry error), and enforce the FAT32 maximum `4 GiB − 1` (`0xFFFFFFFF` bytes).
 
 ---
 
@@ -40,7 +40,7 @@
 | --- | --- | --- | --- |
 | `0x00` | 4 B | `magic` | Exact ASCII `"AURA"` |
 | `0x04` | 1 B | `version` | Must equal `2` (`kPushProtocolVersion`) |
-| `0x05` | 1 B | `kind` | `1` = `.cia`, `2` = `.nds`, `3` = `.json` theme, `4` = `.bmp` cover |
+| `0x05` | 1 B | `kind` | `1` = `.cia`, `2` = `.nds`, `3` = `.json` theme, `4` = `.bmp` cover, `5` = effect `.json`, `6` = effect sprite (`.png`/`.bmp`) |
 | `0x06` | 2 B | `nameLen` | Big-endian `u16`, `1 <= nameLen <= 128` |
 | `0x08` | 8 B | `payloadSize` | Big-endian `u64`, `1 <= payloadSize <= 0xFFFFFFFF` (`4 GiB − 1`) |
 | `0x10` | 8 B | `titleId` | Big-endian `u64` (`0` if non-CIA or unspecified; extracted from CIA TMD by sender) |
@@ -59,17 +59,18 @@ Destination routing (`ResolvePushDestination`):
 - `NdsRom` → `sdmc:/roms/nds/<safeName>`
 - `ThemeJson` → `sdmc:/_aura/themes/<stem>/theme.json`
 - `CoverBmp` → `sdmc:/_aura/covers/nds/<safeName>`
+- `EffectSprite` / `EffectJson` → staged per generation in `sdmc:/_aura/effects/.staging/<effectId>/g<N>/`, validated with `SHA-256` sprite manifests and `<=64×64` image header bounds, then atomically swapped into `sdmc:/_aura/effects/<effectId>/` when `EffectJson` commits (`CommitStagedEffectBundleGen`).
 
 ### Step 3 — Handshake, Streaming & Commit
 1. Sender transmits `header (96 B) || safeFilename (nameLen B)`.
-2. Receiver validates version (`== 2`), filename syntax, constant-time `headerHmac` check, non-existence of destination path, and `FSUSER_GetArchiveResource` SD free space (`payloadSize + 16 MiB`).
+2. Receiver validates version (`== 2`), filename syntax, constant-time `headerHmac` check, non-existence of destination path (`ENOENT` vs I/O error), and `FSUSER_GetArchiveResource` SD free space (`payloadSize + 16 MiB`, fail-closed on query error).
    - On failure, receiver closes socket with `ERR:<reason>\n`.
-3. Receiver opens `<dest>.part` and enters `AwaitingApproval`.
-4. User taps **Accept** on the 3DS Receive sheet → receiver sends `ACCEPT\n`.
-   - If user taps **Decline** (or closes Receive sheet) → receiver cleans up `.part` and sends `ERR:Declined by user\n`.
-5. Sender streams exact `payloadSize` bytes; receiver updates running `SHA-256` on every chunk.
-6. At `bytesWritten == payloadSize`, receiver verifies constant-time `SHA-256 == payloadSha256`, atomically commits via `SafeCommitPartFile` (re-checking destination non-existence), deletes `.part` on any error, and sends `OK\n` (or `ERR:<reason>\n`).
-7. If `kind == Cia`, Aura enqueues installation onto `CiaInstallWorker` (battery-gated, sleep-locked, worker core, `FSFILE_Flush` once at end) honoring only the receiver's **Delete .cia after install** UI setting.
+3. Receiver pauses at `AwaitingApproval` without creating `.part` yet.
+4. User taps **Accept** on the 3DS Receive sheet → receiver exclusively creates `<dest>.part` (`O_CREAT | O_EXCL | O_WRONLY`) and sends `ACCEPT:<64-hex HMAC-SHA256(key=pairingCode, msg="AURA_ACCEPT_V2" || nonce[8] || payloadSha256[32])>\n`.
+   - If user taps **Decline** (or closes Receive sheet) → receiver unlinks only a `.part` file it created and sends `ERR:Declined by user\n`.
+5. Sender verifies the `ACCEPT:` MAC, then streams exact `payloadSize` bytes; receiver updates running `SHA-256` on every chunk.
+6. At `bytesWritten == payloadSize`, receiver syncs & closes `.part`, periodically sends `VERIFYING\n` while recomputing closed-file `SHA-256`, verifies constant-time `SHA-256 == payloadSha256`, atomically commits via `SafeCommitPartFile` (or `CommitStagedEffectBundleGen` for FX), unlinks owned `.part` on error, and sends `OK:<64-hex HMAC-SHA256(key=pairingCode, msg="AURA_ACK_V2" || nonce[8] || diskSha256[32])>\n` (or `ERR:<reason>\n`).
+7. If `kind == Cia`, Aura opens a separate **Confirm CIA Install** modal (never auto-installing). Upon explicit user confirmation, `CiaInstallWorker` stream-hashes the `.cia` during `AM_StartCiaInstall`/`FSFILE_Write` (battery-gated, sleep-locked, worker core, persistent v2 tx ledger) and cancels before commit on any mismatch.
 
 ---
 

@@ -48,6 +48,10 @@ struct SelectedCtrSaveInfo {
 /// @brief 3DS hardware implementation of ISaveSwapHost operating on ARCHIVE_USER_SAVEDATA (SD digital titles only).
 class Ctr3dsSaveSwapHost final : public aura::ISaveSwapHost {
 public:
+    explicit Ctr3dsSaveSwapHost(uint64_t maxSaveTreeBytes = 16ULL * 1024ULL * 1024ULL)
+        : _maxSaveTreeBytes(maxSaveTreeBytes) {}
+    void SetMaxSaveTreeBytes(uint64_t maxBytes) { _maxSaveTreeBytes = maxBytes; }
+
     CtrArchiveProbeResult ProbeTitleEligibility(
         uint64_t titleId, uint8_t mediaType, bool& outDuplicateData, std::string& outError);
     bool CheckTitleEligibleAndDuplicateData(
@@ -57,13 +61,16 @@ public:
     bool WriteAndCommitLiveSaveFiles(
         uint64_t titleId, uint8_t mediaType, const std::vector<aura::SaveFileEntry>& files, std::string& outError) override;
     bool DeleteSdSecureValue(uint64_t titleId, std::string& outError) override;
+
+private:
+    uint64_t _maxSaveTreeBytes = 16ULL * 1024ULL * 1024ULL;
 };
 #endif
 
 /// @brief Formats the current local RTC timestamp for quarantine folders (YYYYMMDD_HHMMSS).
 std::string MakeSwapTimestamp();
 
-/// @brief Looks up the tracked active save owner record for a 3DS Title ID, if any.
+/// @brief Looks up the tracked active save owner record for a 3DS Title ID, if any (strict read).
 std::optional<aura::ActiveSaveOwnerRecord> LookupActive3dsSaveOwner(
     const std::string& sdRoot,
     uint64_t titleId);
@@ -83,7 +90,8 @@ aura::SwapResult SwapTitleSaveProfileOn3ds(
     const std::string& fromUid,
     const std::string& toUid,
     const std::string& timestamp = "20261215_000000",
-    uint64_t maxSaveTreeBytes = 8ULL * 1024ULL * 1024ULL);
+    uint64_t maxSaveTreeBytes = 8ULL * 1024ULL * 1024ULL,
+    bool allowCreateFreshEmpty = false);
 
 /// @brief Scans /_aura/profiles/.quarantine for HOME-Menu-modified saves awaiting owner assignment.
 std::vector<QuarantinedSaveEntry> ScanQuarantinedSaves(const std::string& sdRoot);
@@ -112,7 +120,25 @@ SelectedCtrSaveInfo QuerySelectedCtrSaveInfo(
     const TitleEntry& entry,
     const aura::ProfilesManifest& manifest);
 
-/// @brief Pre-flight check, shared-save consent gating & automatic save swap right before launching a title.
+/// @brief Pre-flight check, shared-save consent gating, fresh-save opt-in & automatic save swap right before launching a title.
+bool PrepareCtr3dsSaveBeforeLaunch(
+    const std::string& sdRoot,
+    aura::ISaveSwapHost& host,
+    const TitleEntry& entry,
+    const aura::ProfilesManifest& manifest,
+    const std::string& timestamp,
+    bool sharedLaunchConsented,
+    bool allowCreateFreshEmpty,
+    aura::SwapResult& outSwapResult,
+    bool& outBlockedByQuarantine,
+    bool& outNeedsSharedConsent,
+    bool& outNeedsFreshSaveConsent,
+    std::string& outSharedOwnerDisplay,
+    std::string& outSharedReason,
+    std::string& outError,
+    uint64_t maxSaveTreeBytes = 8ULL * 1024ULL * 1024ULL);
+
+/// @brief Backwards-compatible pre-flight wrapper (allowCreateFreshEmpty=false).
 bool PrepareCtr3dsSaveBeforeLaunch(
     const std::string& sdRoot,
     aura::ISaveSwapHost& host,
@@ -128,7 +154,7 @@ bool PrepareCtr3dsSaveBeforeLaunch(
     std::string& outError,
     uint64_t maxSaveTreeBytes = 8ULL * 1024ULL * 1024ULL);
 
-/// @brief Backwards-compatible pre-flight wrapper (sharedLaunchConsented=false).
+/// @brief Backwards-compatible pre-flight wrapper (sharedLaunchConsented=false, allowCreateFreshEmpty=false).
 bool PrepareCtr3dsSaveBeforeLaunch(
     const std::string& sdRoot,
     aura::ISaveSwapHost& host,
@@ -149,12 +175,28 @@ aura::SwapResult SwapTitleSaveProfileOn3ds(
     const std::string& fromUid,
     const std::string& toUid,
     const std::string& timestamp = "",
-    uint64_t maxSaveTreeBytes = 8ULL * 1024ULL * 1024ULL);
+    uint64_t maxSaveTreeBytes = 8ULL * 1024ULL * 1024ULL,
+    bool allowCreateFreshEmpty = false);
 
 SelectedCtrSaveInfo QuerySelectedCtrSaveInfo(
     const std::string& sdRoot,
     const TitleEntry& entry,
     const aura::ProfilesManifest& manifest);
+
+bool PrepareCtr3dsSaveBeforeLaunch(
+    const std::string& sdRoot,
+    const TitleEntry& entry,
+    const aura::ProfilesManifest& manifest,
+    bool sharedLaunchConsented,
+    bool allowCreateFreshEmpty,
+    aura::SwapResult& outSwapResult,
+    bool& outBlockedByQuarantine,
+    bool& outNeedsSharedConsent,
+    bool& outNeedsFreshSaveConsent,
+    std::string& outSharedOwnerDisplay,
+    std::string& outSharedReason,
+    std::string& outError,
+    uint64_t maxSaveTreeBytes = 8ULL * 1024ULL * 1024ULL);
 
 bool PrepareCtr3dsSaveBeforeLaunch(
     const std::string& sdRoot,

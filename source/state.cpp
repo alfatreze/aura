@@ -115,6 +115,10 @@ std::string AuraController::NextProfileUid8() const {
 }
 
 bool AuraController::SwitchActiveProfile(const std::string& uid8, const std::string& pinAttempt) {
+    if (_state.profilesManifestCorrupt) {
+        ShowToast("profiles.json corrupt — profile switching & writes disabled");
+        return false;
+    }
     const aura::UserProfile* targetPtr = FindProfile(uid8);
     if (!targetPtr) {
         ShowToast("Profile not found");
@@ -203,6 +207,10 @@ bool AuraController::BeginSetPinPrompt(const std::string& uid8) {
 }
 
 bool AuraController::ClearProfilePin(const std::string& uid8) {
+    if (_state.profilesManifestCorrupt) {
+        ShowToast("profiles.json corrupt — cannot modify profile");
+        return false;
+    }
     for (auto& p : _state.profilesManifest.profiles) {
         if (p.uid8 == uid8) {
             if (p.pinCombo.empty()) return false;
@@ -227,6 +235,11 @@ bool AuraController::PushPinInput(char keyChar) {
     if (_state.pinEntryBuffer.size() < 4) return false;
 
     if (_state.pinSetupMode) {
+        if (_state.profilesManifestCorrupt) {
+            CancelPinPrompt();
+            ShowToast("profiles.json corrupt — cannot modify profile");
+            return false;
+        }
         std::string targetUid = _state.pendingPinUid8;
         std::string newPin = _state.pinEntryBuffer;
         for (auto& p : _state.profilesManifest.profiles) {
@@ -264,6 +277,10 @@ bool AuraController::CreateProfile(
     uint8_t avatarId,
     const std::string& pinCombo) {
 
+    if (_state.profilesManifestCorrupt) {
+        ShowToast("profiles.json corrupt — cannot create profile");
+        return false;
+    }
     if (_state.profilesManifest.profiles.size() >= 8) {
         ShowToast("Max 8 profiles reached");
         return false;
@@ -302,6 +319,10 @@ bool AuraController::CopyOrMoveDsSaveBetweenProfiles(
     bool moveFile,
     std::string& outError) {
 
+    if (_state.profilesManifestCorrupt) {
+        outError = "profiles.json corrupt — save transfer disabled";
+        return false;
+    }
     if (title.platform != PlatformKind::NdsSd || title.ndsPath.empty()) {
         outError = "Only DS SD ROM saves can be copied/moved";
         return false;
@@ -321,23 +342,25 @@ bool AuraController::CopyOrMoveDsSaveBetweenProfiles(
         return false;
     }
 
-    char srcRel[256]{};
-    char dstRel[256]{};
-    if (!aura_resolve_effective_ds_sav_path(
+    char srcRel[AURA_MAX_SAVE_PATH]{};
+    char dstRel[AURA_MAX_SAVE_PATH]{};
+    if (!aura_resolve_ds_slot_save_path(
             fromProf->isOwner,
             fromProf->uid8.c_str(),
             title.productCode.c_str(),
             title.ndsPath.c_str(),
+            title.saveSlot,
             srcRel,
             sizeof(srcRel))) {
         outError = "Failed resolving source DS save path";
         return false;
     }
-    if (!aura_resolve_effective_ds_sav_path(
+    if (!aura_resolve_ds_slot_save_path(
             toProf->isOwner,
             toProf->uid8.c_str(),
             title.productCode.c_str(),
             title.ndsPath.c_str(),
+            title.saveSlot,
             dstRel,
             sizeof(dstRel))) {
         outError = "Failed resolving target DS save path";
@@ -346,23 +369,69 @@ bool AuraController::CopyOrMoveDsSaveBetweenProfiles(
 
     std::string srcFull = JoinProfileSdPath(_state.profileSdRoot, srcRel);
     std::string dstFull = JoinProfileSdPath(_state.profileSdRoot, dstRel);
-    if (!aura_fs_file_exists(srcFull.c_str()) && !fromProf->isOwner) {
-        char legacyRel[256]{};
-        if (aura_resolve_legacy_crc8_save(
+    const AuraProbeStatus srcProbe = aura_fs_probe_file(srcFull.c_str());
+    if (srcProbe == AURA_PROBE_ERROR) {
+        outError = "Failed probing source DS .sav";
+        return false;
+    }
+    if (srcProbe == AURA_PROBE_ABSENT && !fromProf->isOwner && title.saveSlot == 0) {
+        char candidates[4][AURA_MAX_SAVE_PATH]{};
+        size_t candCount = 0;
+        if (aura_enumerate_legacy_crc8_saves(
                 fromProf->uid8.c_str(),
                 title.productCode.c_str(),
                 title.ndsPath.c_str(),
-                legacyRel,
-                sizeof(legacyRel))) {
-            std::string legacyFull = JoinProfileSdPath(_state.profileSdRoot, legacyRel);
-            if (aura_fs_file_exists(legacyFull.c_str())) {
-                srcFull = std::move(legacyFull);
+                candidates,
+                4,
+                &candCount)) {
+            std::vector<std::string> foundLegacy;
+            for (size_t ci = 0; ci < candCount; ++ci) {
+                std::string legacyFull = JoinProfileSdPath(_state.profileSdRoot, candidates[ci]);
+                const AuraProbeStatus p = aura_fs_probe_file(legacyFull.c_str());
+                if (p == AURA_PROBE_ERROR) {
+                    outError = "Failed probing legacy CRC-8 DS .sav";
+                    return false;
+                }
+                if (p == AURA_PROBE_REGULAR) {
+                    foundLegacy.push_back(std::move(legacyFull));
+                }
+            }
+            if (foundLegacy.size() > 1) {
+                outError = "Conflicting legacy CRC-8 DS saves found";
+                return false;
+            }
+            if (foundLegacy.size() == 1) {
+                srcFull = std::move(foundLegacy[0]);
             }
         }
     }
-    if (!aura_fs_file_exists(srcFull.c_str())) {
+    if (aura_fs_probe_file(srcFull.c_str()) != AURA_PROBE_REGULAR) {
         outError = "Source DS .sav file does not exist";
         return false;
+    }
+    if (!fromProf->isOwner) {
+        const AuraSaveBindResult srcBind =
+            aura_check_or_bind_ds_save_rom(srcFull.c_str(), title.ndsPath.c_str(), false);
+        if (srcBind == AURA_BIND_COLLISION) {
+            outError = "Source DS save path collision with another ROM";
+            return false;
+        }
+        if (srcBind == AURA_BIND_ERROR) {
+            outError = "Failed verifying source DS save ROM binding";
+            return false;
+        }
+    }
+    if (!toProf->isOwner) {
+        const AuraSaveBindResult dstBind =
+            aura_check_or_bind_ds_save_rom(dstFull.c_str(), title.ndsPath.c_str(), false);
+        if (dstBind == AURA_BIND_COLLISION) {
+            outError = "Target DS save path collision with another ROM";
+            return false;
+        }
+        if (dstBind == AURA_BIND_ERROR) {
+            outError = "Failed verifying target DS save ROM binding";
+            return false;
+        }
     }
 
     std::string srcSha;
@@ -401,6 +470,12 @@ bool AuraController::CopyOrMoveDsSaveBetweenProfiles(
     std::string verifiedDstSha;
     if (!aura::ComputeFileSha256Hex(dstFull, verifiedDstSha) || verifiedDstSha != srcSha) {
         outError = "Target .sav verification mismatch after copy; source kept intact";
+        return false;
+    }
+
+    if (!toProf->isOwner &&
+        aura_check_or_bind_ds_save_rom(dstFull.c_str(), title.ndsPath.c_str(), true) == AURA_BIND_ERROR) {
+        outError = "Copied save, but failed writing target DS ROM binding";
         return false;
     }
 
@@ -444,18 +519,18 @@ bool AuraController::IsSharedSaveTitle(const TitleEntry& entry) {
 
 void AuraController::InitDefaultDemoLibrary() {
     std::vector<TitleEntry> demo = {
-        {0x00040000000EC300ULL, 1, "A Link Between Worlds", "Nintendo · 3DS", "", "CTR-P-BZLE", PlatformKind::Ctr3ds, 684ULL * 1024 * 1024, 31, 1450, 1, true,  true,  false, aura::Rgb8(255, 197, 107), {}, "", {}, aura::BacklogRibbon::Beaten},
-        {0x0004000000086300ULL, 1, "Animal Crossing: NL",   "Nintendo · 3DS", "", "CTR-P-EGDE", PlatformKind::Ctr3ds, 812ULL * 1024 * 1024, 94, 4120, 1, true,  false, false, aura::Rgb8(110, 227, 174), {}, "", {}, aura::BacklogRibbon::Playing},
-        {0x0004000000030800ULL, 1, "Mario Kart 7",          "Nintendo · 3DS", "", "CTR-P-AMKE", PlatformKind::Ctr3ds, 640ULL * 1024 * 1024, 27, 1145, 1, false, true,  false, aura::Rgb8(255, 123, 142), {}, "", {}, aura::BacklogRibbon::Completed100},
-        {0x00040000000A0500ULL, 1, "Fire Emblem Awakening", "Intelligent Sys · 3DS", "", "CTR-P-AFEE", PlatformKind::Ctr3ds, 1140ULL * 1024 * 1024, 22, 2475, 2, true, true, false, aura::Rgb8(108, 184, 255), {}, "", {}, aura::BacklogRibbon::Playing},
-        {0ULL, 1, "Electroplankton", "Nintendo · nds-bootstrap", "/roms/nds/Electroplankton.nds", "NTR-AENE", PlatformKind::NdsSd, 16ULL * 1024 * 1024, 18, 390, 1, false, true, false, aura::Rgb8(99, 220, 232), {}, "", {}, aura::BacklogRibbon::None},
-        {0ULL, 1, "Chrono Trigger DS", "Square Enix · nds-bootstrap", "/roms/nds/Chrono Trigger.nds", "NTR-YQUE", PlatformKind::NdsSd, 128ULL * 1024 * 1024, 11, 860, 1, false, false, false, aura::Rgb8(255, 142, 184), {}, "", {}, aura::BacklogRibbon::Backlog},
-        {0x000400000F701200ULL, 1, "The Minish Cap",        "Capcom · GBA VC", "", "CTR-P-AGBE", PlatformKind::VirtualConsole, 16ULL * 1024 * 1024, 8, 585, 1, false, false, false, aura::Rgb8(155, 229, 100), {}, "", {}, aura::BacklogRibbon::Beaten},
-        {0x00040000001BFB00ULL, 1, "Metroid: Samus Returns","MercurySteam · 3DS", "", "CTR-P-A9AE", PlatformKind::Ctr3ds, 710ULL * 1024 * 1024, 0, 0, 1, false, false, true, aura::Rgb8(255, 165, 99), {}, "", {}, aura::BacklogRibbon::Backlog},
-        {0x0004000000030100ULL, 1, "Kid Icarus: Uprising",  "Project Sora · 3DS", "", "CTR-P-AKDE", PlatformKind::Ctr3ds, 1580ULL * 1024 * 1024, 15, 770, 1, false, false, false, aura::Rgb8(184, 146, 255), {}, "", {}, aura::BacklogRibbon::None},
-        {0x000400000018A400ULL, 1, "Rhythm Heaven Megamix", "Nintendo · 3DS", "", "CTR-P-BRHE", PlatformKind::Ctr3ds, 390ULL * 1024 * 1024, 14, 490, 1, true, false, false, aura::Rgb8(255, 158, 138), {}, "", {}, aura::BacklogRibbon::Completed100},
-        {0ULL, 2, "Lumen Multi-Switcher", "Slot-1 Flashcart", "/LUMEN_SWITCHER.nds", "SLOT-LUMN", PlatformKind::Slot1Cart, 224ULL * 1024, 9, 95, 1, false, false, false, aura::Rgb8(184, 146, 255), {}, "", {}, aura::BacklogRibbon::None},
-        {0x000400000EC10000ULL, 1, "Checkpoint Saves",      "Homebrew · 3DS", "", "CTR-P-CHKP", PlatformKind::Homebrew, 4ULL * 1024 * 1024, 6, 40, 1, false, false, false, aura::Rgb8(124, 227, 216), {}, "/3ds/Checkpoint/Checkpoint.3dsx", {}, aura::BacklogRibbon::None},
+        {0x00040000000EC300ULL, 1, "A Link Between Worlds", "Nintendo · 3DS", "", "CTR-P-BZLE", PlatformKind::Ctr3ds, 684ULL * 1024 * 1024, 31, 1450, 0, true,  true,  false, aura::Rgb8(255, 197, 107), {}, "", {}, aura::BacklogRibbon::Beaten},
+        {0x0004000000086300ULL, 1, "Animal Crossing: NL",   "Nintendo · 3DS", "", "CTR-P-EGDE", PlatformKind::Ctr3ds, 812ULL * 1024 * 1024, 94, 4120, 0, true,  false, false, aura::Rgb8(110, 227, 174), {}, "", {}, aura::BacklogRibbon::Playing},
+        {0x0004000000030800ULL, 1, "Mario Kart 7",          "Nintendo · 3DS", "", "CTR-P-AMKE", PlatformKind::Ctr3ds, 640ULL * 1024 * 1024, 27, 1145, 0, false, true,  false, aura::Rgb8(255, 123, 142), {}, "", {}, aura::BacklogRibbon::Completed100},
+        {0x00040000000A0500ULL, 1, "Fire Emblem Awakening", "Intelligent Sys · 3DS", "", "CTR-P-AFEE", PlatformKind::Ctr3ds, 1140ULL * 1024 * 1024, 22, 2475, 1, true, true, false, aura::Rgb8(108, 184, 255), {}, "", {}, aura::BacklogRibbon::Playing},
+        {0ULL, 1, "Electroplankton", "Nintendo · nds-bootstrap", "/roms/nds/Electroplankton.nds", "NTR-AENE", PlatformKind::NdsSd, 16ULL * 1024 * 1024, 18, 390, 0, false, true, false, aura::Rgb8(99, 220, 232), {}, "", {}, aura::BacklogRibbon::None},
+        {0ULL, 1, "Chrono Trigger DS", "Square Enix · nds-bootstrap", "/roms/nds/Chrono Trigger.nds", "NTR-YQUE", PlatformKind::NdsSd, 128ULL * 1024 * 1024, 11, 860, 0, false, false, false, aura::Rgb8(255, 142, 184), {}, "", {}, aura::BacklogRibbon::Backlog},
+        {0x000400000F701200ULL, 1, "The Minish Cap",        "Capcom · GBA VC", "", "CTR-P-AGBE", PlatformKind::VirtualConsole, 16ULL * 1024 * 1024, 8, 585, 0, false, false, false, aura::Rgb8(155, 229, 100), {}, "", {}, aura::BacklogRibbon::Beaten},
+        {0x00040000001BFB00ULL, 1, "Metroid: Samus Returns","MercurySteam · 3DS", "", "CTR-P-A9AE", PlatformKind::Ctr3ds, 710ULL * 1024 * 1024, 0, 0, 0, false, false, true, aura::Rgb8(255, 165, 99), {}, "", {}, aura::BacklogRibbon::Backlog},
+        {0x0004000000030100ULL, 1, "Kid Icarus: Uprising",  "Project Sora · 3DS", "", "CTR-P-AKDE", PlatformKind::Ctr3ds, 1580ULL * 1024 * 1024, 15, 770, 0, false, false, false, aura::Rgb8(184, 146, 255), {}, "", {}, aura::BacklogRibbon::None},
+        {0x000400000018A400ULL, 1, "Rhythm Heaven Megamix", "Nintendo · 3DS", "", "CTR-P-BRHE", PlatformKind::Ctr3ds, 390ULL * 1024 * 1024, 14, 490, 0, true, false, false, aura::Rgb8(255, 158, 138), {}, "", {}, aura::BacklogRibbon::Completed100},
+        {0ULL, 2, "Lumen Multi-Switcher", "Slot-1 Flashcart", "/LUMEN_SWITCHER.nds", "SLOT-LUMN", PlatformKind::Slot1Cart, 224ULL * 1024, 9, 95, 0, false, false, false, aura::Rgb8(184, 146, 255), {}, "", {}, aura::BacklogRibbon::None},
+        {0x000400000EC10000ULL, 1, "Checkpoint Saves",      "Homebrew · 3DS", "", "CTR-P-CHKP", PlatformKind::Homebrew, 4ULL * 1024 * 1024, 6, 40, 0, false, false, false, aura::Rgb8(124, 227, 216), {}, "/3ds/Checkpoint/Checkpoint.3dsx", {}, aura::BacklogRibbon::None},
     };
     if (_state.shelves.empty()) {
         _state.shelves = {
@@ -746,22 +821,38 @@ void AuraController::GoBack() {
         CancelPinPrompt();
         return;
     }
-    if (_state.pendingSharedLaunchConsent.has_value()) {
-        _state.pendingSharedLaunchConsent.reset();
-        _state.sharedLaunchConsented = false;
-        return;
-    }
-    if (_state.pendingCiaConfirm.has_value()) {
-        DeclinePendingCiaInstall();
-        return;
-    }
-    if (_state.pendingRestoreConfirm.has_value()) {
-        _state.pendingRestoreConfirm.reset();
-        return;
-    }
-    if (_state.pendingUninstallConfirm.has_value()) {
-        _state.pendingUninstallConfirm.reset();
-        return;
+    switch (_state.TopActiveModal()) {
+        case ActiveModalKind::CiaConfirm:
+            DeclinePendingCiaInstall();
+            return;
+        case ActiveModalKind::RestoreConfirm:
+            _state.pendingRestoreConfirm.reset();
+            return;
+        case ActiveModalKind::UninstallConfirm:
+            _state.pendingUninstallConfirm.reset();
+            return;
+        case ActiveModalKind::SharedLaunchConsent:
+            _state.pendingSharedLaunchConsent.reset();
+            _state.sharedLaunchConsented = false;
+            return;
+        case ActiveModalKind::FreshSaveConfirm:
+            _state.pendingFreshSaveConfirm.reset();
+            _state.freshSaveConsented = false;
+            return;
+        case ActiveModalKind::ExternalImportConfirm:
+            _state.pendingExternalImportConfirm.reset();
+            return;
+        case ActiveModalKind::CartSpotlight:
+            _state.cartSpotlight.reset();
+            return;
+        case ActiveModalKind::PushConfirm:
+            _state.requestDeclinePush = true;
+            return;
+        case ActiveModalKind::QrConfirm:
+            _state.pendingQrConfirm.reset();
+            return;
+        case ActiveModalKind::None:
+            break;
     }
     if (_state.view == AppView::GameDrawer && _state.drawerDetailsOpen) {
         _state.drawerDetailsOpen = false;
@@ -791,9 +882,11 @@ bool AuraController::ToggleFavorite() {
 
 uint8_t AuraController::CycleSaveSlot() {
     TitleEntry* t = SelectedTitleMutable();
-    if (!t) return 1;
-    t->saveSlot = static_cast<uint8_t>((t->saveSlot % 4) + 1);
-    ShowToast("Active Save Slot " + std::to_string(t->saveSlot));
+    if (!t) return 0;
+    t->saveSlot = static_cast<uint8_t>((t->saveSlot + 1) % 4);
+    ShowToast(t->saveSlot == 0
+        ? "Active Save Slot 0 (.sav)"
+        : ("Active Save Slot " + std::to_string(t->saveSlot) + " (.sav" + std::to_string(t->saveSlot) + ")"));
     return t->saveSlot;
 }
 
@@ -1026,8 +1119,10 @@ void AuraController::SelectThemeByIndex(size_t idx) {
         _state.theme = themes[idx];
         _state.settings.themeId = _state.theme.id;
         _state.settings.darkModeOverride = 0;
-        ActiveProfileMutable().themeId = _state.theme.id;
-        _state.requestSaveProfiles = true;
+        if (!_state.profilesManifestCorrupt) {
+            ActiveProfileMutable().themeId = _state.theme.id;
+            _state.requestSaveProfiles = true;
+        }
         ShowToast("Theme: " + _state.theme.name);
     }
 }
@@ -1084,8 +1179,10 @@ const LoadedBackdropEffect* AuraController::ActiveBackdropEffect() const {
 bool AuraController::SelectBackdropEffectByIndex(size_t idx) {
     if (idx >= _state.backdropEffects.size()) return false;
     _state.settings.backdropFxId = _state.backdropEffects[idx].spec.id;
-    ActiveProfileMutable().backdropFxId = _state.settings.backdropFxId;
-    _state.requestSaveProfiles = true;
+    if (!_state.profilesManifestCorrupt) {
+        ActiveProfileMutable().backdropFxId = _state.settings.backdropFxId;
+        _state.requestSaveProfiles = true;
+    }
     ShowToast("Backdrop FX: " + _state.backdropEffects[idx].spec.name);
     return true;
 }
@@ -1259,6 +1356,10 @@ const TitleEntry* AuraController::SurpriseMe(uint32_t seedOverride) {
 
 bool AuraController::RequestLaunchSelected() {
     if (_state.HasBlockingModal()) return false;
+    if (_state.profilesManifestCorrupt) {
+        ShowToast("profiles.json corrupt — launches disabled to protect saves");
+        return false;
+    }
     TitleEntry* t = SelectedTitleMutable();
     if (!t) return false;
     if (t->giftWrapped && _state.view != AppView::GiftUnwrap) {
@@ -1268,6 +1369,7 @@ bool AuraController::RequestLaunchSelected() {
     }
     t->playCount += 1;
     _state.sharedLaunchConsented = false;
+    _state.freshSaveConsented = false;
     _state.pendingLaunch = *t;
     ShowToast("Launching " + t->name + "...");
     return true;
@@ -1292,6 +1394,18 @@ bool AuraController::StageReceivedCiaForConfirmation(
     bool deleteAfterInstall,
     std::string& outError) {
 
+    if (_state.pendingCiaConfirm.has_value()) {
+        outError = "Another CIA confirmation is already active";
+        return false;
+    }
+
+    std::array<uint8_t, 32> parsedSha{};
+    if (!ParseHexSha256(sha256Hex, parsedSha)) {
+        outError = "Missing or invalid CIA SHA-256 digest";
+        ShowToast(outError, 180);
+        return false;
+    }
+
     CiaMetadata meta{};
     if (!InspectCiaFileMetadata(savedPath, meta, outError)) {
         if (outError.empty()) outError = "Corrupt or invalid CIA metadata";
@@ -1308,7 +1422,7 @@ bool AuraController::StageReceivedCiaForConfirmation(
     confirm.actualTitleId = meta.titleId;
     confirm.titleVersion = meta.titleVersion;
     confirm.fileSize = meta.fileSize;
-    confirm.sha256Hex = sha256Hex;
+    confirm.sha256Hex = Sha256ToHex(parsedSha);
     confirm.titleIdMismatch = (declaredTitleId != 0 && meta.titleId != declaredTitleId);
     confirm.deleteAfterInstall = deleteAfterInstall;
     _state.pendingCiaConfirm = std::move(confirm);
@@ -1319,8 +1433,17 @@ bool AuraController::StageReceivedCiaForConfirmation(
 
 bool AuraController::ApprovePendingCiaInstall() {
     if (!_state.pendingCiaConfirm.has_value()) return false;
-    _state.deleteCiaAfterInstall = _state.pendingCiaConfirm->deleteAfterInstall;
-    _state.pendingCiaInstallPath = _state.pendingCiaConfirm->path;
+    const auto& c = *_state.pendingCiaConfirm;
+    _state.deleteCiaAfterInstall = c.deleteAfterInstall;
+    _state.pendingCiaInstallPath = c.path;
+    _state.pendingApprovedCiaInstall = ApprovedCiaInstall{
+        c.path,
+        c.sha256Hex,
+        c.actualTitleId,
+        c.titleVersion,
+        c.fileSize,
+        c.deleteAfterInstall,
+    };
     _state.pendingCiaConfirm.reset();
     _state.requestApproveCiaInstall = false;
     _state.requestDeclineCiaInstall = false;
@@ -1378,42 +1501,32 @@ aura::Rgb8 AuraController::EffectiveAccentInk() const {
     return aura::ContrastAccentInk(_state.theme.primaryColor, IsLightTheme());
 }
 
-std::string AuraController::BuildNdsBootstrapIni(
+std::string AuraController::BuildNdsBootstrapIniWithSavePath(
     const TitleEntry& entry,
     bool widescreen,
-    bool isOwner,
-    const std::string& uid8) {
+    const std::string& resolvedSavePath) {
 
-    char canonRom[256]{};
-    std::string ndsRel;
-    if (!entry.ndsPath.empty() && aura_canonicalize_rom_path(entry.ndsPath.c_str(), canonRom, sizeof(canonRom))) {
-        ndsRel = canonRom;
-    } else {
-        const char* rawRel = aura_strip_drive_prefix(entry.ndsPath.c_str());
-        ndsRel = (rawRel && rawRel[0]) ? rawRel : "/roms/nds/game.nds";
-        if (ndsRel.front() != '/') ndsRel.insert(ndsRel.begin(), '/');
+    if (entry.ndsPath.empty() || resolvedSavePath.empty()) return {};
+
+    char canonRom[AURA_MAX_SAVE_PATH]{};
+    if (!aura_canonicalize_rom_path(entry.ndsPath.c_str(), canonRom, sizeof(canonRom))) {
+        return {};
     }
+    std::string ndsRel(canonRom);
     for (char& c : ndsRel) {
         if (c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
-            c = '_';
+            return {};
         }
     }
 
-    char resolvedSav[192]{};
-    if (!aura_resolve_effective_ds_sav_path(
-            isOwner,
-            uid8.c_str(),
-            entry.productCode.c_str(),
-            ndsRel.c_str(),
-            resolvedSav,
-            sizeof(resolvedSav))) {
-        std::snprintf(resolvedSav, sizeof(resolvedSav), "/_aura/saves/fallback.sav");
+    char canonSav[AURA_MAX_SAVE_PATH]{};
+    if (!aura_canonicalize_rom_path(resolvedSavePath.c_str(), canonSav, sizeof(canonSav))) {
+        return {};
     }
-
-    std::string cleanSav(resolvedSav);
+    std::string cleanSav(canonSav);
     for (char& c : cleanSav) {
         if (c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
-            c = '_';
+            return {};
         }
     }
 
@@ -1427,6 +1540,33 @@ std::string AuraController::BuildNdsBootstrapIni(
         << "BOOST_VRAM = 1\n"
         << "WIDESCREEN = " << (widescreen ? 1 : 0) << "\n";
     return oss.str();
+}
+
+std::string AuraController::BuildNdsBootstrapIni(
+    const TitleEntry& entry,
+    bool widescreen,
+    bool isOwner,
+    const std::string& uid8) {
+
+    if (entry.ndsPath.empty()) return {};
+    char canonRom[AURA_MAX_SAVE_PATH]{};
+    if (!aura_canonicalize_rom_path(entry.ndsPath.c_str(), canonRom, sizeof(canonRom))) {
+        return {};
+    }
+
+    char resolvedSav[AURA_MAX_SAVE_PATH]{};
+    if (!aura_resolve_ds_slot_save_path(
+            isOwner,
+            uid8.c_str(),
+            entry.productCode.c_str(),
+            canonRom,
+            entry.saveSlot,
+            resolvedSav,
+            sizeof(resolvedSav))) {
+        return {};
+    }
+
+    return BuildNdsBootstrapIniWithSavePath(entry, widescreen, resolvedSav);
 }
 
 std::string AuraController::FormatBytesHuman(uint64_t bytes) {

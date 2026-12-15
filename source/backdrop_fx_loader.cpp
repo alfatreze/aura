@@ -66,20 +66,29 @@ int32_t ReadS32Le(const uint8_t* p) {
     return static_cast<int32_t>(ReadU32Le(p));
 }
 
-bool DecodeBmpRgba4444(const std::string& path, int& outW, int& outH, std::vector<uint16_t>& outPixels) {
-    std::string raw = ReadSmallFile(path, kMaxSpriteFileBytes);
-    if (raw.size() < 54) return false;
-    const uint8_t* d = reinterpret_cast<const uint8_t*>(raw.data());
+bool ProbeBmpDims(const std::string& path, int& outW, int& outH) {
+    outW = 0;
+    outH = 0;
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0 || S_ISDIR(st.st_mode) ||
+        st.st_size < 54 || static_cast<size_t>(st.st_size) > kMaxSpriteFileBytes) {
+        return false;
+    }
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    uint8_t d[54]{};
+    const size_t got = std::fread(d, 1, sizeof(d), f);
+    std::fclose(f);
+    if (got != sizeof(d)) return false;
     if (d[0] != 'B' || d[1] != 'M') return false;
 
     uint32_t pixelOff = ReadU32Le(d + 10);
     uint32_t dibSz = ReadU32Le(d + 14);
-    if (dibSz < 40 || pixelOff >= raw.size()) return false;
+    if (dibSz < 40 || pixelOff >= static_cast<uint64_t>(st.st_size)) return false;
 
     int32_t w = ReadS32Le(d + 18);
     int32_t hSigned = ReadS32Le(d + 22);
-    bool topDown = (hSigned < 0);
-    int32_t h = topDown ? -hSigned : hSigned;
+    int32_t h = (hSigned < 0) ? -hSigned : hSigned;
     uint16_t bpp = ReadU16Le(d + 28);
     uint32_t comp = ReadU32Le(d + 30);
 
@@ -91,7 +100,30 @@ bool DecodeBmpRgba4444(const std::string& path, int& outW, int& outH, std::vecto
     if ((bpp != 24 && bpp != 32) || (comp != 0 && comp != 3)) {
         return false;
     }
+    size_t rowBytes = (bpp == 24)
+        ? ((static_cast<size_t>(w) * 3u + 3u) & ~3u)
+        : (static_cast<size_t>(w) * 4u);
+    if (pixelOff + rowBytes * static_cast<size_t>(h) > static_cast<size_t>(st.st_size)) {
+        return false;
+    }
+    outW = w;
+    outH = h;
+    return true;
+}
 
+bool DecodeBmpRgba4444(const std::string& path, int& outW, int& outH, std::vector<uint16_t>& outPixels) {
+    int pw = 0, ph = 0;
+    if (!ProbeBmpDims(path, pw, ph)) return false;
+    std::string raw = ReadSmallFile(path, kMaxSpriteFileBytes);
+    if (raw.size() < 54) return false;
+    const uint8_t* d = reinterpret_cast<const uint8_t*>(raw.data());
+
+    uint32_t pixelOff = ReadU32Le(d + 10);
+    int32_t w = pw;
+    int32_t hSigned = ReadS32Le(d + 22);
+    bool topDown = (hSigned < 0);
+    int32_t h = ph;
+    uint16_t bpp = ReadU16Le(d + 28);
     size_t rowBytes = (bpp == 24)
         ? ((static_cast<size_t>(w) * 3u + 3u) & ~3u)
         : (static_cast<size_t>(w) * 4u);
@@ -118,7 +150,57 @@ bool DecodeBmpRgba4444(const std::string& path, int& outW, int& outH, std::vecto
 }
 
 #ifdef __3DS__
+bool ProbePngDims(const std::string& path, int& outW, int& outH) {
+    outW = 0;
+    outH = 0;
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0 || S_ISDIR(st.st_mode) ||
+        st.st_size < 24 || static_cast<size_t>(st.st_size) > kMaxSpriteFileBytes) {
+        return false;
+    }
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    uint8_t sig[8]{};
+    if (std::fread(sig, 1, 8, f) != 8 || png_sig_cmp(sig, 0, 8) != 0) {
+        std::fclose(f);
+        return false;
+    }
+    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    if (!png) {
+        std::fclose(f);
+        return false;
+    }
+    png_infop info = png_create_info_struct(png);
+    if (!info) {
+        png_destroy_read_struct(&png, nullptr, nullptr);
+        std::fclose(f);
+        return false;
+    }
+    if (setjmp(png_jmpbuf(png))) {
+        png_destroy_read_struct(&png, &info, nullptr);
+        std::fclose(f);
+        return false;
+    }
+    png_init_io(png, f);
+    png_set_sig_bytes(png, 8);
+    png_read_info(png, info);
+    int w = static_cast<int>(png_get_image_width(png, info));
+    int h = static_cast<int>(png_get_image_height(png, info));
+    png_destroy_read_struct(&png, &info, nullptr);
+    std::fclose(f);
+    if (w <= 0 || h <= 0 ||
+        w > aura::BackdropEffectSpec::kMaxSpriteDim ||
+        h > aura::BackdropEffectSpec::kMaxSpriteDim) {
+        return false;
+    }
+    outW = w;
+    outH = h;
+    return true;
+}
+
 bool DecodePngRgba4444(const std::string& path, int& outW, int& outH, std::vector<uint16_t>& outPixels) {
+    int pw = 0, ph = 0;
+    if (!ProbePngDims(path, pw, ph)) return false;
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return false;
     uint8_t sig[8]{};
@@ -189,11 +271,17 @@ bool DecodePngRgba4444(const std::string& path, int& outW, int& outH, std::vecto
 }
 #endif
 
-void TryLoadPackSprite(LoadedBackdropEffect& fx) {
-    if (fx.dirPath.empty()) return;
+void TryLoadPackSprite(LoadedBackdropEffect& fx, size_t remainingBudgetBytes) {
+    if (fx.dirPath.empty() || remainingBudgetBytes == 0) return;
     for (const auto& layer : fx.spec.layers) {
         if (layer.kind != aura::FxLayerKind::Particles || layer.spriteFile.empty()) continue;
         std::string spPath = fx.dirPath + "/" + layer.spriteFile;
+        int pw = 0, ph = 0;
+        if (!ProbeSpriteDims(spPath, pw, ph)) continue;
+        const size_t expectedBytes = static_cast<size_t>(pw) * static_cast<size_t>(ph) * sizeof(uint16_t);
+        if (expectedBytes == 0 || expectedBytes > remainingBudgetBytes) {
+            return;  // P1-08: Reject before allocating pixel buffer
+        }
         int w = 0, h = 0;
         std::vector<uint16_t> px;
         if (LoadSpriteRgba4444(spPath, w, h, px)) {
@@ -212,20 +300,25 @@ bool DirExists(const std::string& path) {
 
 bool RemoveDirRecursiveFx(const std::string& path) {
     DIR* dir = opendir(path.c_str());
-    if (!dir) return true;
+    if (!dir) return errno == ENOENT;
+    bool allOk = true;
     struct dirent* ent = nullptr;
     while ((ent = readdir(dir)) != nullptr) {
         if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
         std::string child = path + "/" + ent->d_name;
         struct stat st{};
-        if (stat(child.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
-            RemoveDirRecursiveFx(child);
+        if (lstat(child.c_str(), &st) != 0) {
+            allOk = false;
+            continue;
+        }
+        if (S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) {
+            if (!RemoveDirRecursiveFx(child)) allOk = false;
         } else {
-            std::remove(child.c_str());
+            if (std::remove(child.c_str()) != 0) allOk = false;
         }
     }
     closedir(dir);
-    return rmdir(path.c_str()) == 0;
+    return allOk && (rmdir(path.c_str()) == 0);
 }
 
 void RestoreOrphanBackupDirs(const std::string& rootStr) {
@@ -250,7 +343,9 @@ void RestoreOrphanBackupDirs(const std::string& rootStr) {
         std::string liveDir = rootStr + "/" + id;
         std::string bakDir = rootStr + "/" + bak;
         if (!DirExists(liveDir)) {
-            std::rename(bakDir.c_str(), liveDir.c_str());
+            if (std::rename(bakDir.c_str(), liveDir.c_str()) != 0) {
+                continue;
+            }
         }
     }
 }
@@ -312,14 +407,8 @@ void ScanDirectoryPacks(
                 break;
             }
         }
-        TryLoadPackSprite(fx);
-        size_t fxBytes = fx.spriteRgba4444.size() * sizeof(uint16_t);
-        if (fxBytes > 0 && currentTotal + fxBytes > maxSpriteBytes) {
-            fx.spriteW = 0;
-            fx.spriteH = 0;
-            fx.spriteRgba4444.clear();
-            fx.spriteRgba4444.shrink_to_fit();
-        }
+        const size_t remaining = (maxSpriteBytes > currentTotal) ? (maxSpriteBytes - currentTotal) : 0;
+        TryLoadPackSprite(fx, remaining);
 
         bool replaced = false;
         for (auto& existing : out) {
@@ -336,6 +425,20 @@ void ScanDirectoryPacks(
 }
 
 }  // namespace
+
+bool ProbeSpriteDims(const std::string& path, int& outW, int& outH) {
+    outW = 0;
+    outH = 0;
+    if (EndsWithInsensitive(path, ".bmp")) {
+        return ProbeBmpDims(path, outW, outH);
+    }
+#ifdef __3DS__
+    if (EndsWithInsensitive(path, ".png")) {
+        return ProbePngDims(path, outW, outH);
+    }
+#endif
+    return false;
+}
 
 bool LoadSpriteRgba4444(const std::string& path, int& outW, int& outH, std::vector<uint16_t>& outPixels) {
     outW = 0;
@@ -365,14 +468,9 @@ std::vector<LoadedBackdropEffect> ScanBackdropEffects(
         fx.isBuiltIn = true;
         if (!romfsRoot.empty()) {
             fx.dirPath = std::string(romfsRoot) + "/" + fx.spec.id;
-            TryLoadPackSprite(fx);
-            size_t fxBytes = fx.spriteRgba4444.size() * sizeof(uint16_t);
-            if (fxBytes > 0 && ComputeTotalSpriteBytes(out) + fxBytes > maxSpriteBytes) {
-                fx.spriteW = 0;
-                fx.spriteH = 0;
-                fx.spriteRgba4444.clear();
-                fx.spriteRgba4444.shrink_to_fit();
-            }
+            const size_t used = ComputeTotalSpriteBytes(out);
+            const size_t remaining = (maxSpriteBytes > used) ? (maxSpriteBytes - used) : 0;
+            TryLoadPackSprite(fx, remaining);
         }
         out.push_back(std::move(fx));
     }
@@ -382,9 +480,11 @@ std::vector<LoadedBackdropEffect> ScanBackdropEffects(
     return out;
 }
 
-bool CommitStagedEffectBundle(
+bool CommitStagedEffectBundleGen(
     const std::string& effectsRoot,
     const std::string& effectId,
+    const std::string& stagingDir,
+    const std::vector<StagedEffectSprite>& stagedSprites,
     std::string& outError) {
 
     outError.clear();
@@ -393,7 +493,6 @@ bool CommitStagedEffectBundle(
         return false;
     }
 
-    const std::string stagingDir = effectsRoot + "/.staging/" + effectId;
     const std::string liveDir = effectsRoot + "/" + effectId;
     const std::string bakDir = effectsRoot + "/" + effectId + ".bak";
     const std::string stagedJsonPath = stagingDir + "/effect.json";
@@ -420,7 +519,8 @@ bool CommitStagedEffectBundle(
         return false;
     }
 
-    // Validate all referenced sprites (copying unmodified sprites from liveDir when absent in staging).
+    // P1-12: Require every referenced sprite inside THIS staging generation and verify its SHA-256 manifest;
+    // NEVER pull unverified or stale sprites from liveDir!
     for (const auto& layer : spec.layers) {
         if (layer.kind != aura::FxLayerKind::Particles || layer.shape != aura::FxParticleShape::Sprite) {
             continue;
@@ -430,35 +530,54 @@ bool CommitStagedEffectBundle(
             return false;
         }
         const std::string stagedSprite = stagingDir + "/" + layer.spriteFile;
-        if (!aura_fs_file_exists(stagedSprite.c_str())) {
-            const std::string liveSprite = liveDir + "/" + layer.spriteFile;
-            if (!aura_fs_file_exists(liveSprite.c_str())) {
-                outError = "Missing referenced sprite: " + layer.spriteFile;
-                return false;
+        if (aura_fs_probe_file(stagedSprite.c_str()) != AURA_PROBE_REGULAR) {
+            outError = "Missing referenced sprite in staged generation: " + layer.spriteFile;
+            return false;
+        }
+        if (!stagedSprites.empty()) {
+            const StagedEffectSprite* foundManifest = nullptr;
+            for (const auto& ss : stagedSprites) {
+                if (ss.filename == layer.spriteFile) {
+                    foundManifest = &ss;
+                    break;
+                }
             }
-            if (!aura_atomic_copy_file(liveSprite.c_str(), stagedSprite.c_str())) {
-                outError = "Failed copying existing sprite into staging";
+            std::array<uint8_t, 32> actualSha{};
+            std::array<uint8_t, 32> expectedSha{};
+            uint64_t actualBytes = 0;
+            if (!foundManifest ||
+                !ParseHexSha256(foundManifest->sha256Hex, expectedSha) ||
+                !ComputeFileSha256(stagedSprite, actualSha, actualBytes) ||
+                !ConstantTimeEquals(actualSha.data(), expectedSha.data(), 32)) {
+                outError = "Staged sprite failed SHA-256 manifest verification: " + layer.spriteFile;
                 return false;
             }
         }
+
         int sw = 0, sh = 0;
-        std::vector<uint16_t> spPx;
-        if (!LoadSpriteRgba4444(stagedSprite, sw, sh, spPx) ||
+        if (!ProbeSpriteDims(stagedSprite, sw, sh) ||
             sw <= 0 || sh <= 0 ||
             sw > aura::BackdropEffectSpec::kMaxSpriteDim ||
             sh > aura::BackdropEffectSpec::kMaxSpriteDim) {
-            outError = "Sprite failed validation or exceeds 64x64";
+            outError = "Sprite dimensions invalid or exceed 64x64";
+            return false;
+        }
+        std::vector<uint16_t> spPx;
+        if (!LoadSpriteRgba4444(stagedSprite, sw, sh, spPx)) {
+            outError = "Sprite failed decode validation";
             return false;
         }
     }
 
     const bool hadLive = DirExists(liveDir);
     if (DirExists(bakDir)) {
-        if (hadLive) {
-            RemoveDirRecursiveFx(bakDir);
-        } else {
-            // Live was missing while .bak existed; preserve .bak until commit succeeds or restore?
-            // We'll overwrite .bak only after ensuring we know what to roll back to.
+        if (!hadLive) {
+            outError = "Existing backup directory without live bundle — aborting swap";
+            return false;
+        }
+        if (!RemoveDirRecursiveFx(bakDir)) {
+            outError = "Failed removing stale effect backup directory";
+            return false;
         }
     }
 
@@ -471,7 +590,7 @@ bool CommitStagedEffectBundle(
 
     if (std::rename(stagingDir.c_str(), liveDir.c_str()) != 0) {
         if (hadLive && DirExists(bakDir) && !DirExists(liveDir)) {
-            std::rename(bakDir.c_str(), liveDir.c_str());
+            (void)std::rename(bakDir.c_str(), liveDir.c_str());
         }
         outError = "Failed committing staged effect directory";
         return false;
@@ -483,18 +602,35 @@ bool CommitStagedEffectBundle(
     if (liveJson.empty() || liveJson.size() > kMaxEffectJsonBytes ||
         !aura::ParseBackdropEffectJson(liveJson, effectId, verifySpec) ||
         verifySpec.id != effectId) {
-        RemoveDirRecursiveFx(liveDir);
-        if (hadLive && DirExists(bakDir)) {
-            std::rename(bakDir.c_str(), liveDir.c_str());
+        const bool removedBadLive = RemoveDirRecursiveFx(liveDir);
+        bool restoredBak = false;
+        if (removedBadLive && hadLive && DirExists(bakDir)) {
+            restoredBak = (std::rename(bakDir.c_str(), liveDir.c_str()) == 0);
         }
-        outError = "Post-commit effect.json verification failed (rolled back)";
+        outError = restoredBak
+            ? "Post-commit effect.json verification failed (rolled back)"
+            : "Post-commit effect.json verification failed (rollback incomplete)";
         return false;
     }
 
-    if (DirExists(bakDir)) {
-        RemoveDirRecursiveFx(bakDir);
+    if (DirExists(bakDir) && !RemoveDirRecursiveFx(bakDir)) {
+        outError = "Committed effect bundle, but failed removing backup directory";
+        return false;
     }
     return true;
+}
+
+bool CommitStagedEffectBundle(
+    const std::string& effectsRoot,
+    const std::string& effectId,
+    std::string& outError) {
+
+    return CommitStagedEffectBundleGen(
+        effectsRoot,
+        effectId,
+        effectsRoot + "/.staging/" + effectId,
+        {},
+        outError);
 }
 
 }  // namespace aura3ds

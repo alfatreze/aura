@@ -7,6 +7,7 @@
 #include "aura/profiles.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <limits>
 #include <sys/stat.h>
@@ -77,6 +78,159 @@ bool QueryTitleListForMedia(FS_MediaType media, std::vector<u64>& outIds) {
     return true;
 }
 #endif
+
+bool ParseHexArrayField(const std::string& raw, size_t& pos, std::vector<uint64_t>& outIds) {
+    outIds.clear();
+    if (pos >= raw.size() || raw[pos] != '[') return false;
+    ++pos;
+    bool arrClose = false;
+    while (pos < raw.size()) {
+        pos = aura::detail::SkipWs(raw, pos);
+        if (pos >= raw.size()) return false;
+        if (raw[pos] == ']') {
+            ++pos;
+            arrClose = true;
+            break;
+        }
+        if (raw[pos] == ',') {
+            ++pos;
+            continue;
+        }
+        std::string hexStr;
+        if (!aura::detail::ParseJsonString(raw, pos, hexStr)) return false;
+        uint64_t tid = 0;
+        if (!ParseStrictHex16(hexStr, tid)) {
+            return false;
+        }
+        if (std::find(outIds.begin(), outIds.end(), tid) == outIds.end()) {
+            outIds.push_back(tid);
+        }
+    }
+    return arrClose;
+}
+
+bool ParseUintField(const std::string& raw, size_t& pos, uint64_t& outVal) {
+    if (pos >= raw.size() || !std::isdigit(static_cast<unsigned char>(raw[pos]))) {
+        return false;
+    }
+    uint64_t v = 0;
+    while (pos < raw.size() && std::isdigit(static_cast<unsigned char>(raw[pos]))) {
+        uint64_t digit = static_cast<uint64_t>(raw[pos] - '0');
+        if (v > (std::numeric_limits<uint64_t>::max() - digit) / 10ULL) return false;
+        v = v * 10ULL + digit;
+        ++pos;
+    }
+    outVal = v;
+    return true;
+}
+
+bool IsValidTxPhase(std::string_view phase) {
+    return phase == "IDLE" || phase == "STARTING" || phase == "WRITING" ||
+           phase == "FINISHING" || phase == "CANCEL_PENDING";
+}
+
+void AppendUniqueTitleId(std::vector<uint64_t>& vec, uint64_t titleId) {
+    if (titleId != 0 && std::find(vec.begin(), vec.end(), titleId) == vec.end()) {
+        vec.push_back(titleId);
+    }
+}
+
+bool LoadCiaInstallTxLedgerInternal(
+    CiaInstallTxLedger& outLedger,
+    bool& outExisted,
+    const std::string& txPath) {
+
+    outLedger = CiaInstallTxLedger{};
+    outExisted = false;
+    if (txPath.empty()) return false;
+
+    const AuraAtomicRecoverStatus rec =
+        aura_recover_atomic_file_validated(txPath.c_str(), aura_validate_json_object_file, nullptr);
+    if (rec == AURA_RECOVER_BLOCKED_CORRUPT) {
+        return false;
+    }
+    if (!aura_fs_file_exists(txPath.c_str())) {
+        return true;
+    }
+    outExisted = true;
+
+    FILE* f = std::fopen(txPath.c_str(), "rb");
+    if (!f) return false;
+    std::string raw;
+    char buf[1024];
+    while (size_t n = std::fread(buf, 1, sizeof(buf), f)) {
+        if (raw.size() + n > 64u * 1024u) {
+            std::fclose(f);
+            return false;
+        }
+        raw.append(buf, n);
+    }
+    if (std::ferror(f)) {
+        std::fclose(f);
+        return false;
+    }
+    std::fclose(f);
+
+    size_t pos = aura::detail::SkipWs(raw, 0);
+    if (pos >= raw.size() || raw[pos] != '{') return false;
+    ++pos;
+    bool sawClose = false;
+    bool sawOwned = false;
+    while (pos < raw.size()) {
+        pos = aura::detail::SkipWs(raw, pos);
+        if (pos >= raw.size()) return false;
+        if (raw[pos] == '}') { ++pos; sawClose = true; break; }
+        if (raw[pos] == ',') { ++pos; continue; }
+        const size_t beforePos = pos;
+        std::string key;
+        if (!aura::detail::ParseJsonString(raw, pos, key)) return false;
+        pos = aura::detail::SkipWs(raw, pos);
+        if (pos >= raw.size() || raw[pos] != ':') return false;
+        ++pos;
+        pos = aura::detail::SkipWs(raw, pos);
+
+        if (key == "schemaVersion") {
+            uint64_t ver = 0;
+            if (!ParseUintField(raw, pos, ver) || (ver != 1 && ver != 2)) return false;
+            outLedger.schemaVersion = static_cast<uint32_t>(ver);
+        } else if (key == "phase") {
+            std::string ph;
+            if (!aura::detail::ParseJsonString(raw, pos, ph) || !IsValidTxPhase(ph)) return false;
+            outLedger.phase = std::move(ph);
+        } else if (key == "activeTitleId") {
+            std::string hexStr;
+            if (!aura::detail::ParseJsonString(raw, pos, hexStr)) return false;
+            if (hexStr.empty() || hexStr == "0000000000000000") {
+                outLedger.activeTitleId = 0;
+            } else {
+                uint64_t tid = 0;
+                if (!ParseStrictHex16(hexStr, tid)) return false;
+                outLedger.activeTitleId = tid;
+            }
+        } else if (key == "ownedPendingTitleIds") {
+            if (!ParseHexArrayField(raw, pos, outLedger.ownedPendingTitleIds)) return false;
+            sawOwned = true;
+        } else if (key == "preExistingPendingTitleIds") {
+            if (!ParseHexArrayField(raw, pos, outLedger.preExistingPendingTitleIds)) return false;
+        } else {
+            if (!aura::detail::SkipJsonValue(raw, pos)) return false;
+        }
+        if (pos <= beforePos) return false;
+    }
+    if (!sawClose || !sawOwned) {
+        outLedger = CiaInstallTxLedger{};
+        return false;
+    }
+    pos = aura::detail::SkipWs(raw, pos);
+    if (pos != raw.size()) {
+        outLedger = CiaInstallTxLedger{};
+        return false;
+    }
+    if (!IsValidTxPhase(outLedger.phase)) {
+        outLedger.phase = "IDLE";
+    }
+    return true;
+}
 
 }  // namespace
 
@@ -179,144 +333,222 @@ void FilterOwnedPendingTitles(
     }
 }
 
-bool LoadOwnedPendingInstallIds(std::vector<uint64_t>& outIds, const std::string& txPath) {
-    outIds.clear();
-    if (txPath.empty()) return false;
-
-    const AuraAtomicRecoverStatus rec =
-        aura_recover_atomic_file_validated(txPath.c_str(), aura_validate_json_object_file, nullptr);
-    if (rec == AURA_RECOVER_BLOCKED_CORRUPT) {
-        return false;
-    }
-    if (!aura_fs_file_exists(txPath.c_str())) {
-        return true;
-    }
-
-    FILE* f = std::fopen(txPath.c_str(), "rb");
-    if (!f) return false;
-    std::string raw;
-    char buf[1024];
-    while (size_t n = std::fread(buf, 1, sizeof(buf), f)) {
-        if (raw.size() + n > 64u * 1024u) {
-            std::fclose(f);
-            return false;
-        }
-        raw.append(buf, n);
-    }
-    std::fclose(f);
-
-    size_t pos = aura::detail::SkipWs(raw, 0);
-    if (pos >= raw.size() || raw[pos] != '{') return false;
-    ++pos;
-    bool sawClose = false;
-    bool sawArray = false;
-    while (pos < raw.size()) {
-        pos = aura::detail::SkipWs(raw, pos);
-        if (pos >= raw.size()) return false;
-        if (raw[pos] == '}') { ++pos; sawClose = true; break; }
-        if (raw[pos] == ',') { ++pos; continue; }
-        const size_t beforePos = pos;
-        std::string key;
-        if (!aura::detail::ParseJsonString(raw, pos, key)) return false;
-        pos = aura::detail::SkipWs(raw, pos);
-        if (pos >= raw.size() || raw[pos] != ':') return false;
-        ++pos;
-        pos = aura::detail::SkipWs(raw, pos);
-
-        if (key == "ownedPendingTitleIds") {
-            if (pos >= raw.size() || raw[pos] != '[') return false;
-            sawArray = true;
-            ++pos;
-            bool arrClose = false;
-            while (pos < raw.size()) {
-                pos = aura::detail::SkipWs(raw, pos);
-                if (pos >= raw.size()) return false;
-                if (raw[pos] == ']') { ++pos; arrClose = true; break; }
-                if (raw[pos] == ',') { ++pos; continue; }
-                std::string hexStr;
-                if (!aura::detail::ParseJsonString(raw, pos, hexStr)) return false;
-                uint64_t tid = 0;
-                if (ParseStrictHex16(hexStr, tid) &&
-                    std::find(outIds.begin(), outIds.end(), tid) == outIds.end()) {
-                    outIds.push_back(tid);
-                }
-            }
-            if (!arrClose) return false;
-        } else {
-            if (!aura::detail::SkipJsonValue(raw, pos)) return false;
-        }
-        if (pos <= beforePos) return false;
-    }
-    if (!sawClose || !sawArray) {
-        outIds.clear();
-        return false;
-    }
-    pos = aura::detail::SkipWs(raw, pos);
-    if (pos != raw.size()) {
-        outIds.clear();
-        return false;
-    }
-    return true;
+bool LoadCiaInstallTxLedger(CiaInstallTxLedger& outLedger, const std::string& txPath) {
+    bool existed = false;
+    return LoadCiaInstallTxLedgerInternal(outLedger, existed, txPath);
 }
 
-bool SaveOwnedPendingInstallIds(const std::vector<uint64_t>& ids, const std::string& txPath) {
+bool SaveCiaInstallTxLedger(const CiaInstallTxLedger& ledger, const std::string& txPath) {
     if (txPath.empty()) return false;
     size_t slash = txPath.find_last_of('/');
     if (slash != std::string::npos) {
         EnsureDirRecursive(txPath.substr(0, slash));
     }
 
-    std::vector<uint64_t> unique;
-    unique.reserve(ids.size());
-    for (uint64_t tid : ids) {
-        if (tid != 0 && std::find(unique.begin(), unique.end(), tid) == unique.end()) {
-            unique.push_back(tid);
+    auto formatTidArray = [](const std::vector<uint64_t>& ids) {
+        std::vector<uint64_t> unique;
+        unique.reserve(ids.size());
+        for (uint64_t tid : ids) {
+            AppendUniqueTitleId(unique, tid);
+        }
+        std::string s = "[";
+        for (size_t i = 0; i < unique.size(); ++i) {
+            if (i != 0) s += ", ";
+            s += "\"" + aura::FormatTitleIdHex(unique[i]) + "\"";
+        }
+        s += "]";
+        return s;
+    };
+
+    const std::string phase = IsValidTxPhase(ledger.phase) ? ledger.phase : "IDLE";
+    const std::string activeHex = ledger.activeTitleId != 0
+        ? aura::FormatTitleIdHex(ledger.activeTitleId)
+        : std::string("0000000000000000");
+
+    std::string json = "{\n";
+    json += "  \"schemaVersion\": 2,\n";
+    json += "  \"phase\": \"" + phase + "\",\n";
+    json += "  \"activeTitleId\": \"" + activeHex + "\",\n";
+    json += "  \"ownedPendingTitleIds\": " + formatTidArray(ledger.ownedPendingTitleIds) + ",\n";
+    json += "  \"preExistingPendingTitleIds\": " + formatTidArray(ledger.preExistingPendingTitleIds) + "\n";
+    json += "}\n";
+    return aura_atomic_write_bytes(txPath.c_str(), json.data(), json.size());
+}
+
+bool BeginCiaInstallTransaction(
+    uint64_t titleId,
+    const std::vector<uint64_t>& amPendingBeforeStart,
+    const std::string& txPath) {
+
+    if (titleId == 0) return false;
+    CiaInstallTxLedger ledger{};
+    bool existed = false;
+    if (!LoadCiaInstallTxLedgerInternal(ledger, existed, txPath)) {
+        return false;  // Fail closed: never wipe an unreadable/corrupt ledger.
+    }
+    ledger.schemaVersion = 2;
+    ledger.phase = "STARTING";
+    ledger.activeTitleId = titleId;
+
+    const bool alreadyOwned =
+        std::find(ledger.ownedPendingTitleIds.begin(), ledger.ownedPendingTitleIds.end(), titleId) !=
+        ledger.ownedPendingTitleIds.end();
+    const bool wasForeignPendingBeforeStart =
+        !alreadyOwned &&
+        std::find(amPendingBeforeStart.begin(), amPendingBeforeStart.end(), titleId) !=
+            amPendingBeforeStart.end();
+
+    for (uint64_t tid : amPendingBeforeStart) {
+        if (tid == 0) continue;
+        if (std::find(ledger.ownedPendingTitleIds.begin(), ledger.ownedPendingTitleIds.end(), tid) ==
+            ledger.ownedPendingTitleIds.end()) {
+            AppendUniqueTitleId(ledger.preExistingPendingTitleIds, tid);
         }
     }
-
-    std::string json = "{\n  \"schemaVersion\": 1,\n  \"ownedPendingTitleIds\": [";
-    for (size_t i = 0; i < unique.size(); ++i) {
-        if (i != 0) json += ", ";
-        json += "\"" + aura::FormatTitleIdHex(unique[i]) + "\"";
+    if (!wasForeignPendingBeforeStart) {
+        AppendUniqueTitleId(ledger.ownedPendingTitleIds, titleId);
     }
-    json += "]\n}\n";
-    return aura_atomic_write_bytes(txPath.c_str(), json.data(), json.size());
+    return SaveCiaInstallTxLedger(ledger, txPath);
+}
+
+bool UpdateCiaInstallTxPhase(
+    const std::string& phase,
+    uint64_t activeTitleId,
+    const std::string& txPath) {
+
+    if (!IsValidTxPhase(phase)) return false;
+    CiaInstallTxLedger ledger{};
+    bool existed = false;
+    if (!LoadCiaInstallTxLedgerInternal(ledger, existed, txPath)) {
+        return false;
+    }
+    ledger.schemaVersion = 2;
+    ledger.phase = phase;
+    ledger.activeTitleId = activeTitleId;
+    return SaveCiaInstallTxLedger(ledger, txPath);
+}
+
+bool FinishOrCancelCiaInstallTransaction(
+    uint64_t titleId,
+    bool amCancelledCleanly,
+    const std::string& txPath) {
+
+    CiaInstallTxLedger ledger{};
+    bool existed = false;
+    if (!LoadCiaInstallTxLedgerInternal(ledger, existed, txPath)) {
+        return false;
+    }
+    ledger.schemaVersion = 2;
+    if (amCancelledCleanly) {
+        if (titleId != 0) {
+            ledger.ownedPendingTitleIds.erase(
+                std::remove(ledger.ownedPendingTitleIds.begin(), ledger.ownedPendingTitleIds.end(), titleId),
+                ledger.ownedPendingTitleIds.end());
+        }
+        ledger.phase = "IDLE";
+        ledger.activeTitleId = 0;
+    } else {
+        if (titleId != 0 &&
+            std::find(ledger.preExistingPendingTitleIds.begin(),
+                      ledger.preExistingPendingTitleIds.end(),
+                      titleId) == ledger.preExistingPendingTitleIds.end()) {
+            AppendUniqueTitleId(ledger.ownedPendingTitleIds, titleId);
+        }
+        ledger.phase = "CANCEL_PENDING";
+        ledger.activeTitleId = titleId;
+    }
+    return SaveCiaInstallTxLedger(ledger, txPath);
+}
+
+bool LoadOwnedPendingInstallIds(std::vector<uint64_t>& outIds, const std::string& txPath) {
+    outIds.clear();
+    CiaInstallTxLedger ledger{};
+    if (!LoadCiaInstallTxLedger(ledger, txPath)) {
+        return false;
+    }
+    outIds = std::move(ledger.ownedPendingTitleIds);
+    return true;
+}
+
+bool SaveOwnedPendingInstallIds(const std::vector<uint64_t>& ids, const std::string& txPath) {
+    CiaInstallTxLedger ledger{};
+    bool existed = false;
+    if (!LoadCiaInstallTxLedgerInternal(ledger, existed, txPath)) {
+        if (existed || aura_fs_file_exists(txPath.c_str())) {
+            return false;
+        }
+        ledger = CiaInstallTxLedger{};
+    }
+    ledger.schemaVersion = 2;
+    ledger.ownedPendingTitleIds.clear();
+    for (uint64_t tid : ids) {
+        AppendUniqueTitleId(ledger.ownedPendingTitleIds, tid);
+    }
+    return SaveCiaInstallTxLedger(ledger, txPath);
 }
 
 bool RecordOwnedPendingInstallId(uint64_t titleId, const std::string& txPath) {
     if (titleId == 0) return false;
-    std::vector<uint64_t> ids;
-    if (!LoadOwnedPendingInstallIds(ids, txPath)) {
-        ids.clear();
+    CiaInstallTxLedger ledger{};
+    bool existed = false;
+    if (!LoadCiaInstallTxLedgerInternal(ledger, existed, txPath)) {
+        return false;  // Fail closed on unreadable/corrupt ledger.
     }
-    if (std::find(ids.begin(), ids.end(), titleId) == ids.end()) {
-        ids.push_back(titleId);
-    }
-    return SaveOwnedPendingInstallIds(ids, txPath);
+    ledger.schemaVersion = 2;
+    AppendUniqueTitleId(ledger.ownedPendingTitleIds, titleId);
+    return SaveCiaInstallTxLedger(ledger, txPath);
 }
 
 bool RemoveOwnedPendingInstallId(uint64_t titleId, const std::string& txPath) {
     if (titleId == 0) return false;
-    std::vector<uint64_t> ids;
-    if (!LoadOwnedPendingInstallIds(ids, txPath)) {
+    CiaInstallTxLedger ledger{};
+    if (!LoadCiaInstallTxLedger(ledger, txPath)) {
         return false;
     }
-    ids.erase(std::remove(ids.begin(), ids.end(), titleId), ids.end());
-    return SaveOwnedPendingInstallIds(ids, txPath);
+    ledger.ownedPendingTitleIds.erase(
+        std::remove(ledger.ownedPendingTitleIds.begin(), ledger.ownedPendingTitleIds.end(), titleId),
+        ledger.ownedPendingTitleIds.end());
+    if (ledger.activeTitleId == titleId) {
+        ledger.activeTitleId = 0;
+        ledger.phase = "IDLE";
+    }
+    return SaveCiaInstallTxLedger(ledger, txPath);
 }
 
-bool InstallCiaFile(const std::string& path, bool deleteAfter, const InstallProgressCallback& cb, std::string& outError) {
+bool InstallCiaFile(
+    const ApprovedCiaInstall& approved,
+    const InstallProgressCallback& cb,
+    std::string& outError) {
+
+    std::array<uint8_t, 32> expectedDigest{};
+    if (approved.path.empty() || !ParseHexSha256(approved.expectedSha256Hex, expectedDigest)) {
+        outError = "Missing or invalid approved CIA SHA-256 digest";
+        return false;
+    }
+
 #ifdef __3DS__
     struct stat st{};
-    if (stat(path.c_str(), &st) != 0 || S_ISDIR(st.st_mode) || st.st_size <= 0) {
+    if (stat(approved.path.c_str(), &st) != 0 || S_ISDIR(st.st_mode) || st.st_size <= 0) {
         outError = "Could not open .cia file";
         return false;
     }
     uint64_t totalSize = static_cast<uint64_t>(st.st_size);
+    if (approved.expectedFileSize != 0 && totalSize != approved.expectedFileSize) {
+        outError = "CIA file size changed after confirmation (refusing install)";
+        return false;
+    }
 
     CiaMetadata meta{};
-    if (!InspectCiaFileMetadata(path, meta, outError)) {
+    if (!InspectCiaFileMetadata(approved.path, meta, outError)) {
         if (outError.empty()) outError = "Invalid or corrupt .cia metadata";
+        return false;
+    }
+    if (approved.expectedTitleId != 0 && meta.titleId != approved.expectedTitleId) {
+        outError = "CIA TitleID changed after confirmation (refusing install)";
+        return false;
+    }
+    if (approved.expectedTitleVersion != 0 && meta.titleVersion != approved.expectedTitleVersion) {
+        outError = "CIA TitleVersion changed after confirmation (refusing install)";
         return false;
     }
 
@@ -334,13 +566,30 @@ bool InstallCiaFile(const std::string& path, bool deleteAfter, const InstallProg
         return false;
     }
 
-    FILE* src = std::fopen(path.c_str(), "rb");
+    std::vector<uint64_t> amPendingBeforeStart;
+    u32 pendCount = 0;
+    Result pendRc = AM_GetNumPendingTitles(&pendCount, MEDIATYPE_SD);
+    if (R_FAILED(pendRc)) {
+        outError = "AM_GetNumPendingTitles failed before install";
+        return false;
+    }
+    if (pendCount > 0) {
+        amPendingBeforeStart.resize(pendCount);
+        u32 outPend = 0;
+        if (R_FAILED(AM_GetPendingTitleList(&outPend, amPendingBeforeStart.data(), pendCount, MEDIATYPE_SD))) {
+            outError = "AM_GetPendingTitleList failed before install";
+            return false;
+        }
+        amPendingBeforeStart.resize(outPend);
+    }
+
+    FILE* src = std::fopen(approved.path.c_str(), "rb");
     if (!src) {
         outError = "Failed opening .cia";
         return false;
     }
 
-    if (!RecordOwnedPendingInstallId(meta.titleId)) {
+    if (!BeginCiaInstallTransaction(meta.titleId, amPendingBeforeStart)) {
         std::fclose(src);
         outError = "Failed persisting CIA install tx ownership";
         return false;
@@ -352,26 +601,36 @@ bool InstallCiaFile(const std::string& path, bool deleteAfter, const InstallProg
     Result rc = AM_StartCiaInstall(MEDIATYPE_SD, &ciaHandle);
     if (R_FAILED(rc)) {
         std::fclose(src);
-        RemoveOwnedPendingInstallId(meta.titleId);
+        FinishOrCancelCiaInstallTransaction(meta.titleId, true);
         outError = "AM_StartCiaInstall failed";
         return false;
     }
 
+    UpdateCiaInstallTxPhase("WRITING", meta.titleId);
+
     std::vector<u8> chunk(128 * 1024);
     uint64_t offset = 0;
     u64 startTick = svcGetSystemTick();
+    Sha256 hasher;
+    bool readError = false;
 
     while (offset < totalSize) {
         size_t n = std::fread(chunk.data(), 1, chunk.size(), src);
-        if (n == 0) break;
+        if (n == 0) {
+            if (std::ferror(src)) readError = true;
+            break;
+        }
+        hasher.Update(chunk.data(), n);
 
         u32 written = 0;
         rc = FSFILE_Write(ciaHandle, &written, offset, chunk.data(), static_cast<u32>(n), 0);
         if (R_FAILED(rc) || written != n) {
-            AM_CancelCIAInstall(ciaHandle);
-            RemoveOwnedPendingInstallId(meta.titleId);
+            Result cancelRc = AM_CancelCIAInstall(ciaHandle);
+            FinishOrCancelCiaInstallTransaction(meta.titleId, R_SUCCEEDED(cancelRc));
             std::fclose(src);
-            outError = "FSFILE_Write failed during .cia install";
+            outError = R_FAILED(cancelRc)
+                ? "FSFILE_Write failed and AM_CancelCIAInstall failed (pending cleanup may be needed)"
+                : "FSFILE_Write failed during .cia install";
             return false;
         }
         offset += written;
@@ -386,40 +645,58 @@ bool InstallCiaFile(const std::string& path, bool deleteAfter, const InstallProg
             prog.bytesDone = offset;
             prog.bytesTotal = totalSize;
             prog.speedMBs = mbps;
-            prog.title = path;
+            prog.title = approved.path;
             prog.statusLine = "Installing .cia on background core...";
             cb(prog);
         }
     }
 
     std::fclose(src);
-    if (offset != totalSize) {
-        AM_CancelCIAInstall(ciaHandle);
-        RemoveOwnedPendingInstallId(meta.titleId);
-        outError = "Truncated .cia read during install";
+    if (readError || offset != totalSize) {
+        Result cancelRc = AM_CancelCIAInstall(ciaHandle);
+        FinishOrCancelCiaInstallTransaction(meta.titleId, R_SUCCEEDED(cancelRc));
+        outError = R_FAILED(cancelRc)
+            ? "Truncated .cia read and AM_CancelCIAInstall failed"
+            : "Truncated .cia read during install";
         return false;
     }
 
+    const std::array<uint8_t, 32> actualDigest = hasher.Final();
+    if (!ConstantTimeEquals(actualDigest.data(), expectedDigest.data(), 32)) {
+        Result cancelRc = AM_CancelCIAInstall(ciaHandle);
+        FinishOrCancelCiaInstallTransaction(meta.titleId, R_SUCCEEDED(cancelRc));
+        outError = R_FAILED(cancelRc)
+            ? "CIA SHA-256 mismatch during install and AM_CancelCIAInstall failed"
+            : "CIA SHA-256 mismatch during install (aborted safely; file preserved)";
+        return false;
+    }
+
+    UpdateCiaInstallTxPhase("FINISHING", meta.titleId);
+
     rc = FSFILE_Flush(ciaHandle);
     if (R_FAILED(rc)) {
-        AM_CancelCIAInstall(ciaHandle);
-        RemoveOwnedPendingInstallId(meta.titleId);
-        outError = "FSFILE_Flush failed during .cia install";
+        Result cancelRc = AM_CancelCIAInstall(ciaHandle);
+        FinishOrCancelCiaInstallTransaction(meta.titleId, R_SUCCEEDED(cancelRc));
+        outError = R_FAILED(cancelRc)
+            ? "FSFILE_Flush failed and AM_CancelCIAInstall failed"
+            : "FSFILE_Flush failed during .cia install";
         return false;
     }
 
     rc = AM_FinishCiaInstall(ciaHandle);
     if (R_FAILED(rc)) {
-        AM_CancelCIAInstall(ciaHandle);
-        RemoveOwnedPendingInstallId(meta.titleId);
-        outError = "AM_FinishCiaInstall failed";
+        Result cancelRc = AM_CancelCIAInstall(ciaHandle);
+        FinishOrCancelCiaInstallTransaction(meta.titleId, R_SUCCEEDED(cancelRc));
+        outError = R_FAILED(cancelRc)
+            ? "AM_FinishCiaInstall failed and AM_CancelCIAInstall failed"
+            : "AM_FinishCiaInstall failed";
         return false;
     }
 
-    RemoveOwnedPendingInstallId(meta.titleId);
+    FinishOrCancelCiaInstallTransaction(meta.titleId, true);
 
-    if (deleteAfter) {
-        std::remove(path.c_str());
+    if (approved.deleteAfterInstall) {
+        std::remove(approved.path.c_str());
     }
 
     if (cb) {
@@ -428,16 +705,24 @@ bool InstallCiaFile(const std::string& path, bool deleteAfter, const InstallProg
         done.percent = 100;
         done.bytesDone = totalSize;
         done.bytesTotal = totalSize;
-        done.title = path;
+        done.title = approved.path;
         done.statusLine = "Installed as Gift!";
         cb(done);
     }
     return true;
 #else
-    (void)path; (void)deleteAfter; (void)cb;
+    (void)cb;
     outError = "CIA installation requires 3DS AM service";
     return false;
 #endif
+}
+
+bool InstallCiaFile(const std::string& path, bool deleteAfter, const InstallProgressCallback& cb, std::string& outError) {
+    (void)path;
+    (void)deleteAfter;
+    (void)cb;
+    outError = "Refusing unverified CIA install without approved SHA-256";
+    return false;
 }
 
 bool DeleteUserTitle(uint64_t titleId, uint8_t mediaType, std::string& outError) {
@@ -485,43 +770,74 @@ OrphanTicketReport InspectOrphanTickets() {
 #endif
 }
 
-std::vector<uint64_t> CheckPendingCiaRecovery(const std::string& txPath) {
-    std::vector<uint64_t> ownedPending;
+PendingCiaRecoveryStatus CheckPendingCiaRecoveryDetailed(const std::string& txPath) {
+    PendingCiaRecoveryStatus status;
+    CiaInstallTxLedger ledger{};
+    if (!LoadCiaInstallTxLedger(ledger, txPath)) {
+        status.ok = false;
+        status.error = "CIA install transaction ledger unreadable";
+        AuraLog(LogLevel::Warn, status.error);
+        return status;
+    }
 #ifdef __3DS__
     u32 count = 0;
-    if (R_FAILED(AM_GetNumPendingTitles(&count, MEDIATYPE_SD)) || count == 0) {
-        return ownedPending;
+    if (R_FAILED(AM_GetNumPendingTitles(&count, MEDIATYPE_SD))) {
+        status.ok = false;
+        status.error = "AM_GetNumPendingTitles failed during recovery scan";
+        AuraLog(LogLevel::Warn, status.error);
+        return status;
+    }
+    if (count == 0) {
+        return status;
     }
     std::vector<uint64_t> amPending(count);
     u32 outNum = 0;
     if (R_FAILED(AM_GetPendingTitleList(&outNum, amPending.data(), count, MEDIATYPE_SD))) {
-        return ownedPending;
+        status.ok = false;
+        status.error = "AM_GetPendingTitleList failed during recovery scan";
+        AuraLog(LogLevel::Warn, status.error);
+        return status;
     }
     amPending.resize(outNum);
 
-    std::vector<uint64_t> ownedIds;
-    if (!LoadOwnedPendingInstallIds(ownedIds, txPath)) {
-        AuraLog(LogLevel::Warn, "cia_install_tx.json unreadable — ignoring AM pending titles safely");
-        return ownedPending;
+    std::vector<uint64_t> ownedExcludingPreExisting;
+    for (uint64_t tid : ledger.ownedPendingTitleIds) {
+        if (std::find(ledger.preExistingPendingTitleIds.begin(),
+                      ledger.preExistingPendingTitleIds.end(),
+                      tid) == ledger.preExistingPendingTitleIds.end()) {
+            ownedExcludingPreExisting.push_back(tid);
+        }
     }
 
     std::vector<uint64_t> foreign;
-    FilterOwnedPendingTitles(amPending, ownedIds, ownedPending, foreign);
+    FilterOwnedPendingTitles(amPending, ownedExcludingPreExisting, status.ownedPendingTitles, foreign);
     if (!foreign.empty()) {
         AuraLog(
             LogLevel::Info,
             "Ignored " + std::to_string(foreign.size()) + " foreign pending CIA title(s) not owned by Aura");
     }
 #else
-    (void)txPath;
+    (void)ledger;
 #endif
-    return ownedPending;
+    return status;
+}
+
+std::vector<uint64_t> CheckPendingCiaRecovery(const std::string& txPath) {
+    return CheckPendingCiaRecoveryDetailed(txPath).ownedPendingTitles;
 }
 
 bool ClearPendingCiaTitle(uint64_t titleId, std::string& outError, const std::string& txPath) {
-    std::vector<uint64_t> ownedIds;
-    if (!LoadOwnedPendingInstallIds(ownedIds, txPath) ||
-        std::find(ownedIds.begin(), ownedIds.end(), titleId) == ownedIds.end()) {
+    CiaInstallTxLedger ledger{};
+    if (!LoadCiaInstallTxLedger(ledger, txPath)) {
+        outError = "CIA install transaction ledger unreadable";
+        return false;
+    }
+    const bool isOwned =
+        std::find(ledger.ownedPendingTitleIds.begin(), ledger.ownedPendingTitleIds.end(), titleId) !=
+            ledger.ownedPendingTitleIds.end() &&
+        std::find(ledger.preExistingPendingTitleIds.begin(), ledger.preExistingPendingTitleIds.end(), titleId) ==
+            ledger.preExistingPendingTitleIds.end();
+    if (!isOwned) {
         outError = "Refusing to delete foreign pending CIA title (not owned by Aura)";
         return false;
     }
@@ -531,7 +847,10 @@ bool ClearPendingCiaTitle(uint64_t titleId, std::string& outError, const std::st
         outError = "AM_DeletePendingTitle failed";
         return false;
     }
-    RemoveOwnedPendingInstallId(titleId, txPath);
+    if (!FinishOrCancelCiaInstallTransaction(titleId, true, txPath)) {
+        outError = "Deleted pending title but failed updating tx ledger";
+        return false;
+    }
     return true;
 #else
     outError = "ClearPendingCiaTitle requires 3DS AM service";
@@ -578,18 +897,23 @@ CiaInstallWorker::~CiaInstallWorker() {
 void CiaInstallWorker::WorkerMain(void* arg) {
     auto* self = static_cast<CiaInstallWorker*>(arg);
     std::string err;
+    ApprovedCiaInstall job;
+    {
+        WorkerLockGuard guard(self->_lock);
+        job = self->_approved;
+    }
     bool ok = InstallCiaFile(
-        self->_path,
-        self->_deleteAfter,
-        [self](const InstallProgress& p) {
+        job,
+        [self, path = job.path](const InstallProgress& p) {
             WorkerLockGuard guard(self->_lock);
             self->_progress = p;
+            if (self->_progress.title.empty()) self->_progress.title = path;
         },
         err);
 
     WorkerLockGuard guard(self->_lock);
     self->_running = false;
-    self->_completions.push_back(CiaInstallCompletion{self->_path, ok, err});
+    self->_completions.push_back(CiaInstallCompletion{job.path, ok, err});
     if (!ok) {
         self->_progress.active = false;
         self->_progress.failed = true;
@@ -598,19 +922,18 @@ void CiaInstallWorker::WorkerMain(void* arg) {
 }
 #endif
 
-bool CiaInstallWorker::Start(std::string path, bool deleteAfter, bool isNew3ds) {
+bool CiaInstallWorker::Start(ApprovedCiaInstall approved, bool isNew3ds) {
 #ifdef __3DS__
     if (IsRunning()) return false;
     JoinAndCleanup();
 
     {
         WorkerLockGuard guard(_lock);
-        _path = std::move(path);
-        _deleteAfter = deleteAfter;
+        _approved = std::move(approved);
         _running = true;
         _progress = InstallProgress{};
         _progress.active = true;
-        _progress.title = _path;
+        _progress.title = _approved.path;
         _progress.statusLine = "Starting installer worker...";
     }
 
@@ -620,7 +943,7 @@ bool CiaInstallWorker::Start(std::string path, bool deleteAfter, bool isNew3ds) 
         WorkerLockGuard guard(_lock);
         _running = false;
         const std::string err = "Failed spawning installer thread";
-        _completions.push_back(CiaInstallCompletion{_path, false, err});
+        _completions.push_back(CiaInstallCompletion{_approved.path, false, err});
         _progress.active = false;
         _progress.failed = true;
         _progress.statusLine = err;
@@ -628,9 +951,17 @@ bool CiaInstallWorker::Start(std::string path, bool deleteAfter, bool isNew3ds) 
     }
     return true;
 #else
-    (void)path; (void)deleteAfter; (void)isNew3ds;
+    (void)approved;
+    (void)isNew3ds;
     return false;
 #endif
+}
+
+bool CiaInstallWorker::Start(std::string path, bool deleteAfter, bool isNew3ds) {
+    ApprovedCiaInstall unverified;
+    unverified.path = std::move(path);
+    unverified.deleteAfterInstall = deleteAfter;
+    return Start(std::move(unverified), isNew3ds);
 }
 
 bool CiaInstallWorker::IsRunning() {

@@ -1,11 +1,13 @@
 #pragma once
 
+#include "aura3ds/backdrop_fx_loader.hpp"
 #include "aura3ds/cia_installer.hpp"
 #include "aura3ds/push_protocol.hpp"
 #include "aura3ds/qr_scanner.hpp"
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -59,13 +61,19 @@ public:
     void DeclinePendingPush();
 
     /// @brief Polls UDP discovery + active TCP v2 stream once per frame.
-    bool PollIncomingPush(ReceivedPush& outPush, InstallProgress& outProgress);
+    bool PollIncomingPush(ReceivedPush& outPush, InstallProgress& outProgress, bool pauseAcceptNew = false);
 
     // Host-testable session & verification primitives (also invoked by 3DS runtime loop).
     void BeginHostTestSession(std::string pairingCode, std::string effectsRoot, uint64_t nowMs);
     bool CheckSessionAndDeadlines(uint64_t nowMs, std::string* outCloseReply = nullptr);
     void RecordClientConnectedForTests(uint64_t nowMs, bool readingPayload);
     void RecordPayloadProgressForTests(uint64_t nowMs);
+    bool ProcessReceivedHeaderAndName(
+        const uint8_t rawHdr[kPushV2HeaderSize],
+        std::string_view rawName,
+        bool freeSpaceOk,
+        uint64_t sdFreeBytes,
+        std::string& outErrReply);
     bool ProcessReceivedHeaderAndName(
         const uint8_t rawHdr[kPushV2HeaderSize],
         std::string_view rawName,
@@ -81,7 +89,8 @@ public:
         uint64_t expectedSize,
         std::string& outAckOrErrLine,
         std::string& outShaHex,
-        std::string& outError);
+        std::string& outError,
+        const std::function<void()>& onVerifyingHeartbeat = nullptr);
 
 private:
     enum class RxStage : uint8_t { Idle = 0, ReadingHeader, ReadingName, AwaitingApproval, ReadingPayload };
@@ -103,10 +112,15 @@ private:
     uint64_t _bytesWritten = 0;
     std::string _activeDestPath;
     std::string _partPath;
+    bool _ownsPartFile = false;
     std::string _pairingCode = "000000";
     std::string _modelLabel = "Nintendo 3DS";
     std::string _localIp = "192.168.1.42";
     std::string _effectsRoot = "sdmc:/_aura/effects";
+    uint64_t _fxGenCounter = 0;
+    std::string _activeFxStagingId;
+    std::string _activeFxStagingDir;
+    std::vector<StagedEffectSprite> _stagedFxSprites;
     PushNonceGuard _nonceGuard{};
     std::vector<uint8_t> _rxBuf;
     uint64_t _sessionStartMs = 0;
@@ -120,12 +134,21 @@ private:
     void CloseClient(const char* replyLine = nullptr);
 };
 
-/// @brief Downloads a hash-pinned HTTPS .cia via libcurl + mbedtls using romfs:/cacert.pem into .part + atomic commit.
+/// @brief Exclusively creates a unique `.part` temp file (`O_CREAT | O_EXCL | O_WRONLY`) so pre-existing `.part` files are never truncated (`R2-10`).
+bool OpenExclusiveTempPartFile(
+    const std::string& basePath,
+    std::string& outPartPath,
+    FILE*& outFile,
+    bool& outOwnsFile,
+    std::string& outError);
+
+/// @brief Downloads a hash-pinned HTTPS .cia via libcurl + mbedtls using romfs:/cacert.pem into exclusive .part + atomic commit.
 bool DownloadUrlToCia(
     const QrInstallRequest& req,
     const std::string& destPath,
     const InstallProgressCallback& cb,
     std::string& outError,
-    std::string* outEffectiveOrigin = nullptr);
+    std::string* outEffectiveOrigin = nullptr,
+    const std::function<bool()>& shouldCancel = nullptr);
 
 }  // namespace aura3ds

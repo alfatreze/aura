@@ -2,6 +2,7 @@
 #include "aura/aura_atomic_fs.h"
 #include "aura3ds/logger.hpp"
 #include "aura3ds/profile_store.hpp"
+#include "aura3ds/save_manager.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -71,7 +72,8 @@ bool HasPendingSwapJournalFile(const std::string& sdRoot) {
     const std::string j = aura::SwapJournalFile(sdRoot);
     return aura_fs_file_exists(j.c_str()) ||
            aura_fs_file_exists((j + ".bak").c_str()) ||
-           aura_fs_file_exists((j + ".part").c_str());
+           aura_fs_file_exists((j + ".part").c_str()) ||
+           HasPending3dsRestoreJournal(sdRoot);
 }
 
 bool ParseHex16(const std::string& s, uint64_t& outTid) {
@@ -198,7 +200,19 @@ bool ExportArchiveDirRecursive(
     FS_Archive arch,
     const std::string& archDir,
     std::vector<aura::SaveFileEntry>& outFiles,
-    std::string& outError) {
+    std::string& outError,
+    int depth = 0,
+    uint64_t maxTotalBytes = 16ULL * 1024ULL * 1024ULL,
+    uint64_t* runningTotalBytes = nullptr) {
+
+    uint64_t localTotalBytes = 0;
+    if (!runningTotalBytes) {
+        runningTotalBytes = &localTotalBytes;
+    }
+    if (depth > 12) {
+        outError = "Save archive exceeds maximum directory depth (12)";
+        return false;
+    }
 
     std::vector<u16> dirPathU16 = Utf8ToUtf16Z(archDir);
     DirGuard dir;
@@ -231,7 +245,8 @@ bool ExportArchiveDirRecursive(
             std::string childPath = (archDir == "/") ? ("/" + ename) : (archDir + "/" + ename);
 
             if (entries[i].attributes & FS_ATTRIBUTE_DIRECTORY) {
-                if (!ExportArchiveDirRecursive(arch, childPath, outFiles, outError)) {
+                if (!ExportArchiveDirRecursive(
+                        arch, childPath, outFiles, outError, depth + 1, maxTotalBytes, runningTotalBytes)) {
                     return false;
                 }
             } else {
@@ -254,6 +269,12 @@ bool ExportArchiveDirRecursive(
                 if (R_FAILED(rc)) {
                     fileSize = entries[i].fileSize;
                 }
+                if (maxTotalBytes > 0 &&
+                    (fileSize > maxTotalBytes || *runningTotalBytes + fileSize > maxTotalBytes)) {
+                    outError = "Live save tree exceeds hardware RAM budget before allocation";
+                    return false;
+                }
+                *runningTotalBytes += fileSize;
 
                 aura::SaveFileEntry sfe;
                 sfe.relPath = std::move(childPath);
@@ -460,7 +481,7 @@ bool Ctr3dsSaveSwapHost::ExportLiveSaveFiles(
     }
     arch.open = true;
 
-    return ExportArchiveDirRecursive(arch.handle, "/", outFiles, outError);
+    return ExportArchiveDirRecursive(arch.handle, "/", outFiles, outError, 0, _maxSaveTreeBytes, nullptr);
 }
 
 bool Ctr3dsSaveSwapHost::WriteAndCommitLiveSaveFiles(
@@ -599,12 +620,12 @@ std::optional<aura::ActiveSaveOwnerRecord> LookupActive3dsSaveOwner(
 
     if (sdRoot.empty() || titleId == 0) return std::nullopt;
     const std::string path = aura::ActiveSaveOwnersFile(sdRoot);
-    aura_recover_atomic_file(path.c_str());
-    const std::string json = aura::swap_detail::ReadTextFile(path);
-    if (json.empty()) return std::nullopt;
-
+    std::vector<aura::ActiveSaveOwnerRecord> recs;
+    std::string err;
+    if (!aura::LoadActiveSaveOwnersStrict(path, recs, err)) {
+        return std::nullopt;
+    }
     const std::string tidHex = aura::FormatTitleId16Hex(titleId);
-    auto recs = aura::ParseActiveSaveOwners(json);
     for (const auto& r : recs) {
         if (r.titleIdHex == tidHex) return r;
     }
@@ -624,6 +645,18 @@ bool RecoverInterrupted3dsSaveSwap(
         }
         return false;
     }
+    std::string restoreNote;
+    const aura::RecoverOutcome restoreOutcome = RecoverInterrupted3dsRestore(sdRoot, host, restoreNote);
+    if (restoreOutcome == aura::RecoverOutcome::BlockedNeedsIntervention) {
+        outNote = restoreNote;
+        if (!outNote.empty()) {
+            AuraLog(LogLevel::Warn, "3DS restore recovery blocked: " + outNote);
+        }
+        return false;
+    }
+    if (outNote.empty() && !restoreNote.empty()) {
+        outNote = restoreNote;
+    }
     if (aura::ConsumeAndTrustPendingCtrLaunchSession(sdRoot, host)) {
         AuraLog(LogLevel::Info, "Trusted completed Aura 3DS play session save fingerprint");
     }
@@ -641,11 +674,12 @@ aura::SwapResult SwapTitleSaveProfileOn3ds(
     const std::string& fromUid,
     const std::string& toUid,
     const std::string& timestamp,
-    uint64_t maxSaveTreeBytes) {
+    uint64_t maxSaveTreeBytes,
+    bool allowCreateFreshEmpty) {
 
     const std::string stamp = timestamp.empty() ? MakeSwapTimestamp() : timestamp;
     aura::SwapResult res = aura::Swap3dsSaveProfile(
-        sdRoot, host, titleId, mediaType, fromUid, toUid, stamp, 0, maxSaveTreeBytes);
+        sdRoot, host, titleId, mediaType, fromUid, toUid, stamp, 0, maxSaveTreeBytes, allowCreateFreshEmpty);
     if (res.outcome == aura::SwapOutcome::Swapped) {
         AuraLog(LogLevel::Info,
             "Swapped 3DS save " + res.titleIdHex + ": " + res.outgoingUid + " -> " + res.incomingUid);
@@ -811,9 +845,11 @@ bool PrepareCtr3dsSaveBeforeLaunch(
     const aura::ProfilesManifest& manifest,
     const std::string& timestamp,
     bool sharedLaunchConsented,
+    bool allowCreateFreshEmpty,
     aura::SwapResult& outSwapResult,
     bool& outBlockedByQuarantine,
     bool& outNeedsSharedConsent,
+    bool& outNeedsFreshSaveConsent,
     std::string& outSharedOwnerDisplay,
     std::string& outSharedReason,
     std::string& outError,
@@ -821,6 +857,7 @@ bool PrepareCtr3dsSaveBeforeLaunch(
 
     outBlockedByQuarantine = false;
     outNeedsSharedConsent = false;
+    outNeedsFreshSaveConsent = false;
     outSharedOwnerDisplay.clear();
     outSharedReason.clear();
     outSwapResult = aura::SwapResult{};
@@ -921,14 +958,102 @@ bool PrepareCtr3dsSaveBeforeLaunch(
     }
 
     const std::string activeUid = aura::SanitizeProfileUid8(manifest.activeUid);
-    const auto ownerRec = LookupActive3dsSaveOwner(sdRoot, entry.titleId);
-    const std::string outgoingUid = ownerRec ? ownerRec->ownerUid : ownerFallbackUid;
+    const std::string tidHex = aura::FormatTitleId16Hex(entry.titleId);
+    const std::string ownersPath = aura::ActiveSaveOwnersFile(sdRoot);
+    std::vector<aura::ActiveSaveOwnerRecord> owners;
+    std::string ownerLoadErr;
+    uint32_t ownersDigestVer = 2;
+    if (!aura::LoadActiveSaveOwnersStrict(ownersPath, owners, ownerLoadErr, &ownersDigestVer)) {
+        outError = ownerLoadErr.empty() ? "active_save_owner.json is corrupt or unreadable" : ownerLoadErr;
+        outSwapResult.outcome = aura::SwapOutcome::BlockedByRecovery;
+        outSwapResult.titleIdHex = tidHex;
+        outSwapResult.error = outError;
+        return false;
+    }
+
+    aura::ActiveSaveOwnerRecord* matchedOwner = nullptr;
+    for (auto& rec : owners) {
+        if (rec.titleIdHex == tidHex) {
+            matchedOwner = &rec;
+            break;
+        }
+    }
+    const std::string outgoingUid = matchedOwner ? matchedOwner->ownerUid : ownerFallbackUid;
 
     if (outgoingUid == activeUid) {
+        // P1-01 + R2-05: Always verify live SaveData hash against active_save_owner.json on same-UID launch!
+        std::vector<aura::SaveFileEntry> liveFiles;
+        std::string expErr;
+        if (!host.ExportLiveSaveFiles(entry.titleId, entry.mediaType, liveFiles, expErr)) {
+            outError = expErr.empty() ? "Failed reading live SaveData before launch" : expErr;
+            outSwapResult.outcome = aura::SwapOutcome::StepFailed;
+            outSwapResult.titleIdHex = tidHex;
+            outSwapResult.error = outError;
+            return false;
+        }
+        if (maxSaveTreeBytes > 0 && aura::ComputeSaveTreeBytes(liveFiles) > maxSaveTreeBytes) {
+            outError = "Live save tree exceeds hardware RAM budget before launch";
+            outSwapResult.outcome = aura::SwapOutcome::StepFailed;
+            outSwapResult.titleIdHex = tidHex;
+            outSwapResult.error = outError;
+            return false;
+        }
+        const std::string liveSha = aura::ComputeSaveFingerprint(liveFiles);
+
+        if (matchedOwner && matchedOwner->sha256Hex != liveSha) {
+            bool hasEmptyDir = false;
+            for (const auto& lf : liveFiles) {
+                if (lf.isDir) { hasEmptyDir = true; break; }
+            }
+            if (ownersDigestVer == 1 && !hasEmptyDir &&
+                aura::ComputeLegacyUntaggedFingerprint(liveFiles) == matchedOwner->sha256Hex) {
+                matchedOwner->sha256Hex = liveSha;
+                if (!aura::SaveActiveSaveOwners(ownersPath, owners)) {
+                    outError = "Failed upgrading active_save_owner.json digest";
+                    outSwapResult.outcome = aura::SwapOutcome::StepFailed;
+                    outSwapResult.titleIdHex = tidHex;
+                    outSwapResult.error = outError;
+                    return false;
+                }
+            } else {
+                const std::string stamp = timestamp.empty() ? MakeSwapTimestamp() : timestamp;
+                const std::string qDir =
+                    sdRoot + aura::ProfilePaths::QuarantineDir() + "/" + tidHex + "_" + stamp;
+                if (!aura::AtomicQuarantineSaveTree(qDir, liveFiles)) {
+                    outError = "Failed quarantining modified HOME Menu save";
+                    outSwapResult.outcome = aura::SwapOutcome::StepFailed;
+                    outSwapResult.titleIdHex = tidHex;
+                    outSwapResult.error = outError;
+                    return false;
+                }
+                outBlockedByQuarantine = true;
+                outSwapResult.outcome = aura::SwapOutcome::QuarantinedNeedsOwnerChoice;
+                outSwapResult.titleIdHex = tidHex;
+                outSwapResult.outgoingUid = outgoingUid;
+                outSwapResult.incomingUid = activeUid;
+                outSwapResult.liveSha256Before = liveSha;
+                outSwapResult.quarantineDir = qDir;
+                outSwapResult.error = "Live save changed outside Aura — quarantined for owner selection";
+                outError = outSwapResult.error;
+                return false;
+            }
+        } else if (!matchedOwner) {
+            owners.push_back({tidHex, activeUid, liveSha});
+            if (!aura::SaveActiveSaveOwners(ownersPath, owners)) {
+                outError = "Failed persisting initial active_save_owner.json";
+                outSwapResult.outcome = aura::SwapOutcome::StepFailed;
+                outSwapResult.titleIdHex = tidHex;
+                outSwapResult.error = outError;
+                return false;
+            }
+        }
+
         outSwapResult.outcome = aura::SwapOutcome::NoOpSameProfile;
-        outSwapResult.titleIdHex = aura::FormatTitleId16Hex(entry.titleId);
+        outSwapResult.titleIdHex = tidHex;
         outSwapResult.outgoingUid = outgoingUid;
         outSwapResult.incomingUid = activeUid;
+        outSwapResult.liveSha256Before = liveSha;
+        outSwapResult.incomingSha256After = liveSha;
         return true;
     }
 
@@ -940,12 +1065,20 @@ bool PrepareCtr3dsSaveBeforeLaunch(
         outgoingUid,
         activeUid,
         timestamp,
-        maxSaveTreeBytes);
+        maxSaveTreeBytes,
+        allowCreateFreshEmpty);
 
     switch (outSwapResult.outcome) {
         case aura::SwapOutcome::Swapped:
         case aura::SwapOutcome::NoOpSameProfile:
             return true;
+        case aura::SwapOutcome::FreshSaveNeedsConfirmation:
+            outNeedsFreshSaveConsent = true;
+            outSharedOwnerDisplay = ResolveProfileDisplayName(manifest, activeUid);
+            outError = outSwapResult.error.empty()
+                ? "No snapshot exists for target profile — opt-in required before creating empty save"
+                : outSwapResult.error;
+            return false;
         case aura::SwapOutcome::DuplicateDataUnsupported:
             if (!activeIsOwner && !sharedLaunchConsented) {
                 outNeedsSharedConsent = true;
@@ -990,11 +1123,46 @@ bool PrepareCtr3dsSaveBeforeLaunch(
     const TitleEntry& entry,
     const aura::ProfilesManifest& manifest,
     const std::string& timestamp,
+    bool sharedLaunchConsented,
+    aura::SwapResult& outSwapResult,
+    bool& outBlockedByQuarantine,
+    bool& outNeedsSharedConsent,
+    std::string& outSharedOwnerDisplay,
+    std::string& outSharedReason,
+    std::string& outError,
+    uint64_t maxSaveTreeBytes) {
+
+    bool needsFresh = false;
+    return PrepareCtr3dsSaveBeforeLaunch(
+        sdRoot,
+        host,
+        entry,
+        manifest,
+        timestamp,
+        sharedLaunchConsented,
+        false,
+        outSwapResult,
+        outBlockedByQuarantine,
+        outNeedsSharedConsent,
+        needsFresh,
+        outSharedOwnerDisplay,
+        outSharedReason,
+        outError,
+        maxSaveTreeBytes);
+}
+
+bool PrepareCtr3dsSaveBeforeLaunch(
+    const std::string& sdRoot,
+    aura::ISaveSwapHost& host,
+    const TitleEntry& entry,
+    const aura::ProfilesManifest& manifest,
+    const std::string& timestamp,
     aura::SwapResult& outSwapResult,
     bool& outBlockedByQuarantine,
     std::string& outError) {
 
     bool needsConsent = false;
+    bool needsFresh = false;
     std::string ownerDisp;
     std::string reason;
     return PrepareCtr3dsSaveBeforeLaunch(
@@ -1004,9 +1172,11 @@ bool PrepareCtr3dsSaveBeforeLaunch(
         manifest,
         timestamp,
         false,
+        false,
         outSwapResult,
         outBlockedByQuarantine,
         needsConsent,
+        needsFresh,
         ownerDisp,
         reason,
         outError);
@@ -1025,10 +1195,12 @@ aura::SwapResult SwapTitleSaveProfileOn3ds(
     const std::string& fromUid,
     const std::string& toUid,
     const std::string& timestamp,
-    uint64_t maxSaveTreeBytes) {
+    uint64_t maxSaveTreeBytes,
+    bool allowCreateFreshEmpty) {
 
-    Ctr3dsSaveSwapHost host;
-    return SwapTitleSaveProfileOn3ds(sdRoot, host, titleId, mediaType, fromUid, toUid, timestamp, maxSaveTreeBytes);
+    Ctr3dsSaveSwapHost host(maxSaveTreeBytes);
+    return SwapTitleSaveProfileOn3ds(
+        sdRoot, host, titleId, mediaType, fromUid, toUid, timestamp, maxSaveTreeBytes, allowCreateFreshEmpty);
 }
 
 SelectedCtrSaveInfo QuerySelectedCtrSaveInfo(
@@ -1045,6 +1217,40 @@ bool PrepareCtr3dsSaveBeforeLaunch(
     const TitleEntry& entry,
     const aura::ProfilesManifest& manifest,
     bool sharedLaunchConsented,
+    bool allowCreateFreshEmpty,
+    aura::SwapResult& outSwapResult,
+    bool& outBlockedByQuarantine,
+    bool& outNeedsSharedConsent,
+    bool& outNeedsFreshSaveConsent,
+    std::string& outSharedOwnerDisplay,
+    std::string& outSharedReason,
+    std::string& outError,
+    uint64_t maxSaveTreeBytes) {
+
+    Ctr3dsSaveSwapHost host(maxSaveTreeBytes);
+    return PrepareCtr3dsSaveBeforeLaunch(
+        sdRoot,
+        host,
+        entry,
+        manifest,
+        MakeSwapTimestamp(),
+        sharedLaunchConsented,
+        allowCreateFreshEmpty,
+        outSwapResult,
+        outBlockedByQuarantine,
+        outNeedsSharedConsent,
+        outNeedsFreshSaveConsent,
+        outSharedOwnerDisplay,
+        outSharedReason,
+        outError,
+        maxSaveTreeBytes);
+}
+
+bool PrepareCtr3dsSaveBeforeLaunch(
+    const std::string& sdRoot,
+    const TitleEntry& entry,
+    const aura::ProfilesManifest& manifest,
+    bool sharedLaunchConsented,
     aura::SwapResult& outSwapResult,
     bool& outBlockedByQuarantine,
     bool& outNeedsSharedConsent,
@@ -1053,17 +1259,17 @@ bool PrepareCtr3dsSaveBeforeLaunch(
     std::string& outError,
     uint64_t maxSaveTreeBytes) {
 
-    Ctr3dsSaveSwapHost host;
+    bool needsFresh = false;
     return PrepareCtr3dsSaveBeforeLaunch(
         sdRoot,
-        host,
         entry,
         manifest,
-        MakeSwapTimestamp(),
         sharedLaunchConsented,
+        false,
         outSwapResult,
         outBlockedByQuarantine,
         outNeedsSharedConsent,
+        needsFresh,
         outSharedOwnerDisplay,
         outSharedReason,
         outError,

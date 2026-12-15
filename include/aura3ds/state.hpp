@@ -24,6 +24,30 @@
 
 namespace aura3ds {
 
+enum class ActiveModalKind : uint8_t {
+    None = 0,
+    CiaConfirm,
+    RestoreConfirm,
+    UninstallConfirm,
+    SharedLaunchConsent,
+    FreshSaveConfirm,
+    ExternalImportConfirm,
+    CartSpotlight,
+    PushConfirm,
+    QrConfirm,
+};
+
+struct PendingFreshSaveConfirm {
+    TitleEntry target;
+    std::string profileDisplay;
+    bool isDrawerSwap = false;
+};
+
+struct PendingExternalImportConfirm {
+    TitleEntry target;
+    std::string sourceDir;
+};
+
 struct PendingUninstallTarget {
     uint64_t titleId = 0;
     uint8_t mediaType = 0;
@@ -86,6 +110,7 @@ struct AuraAppState {
     InstallProgress installProgress;
     bool deleteCiaAfterInstall = false;
     std::string pendingCiaInstallPath;
+    std::optional<ApprovedCiaInstall> pendingApprovedCiaInstall;
 
     // Hardened Push v2 & QR Pinning confirmation sheets
     bool receiveSheetOpen = false;
@@ -136,8 +161,12 @@ struct AuraAppState {
     bool requestUninstallSelected = false;
     std::optional<PendingSharedLaunchConsent> pendingSharedLaunchConsent;
     bool sharedLaunchConsented = false;
+    std::optional<PendingFreshSaveConfirm> pendingFreshSaveConfirm;
+    bool freshSaveConsented = false;
+    std::optional<PendingExternalImportConfirm> pendingExternalImportConfirm;
     std::vector<uint64_t> pendingRecoveryTitles;
     bool requestClearPendingRecovery = false;
+    std::string pendingRecoveryError;
 
     StorageSummary storage;
     std::string toastText;
@@ -187,20 +216,32 @@ struct AuraAppState {
     bool swapRecoveryBlocked = false;
     std::string swapRecoveryError;
     bool profilesManifestCorrupt = false;
+    bool libraryIsDemo = false;
+    bool libraryScanFailed = false;
+    bool favoritesOverlayLoaded = true;
+    bool playtimeOverlayLoaded = true;
+    bool backlogOverlayLoaded = true;
 #ifdef __3DS__
     std::string profileSdRoot = "sdmc:";
 #else
     std::string profileSdRoot;
 #endif
 
+    ActiveModalKind TopActiveModal() const {
+        if (pendingCiaConfirm.has_value()) return ActiveModalKind::CiaConfirm;
+        if (pendingRestoreConfirm.has_value()) return ActiveModalKind::RestoreConfirm;
+        if (pendingUninstallConfirm.has_value()) return ActiveModalKind::UninstallConfirm;
+        if (pendingSharedLaunchConsent.has_value()) return ActiveModalKind::SharedLaunchConsent;
+        if (pendingFreshSaveConfirm.has_value()) return ActiveModalKind::FreshSaveConfirm;
+        if (pendingExternalImportConfirm.has_value()) return ActiveModalKind::ExternalImportConfirm;
+        if (cartSpotlight.has_value()) return ActiveModalKind::CartSpotlight;
+        if (pendingPushConfirm.has_value()) return ActiveModalKind::PushConfirm;
+        if (pendingQrConfirm.has_value()) return ActiveModalKind::QrConfirm;
+        return ActiveModalKind::None;
+    }
+
     bool HasBlockingModal() const {
-        return pendingRestoreConfirm.has_value() ||
-               pendingUninstallConfirm.has_value() ||
-               pendingSharedLaunchConsent.has_value() ||
-               pendingPushConfirm.has_value() ||
-               pendingQrConfirm.has_value() ||
-               pendingCiaConfirm.has_value() ||
-               cartSpotlight.has_value();
+        return TopActiveModal() != ActiveModalKind::None;
     }
 };
 
@@ -321,6 +362,10 @@ public:
     aura::Rgb8 EffectiveAccentInk() const;
     bool IsLightTheme() const;
 
+    static std::string BuildNdsBootstrapIniWithSavePath(
+        const TitleEntry& entry,
+        bool widescreen,
+        const std::string& resolvedSavePath);
     static std::string BuildNdsBootstrapIni(
         const TitleEntry& entry,
         bool widescreen,

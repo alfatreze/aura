@@ -40,7 +40,7 @@ struct TitleEntry {
     uint64_t sizeBytes = 0;
     uint32_t playCount = 0;
     uint32_t playMinutes = 0;
-    uint8_t saveSlot = 1;
+    uint8_t saveSlot = 0;
     bool favorite = false;
     bool lumaPatchOrWide = false;
     bool giftWrapped = false;

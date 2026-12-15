@@ -5,6 +5,7 @@
 #include "aura/theme.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <sys/stat.h>
 
@@ -36,28 +37,130 @@ bool ReadSmallTextFile(const std::string& path, std::string& outText) {
     return true;
 }
 
-bool LoadPlaytimeDocInternal(const std::string& sdRoot, const std::string& cleanUid, aura::ProfilePlaytimeDoc& outDoc) {
+enum class OverlayReadStatus : uint8_t {
+    Ok = 0,
+    Missing,
+    CorruptOrError,
+};
+
+bool ValidateFavoritesJsonFile(const char* path, void*) {
+    if (!path) return false;
+    std::string text;
+    if (!ReadSmallTextFile(path, text)) return false;
+    std::vector<std::string> dummy;
+    return aura::ParseProfileFavoritesJson(text, dummy);
+}
+
+OverlayReadStatus LoadFavoritesKeysInternal(
+    const std::string& sdRoot,
+    const std::string& cleanUid,
+    bool isOwner,
+    std::vector<std::string>& outKeys) {
+
+    outKeys.clear();
+    const std::string jsonPath = JoinProfileSdPath(sdRoot, aura::ProfilePaths::FavoritesPath(cleanUid));
+    const AuraAtomicRecoverStatus rec =
+        aura_recover_atomic_file_validated(jsonPath.c_str(), ValidateFavoritesJsonFile, nullptr);
+    if (rec == AURA_RECOVER_BLOCKED_CORRUPT) {
+        return OverlayReadStatus::CorruptOrError;
+    }
+
+    const AuraProbeStatus probe = aura_fs_probe_file(jsonPath.c_str());
+    if (probe == AURA_PROBE_ERROR) {
+        return OverlayReadStatus::CorruptOrError;
+    }
+    if (probe == AURA_PROBE_REGULAR) {
+        std::string text;
+        if (!ReadSmallTextFile(jsonPath, text) || !aura::ParseProfileFavoritesJson(text, outKeys)) {
+            outKeys.clear();
+            return OverlayReadStatus::CorruptOrError;
+        }
+        return OverlayReadStatus::Ok;
+    }
+
+    if (isOwner) {
+        const std::string legacyPath = JoinProfileSdPath(sdRoot, "/_aura/favorites.txt");
+        const AuraProbeStatus legProbe = aura_fs_probe_file(legacyPath.c_str());
+        if (legProbe == AURA_PROBE_ERROR) {
+            return OverlayReadStatus::CorruptOrError;
+        }
+        if (legProbe == AURA_PROBE_REGULAR) {
+            FILE* f = std::fopen(legacyPath.c_str(), "rb");
+            if (!f) {
+                return OverlayReadStatus::CorruptOrError;
+            }
+            char line[256];
+            while (std::fgets(line, sizeof(line), f)) {
+                std::string s(line);
+                while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+                if (!s.empty() && std::find(outKeys.begin(), outKeys.end(), s) == outKeys.end()) {
+                    outKeys.push_back(std::move(s));
+                }
+            }
+            const bool ioErr = std::ferror(f) != 0;
+            if (std::fclose(f) != 0 || ioErr) {
+                outKeys.clear();
+                return OverlayReadStatus::CorruptOrError;
+            }
+            return OverlayReadStatus::Ok;
+        }
+    }
+
+    return OverlayReadStatus::Missing;
+}
+
+OverlayReadStatus LoadPlaytimeDocInternal(
+    const std::string& sdRoot,
+    const std::string& cleanUid,
+    aura::ProfilePlaytimeDoc& outDoc) {
+
+    outDoc = aura::ProfilePlaytimeDoc{};
+    outDoc.uid8 = cleanUid;
     std::string jsonPath = JoinProfileSdPath(sdRoot, aura::ProfilePaths::PlaytimePath(cleanUid));
     const AuraAtomicRecoverStatus rec =
         aura_recover_atomic_file_validated(jsonPath.c_str(), aura_validate_json_object_file, nullptr);
+    if (rec == AURA_RECOVER_BLOCKED_CORRUPT) {
+        return OverlayReadStatus::CorruptOrError;
+    }
+
+    const AuraProbeStatus jsonProbe = aura_fs_probe_file(jsonPath.c_str());
+    if (jsonProbe == AURA_PROBE_ERROR) {
+        return OverlayReadStatus::CorruptOrError;
+    }
     std::string text;
-    if (rec != AURA_RECOVER_BLOCKED_CORRUPT &&
-        ReadSmallTextFile(jsonPath, text) &&
-        aura::ParseProfilePlaytimeJson(text, outDoc)) {
-        return true;
+    if (jsonProbe == AURA_PROBE_REGULAR) {
+        if (!ReadSmallTextFile(jsonPath, text) || !aura::ParseProfilePlaytimeJson(text, outDoc)) {
+            return OverlayReadStatus::CorruptOrError;
+        }
+        return OverlayReadStatus::Ok;
     }
 
     std::string legacyProfTxt = JoinProfileSdPath(sdRoot, aura::ProfilePaths::ProfileDir(cleanUid) + "/playtime.txt");
-    if (ReadSmallTextFile(legacyProfTxt, text)) {
-        return aura::ParseLegacyPlaytimeTxt(text, cleanUid, outDoc);
+    const AuraProbeStatus profTxtProbe = aura_fs_probe_file(legacyProfTxt.c_str());
+    if (profTxtProbe == AURA_PROBE_ERROR) {
+        return OverlayReadStatus::CorruptOrError;
     }
+    if (profTxtProbe == AURA_PROBE_REGULAR) {
+        if (!ReadSmallTextFile(legacyProfTxt, text) || !aura::ParseLegacyPlaytimeTxt(text, cleanUid, outDoc)) {
+            return OverlayReadStatus::CorruptOrError;
+        }
+        return OverlayReadStatus::Ok;
+    }
+
     if (cleanUid == "owner001") {
         std::string legacyGlobalTxt = JoinProfileSdPath(sdRoot, "/_aura/playtime.txt");
-        if (ReadSmallTextFile(legacyGlobalTxt, text)) {
-            return aura::ParseLegacyPlaytimeTxt(text, cleanUid, outDoc);
+        const AuraProbeStatus globProbe = aura_fs_probe_file(legacyGlobalTxt.c_str());
+        if (globProbe == AURA_PROBE_ERROR) {
+            return OverlayReadStatus::CorruptOrError;
+        }
+        if (globProbe == AURA_PROBE_REGULAR) {
+            if (!ReadSmallTextFile(legacyGlobalTxt, text) || !aura::ParseLegacyPlaytimeTxt(text, cleanUid, outDoc)) {
+                return OverlayReadStatus::CorruptOrError;
+            }
+            return OverlayReadStatus::Ok;
         }
     }
-    return false;
+    return OverlayReadStatus::Missing;
 }
 
 }  // namespace
@@ -123,9 +226,11 @@ aura::ManifestLoadStatus LoadProfilesManifest(const std::string& sdRoot, aura::P
     }
 
     struct stat st{};
+    errno = 0;
     if (stat(path.c_str(), &st) != 0) {
+        const int err = errno;
         setDefaultFallback();
-        return aura::ManifestLoadStatus::Missing;
+        return (err == ENOENT) ? aura::ManifestLoadStatus::Missing : aura::ManifestLoadStatus::CorruptOrUnsupported;
     }
     if (S_ISDIR(st.st_mode)) {
         setDefaultFallback();
@@ -162,38 +267,15 @@ bool LoadProfileFavorites(
 
     if (sdRoot.empty()) return false;
     std::string cleanUid = aura::SanitizeProfileUid8(uid8);
-    std::string jsonPath = JoinProfileSdPath(sdRoot, aura::ProfilePaths::FavoritesPath(cleanUid));
-    aura_recover_atomic_file(jsonPath.c_str());
-
     std::vector<std::string> keys;
-    std::string text;
-    if (ReadSmallTextFile(jsonPath, text) && aura::ParseProfileFavoritesJson(text, keys)) {
+    const OverlayReadStatus st = LoadFavoritesKeysInternal(sdRoot, cleanUid, isOwner, keys);
+    if (st == OverlayReadStatus::Ok) {
         for (auto& t : titles) {
             std::string tk = TitleKey(t);
             t.favorite = (std::find(keys.begin(), keys.end(), tk) != keys.end());
         }
         return true;
     }
-
-    if (isOwner) {
-        std::string legacyPath = JoinProfileSdPath(sdRoot, "/_aura/favorites.txt");
-        FILE* f = std::fopen(legacyPath.c_str(), "rb");
-        if (f) {
-            char line[256];
-            while (std::fgets(line, sizeof(line), f)) {
-                std::string s(line);
-                while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
-                if (!s.empty()) keys.push_back(std::move(s));
-            }
-            std::fclose(f);
-            for (auto& t : titles) {
-                std::string tk = TitleKey(t);
-                t.favorite = (std::find(keys.begin(), keys.end(), tk) != keys.end());
-            }
-            return true;
-        }
-    }
-
     return false;
 }
 
@@ -205,28 +287,57 @@ bool SaveProfileFavorites(
 
     if (sdRoot.empty()) return false;
     std::string cleanUid = aura::SanitizeProfileUid8(uid8);
+
+    std::vector<std::string> existingKeys;
+    const OverlayReadStatus existingSt = LoadFavoritesKeysInternal(sdRoot, cleanUid, isOwner, existingKeys);
+    if (existingSt == OverlayReadStatus::CorruptOrError) {
+        return false;
+    }
+
     EnsureDirRecursive(JoinProfileSdPath(sdRoot, aura::ProfilePaths::ProfileDir(cleanUid)));
 
-    std::vector<std::string> keys;
-    std::string legacyTxt;
+    std::vector<std::string> knownTitleKeys;
+    knownTitleKeys.reserve(titles.size());
+    for (const auto& t : titles) {
+        std::string tk = TitleKey(t);
+        if (!tk.empty()) knownTitleKeys.push_back(std::move(tk));
+    }
+
+    // Preserve unrecognized keys (e.g. DS game-code keys written by Aura Lite or unmounted titles, `P2-02`).
+    std::vector<std::string> mergedKeys;
+    for (const auto& k : existingKeys) {
+        if (!k.empty() &&
+            std::find(knownTitleKeys.begin(), knownTitleKeys.end(), k) == knownTitleKeys.end() &&
+            std::find(mergedKeys.begin(), mergedKeys.end(), k) == mergedKeys.end()) {
+            mergedKeys.push_back(k);
+        }
+    }
     for (const auto& t : titles) {
         if (!t.favorite) continue;
         std::string tk = TitleKey(t);
-        keys.push_back(tk);
-        if (isOwner) {
-            legacyTxt += tk;
+        if (!tk.empty() && std::find(mergedKeys.begin(), mergedKeys.end(), tk) == mergedKeys.end()) {
+            mergedKeys.push_back(std::move(tk));
+        }
+    }
+
+    std::string legacyTxt;
+    if (isOwner) {
+        for (const auto& k : mergedKeys) {
+            legacyTxt += k;
             legacyTxt.push_back('\n');
         }
     }
 
-    std::string jsonStr = aura::SerializeProfileFavoritesJson(cleanUid, keys);
+    std::string jsonStr = aura::SerializeProfileFavoritesJson(cleanUid, mergedKeys);
     std::string jsonPath = JoinProfileSdPath(sdRoot, aura::ProfilePaths::FavoritesPath(cleanUid));
     bool ok = aura_atomic_write_bytes(jsonPath.c_str(), jsonStr.data(), jsonStr.size());
 
-    if (isOwner) {
+    if (ok && isOwner) {
         EnsureDirRecursive(JoinProfileSdPath(sdRoot, "/_aura"));
         std::string legacyPath = JoinProfileSdPath(sdRoot, "/_aura/favorites.txt");
-        aura_atomic_write_bytes(legacyPath.c_str(), legacyTxt.data(), legacyTxt.size());
+        if (!aura_atomic_write_bytes(legacyPath.c_str(), legacyTxt.data(), legacyTxt.size())) {
+            ok = false;
+        }
     }
     return ok;
 }
@@ -239,7 +350,7 @@ bool LoadProfilePlaytime(
     if (sdRoot.empty()) return false;
     std::string cleanUid = aura::SanitizeProfileUid8(uid8);
     aura::ProfilePlaytimeDoc doc;
-    if (!LoadPlaytimeDocInternal(sdRoot, cleanUid, doc)) {
+    if (LoadPlaytimeDocInternal(sdRoot, cleanUid, doc) != OverlayReadStatus::Ok) {
         return false;
     }
 
@@ -265,10 +376,12 @@ bool SaveProfilePlaytime(
 
     if (sdRoot.empty()) return false;
     std::string cleanUid = aura::SanitizeProfileUid8(uid8);
-    EnsureDirRecursive(JoinProfileSdPath(sdRoot, aura::ProfilePaths::ProfileDir(cleanUid)));
 
     aura::ProfilePlaytimeDoc doc;
-    LoadPlaytimeDocInternal(sdRoot, cleanUid, doc);
+    if (LoadPlaytimeDocInternal(sdRoot, cleanUid, doc) == OverlayReadStatus::CorruptOrError) {
+        return false;
+    }
+    EnsureDirRecursive(JoinProfileSdPath(sdRoot, aura::ProfilePaths::ProfileDir(cleanUid)));
     doc.schemaVersion = aura::ProfilePlaytimeDoc::kSchemaVersion;
     doc.uid8 = cleanUid;
 

@@ -20,6 +20,11 @@
 namespace aura3ds {
 namespace {
 
+std::string FormatSaveSlotLabel(uint8_t slot) {
+    if (slot == 0) return ".sav (0)";
+    return ".sav" + std::to_string(static_cast<unsigned>(slot)) + " (" + std::to_string(static_cast<unsigned>(slot)) + ")";
+}
+
 #ifdef __3DS__
 inline u32 ToC2D(aura::Rgb8 c, u8 alpha = 255) {
     return C2D_Color32(c.r, c.g, c.b, alpha);
@@ -935,10 +940,10 @@ void DrawTopScreenForEye(
         DrawTextC2D(buf, font, 94, 176, 0.38f, ToC2D(sub), C2D_AlignLeft, linePub.c_str());
 
         char stats[96];
-        std::snprintf(stats, sizeof(stats), "%u× played · %s · Slot %u",
+        std::snprintf(stats, sizeof(stats), "%u× played · %s · %s",
             static_cast<unsigned>(sel->playCount),
             AuraController::FormatPlayHours(sel->playMinutes).c_str(),
-            static_cast<unsigned>(sel->saveSlot));
+            FormatSaveSlotLabel(sel->saveSlot).c_str());
         DrawRoundedRect(94, 196, 178, 16, 8, pillBg);
         DrawTextC2D(buf, font, 102, 196, 0.35f, ToC2D(sub), C2D_AlignLeft, stats);
         if (sel->favorite) {
@@ -1064,21 +1069,7 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
         DrawTextC2D(buf, font, 283, 211, 0.35f, ToC2D(txt), C2D_AlignCenter, aura::Tr(loc, aura::UiStr::Options));
     };
 
-    if (st.cartSpotlight.has_value()) {
-        const auto& cart = *st.cartSpotlight;
-        DrawRoundedRect(18, 26, 284, 188, 16, cardBg);
-        DrawRoundedOutline(18, 26, 284, 188, 16, 1.6f, ToC2D(accInk));
-        DrawTextC2D(buf, font, 160, 36, 0.42f, ToC2D(accInk), C2D_AlignCenter, "Slot-1 Cartridge Detected");
-        DrawTextC2D(buf, font, 160, 62, 0.46f, ToC2D(txt), C2D_AlignCenter, cart.name.c_str());
-        DrawTextC2D(buf, font, 160, 84, 0.35f, ToC2D(sub), C2D_AlignCenter, (cart.publisher + " · " + cart.productCode).c_str());
-
-        DrawRoundedRect(34, 112, 252, 28, 12, ToC2D(accInk));
-        DrawTextC2D(buf, font, 160, 119, 0.40f, ToC2D(onAcc), C2D_AlignCenter, "Launch Cartridge (A)");
-        DrawRoundedRect(34, 146, 252, 26, 12, pillBg);
-        DrawTextC2D(buf, font, 160, 152, 0.37f, ToC2D(txt), C2D_AlignCenter, "Back Up Cart Save (Y)");
-        DrawRoundedRect(34, 178, 252, 24, 11, pillBg);
-        DrawTextC2D(buf, font, 160, 183, 0.35f, ToC2D(sub), C2D_AlignCenter, "Dismiss (B)");
-    } else if (st.view == AppView::HomeGrid) {
+    if (st.view == AppView::HomeGrid) {
         drawTopLeftAvatarBadge();
         // Filter chips (All, 3DS, DS, Fav, Ply, Log)
         const char* fLabels[6] = {"All", "3DS", "DS", "Fav", "Ply", "Log"};
@@ -1213,21 +1204,7 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
         }
         DrawTextC2D(buf, font, 296, 20, 0.40f, ToC2D(sub), C2D_AlignRight, "B");
 
-        if (st.pendingRestoreConfirm.has_value()) {
-            const auto& rp = *st.pendingRestoreConfirm;
-            DrawRoundedRect(46, 50, 236, 168, 12, cardBg);
-            DrawRoundedOutline(46, 50, 236, 168, 12, 1.4f, ToC2D(accInk));
-            DrawTextC2D(buf, font, 164, 58, 0.42f, ToC2D(txt), C2D_AlignCenter, "Confirm Save Restore");
-            std::string l1 = rp.titleName + " (" + std::to_string(rp.fileCount) + " file(s))";
-            std::string l2 = "Size: " + AuraController::FormatBytesHuman(rp.totalBytes);
-            DrawTextC2D(buf, font, 58, 86, 0.36f, ToC2D(txt), C2D_AlignLeft, l1.c_str());
-            DrawTextC2D(buf, font, 58, 106, 0.35f, ToC2D(sub), C2D_AlignLeft, l2.c_str());
-            DrawTextC2D(buf, font, 58, 128, 0.33f, ToC2D(accInk), C2D_AlignLeft, "Auto-backups current save first");
-            DrawRoundedRect(58, 174, 100, 28, 11, ToC2D(accInk));
-            DrawTextC2D(buf, font, 108, 181, 0.38f, ToC2D(onAcc), C2D_AlignCenter, "Restore");
-            DrawRoundedRect(170, 174, 100, 28, 11, pillBg);
-            DrawTextC2D(buf, font, 220, 181, 0.38f, ToC2D(txt), C2D_AlignCenter, "Cancel");
-        } else if (!st.drawerDetailsOpen) {
+        if (!st.drawerDetailsOpen) {
             DrawRoundedRect(50, 44, 248, 24, 11, ToC2D(accInk));
             DrawTextC2D(buf, font, 174, 49, 0.40f, ToC2D(onAcc), C2D_AlignCenter, "Launch Title (A)");
 
@@ -1264,7 +1241,7 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
                 DrawTextC2D(buf, font, 52, 44, 0.38f, ToC2D(accInk), C2D_AlignLeft, "< Back to Options");
                 std::string tidHex = aura::FormatTitleIdHex(sel->titleId);
                 DrawTextC2D(buf, font, 52, 64, 0.33f, ToC2D(sub), C2D_AlignLeft, ("Title ID: " + tidHex).c_str());
-                DrawTextC2D(buf, font, 52, 80, 0.33f, ToC2D(sub), C2D_AlignLeft, ("Code: " + sel->productCode + " · Slot " + std::to_string(sel->saveSlot)).c_str());
+                DrawTextC2D(buf, font, 52, 80, 0.33f, ToC2D(sub), C2D_AlignLeft, ("Code: " + sel->productCode + " · " + FormatSaveSlotLabel(sel->saveSlot)).c_str());
                 DrawTextC2D(buf, font, 52, 96, 0.33f, ToC2D(sub), C2D_AlignLeft, ("Size: " + AuraController::FormatBytesHuman(sel->sizeBytes)).c_str());
 
                 DrawRoundedRect(52, 116, 114, 22, 9, ToC2D(accInk));
@@ -1285,7 +1262,7 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
                 DrawTextC2D(buf, font, 52, 44, 0.38f, ToC2D(accInk), C2D_AlignLeft, "< Back to Options");
                 std::string tidHex = aura::FormatTitleIdHex(sel->titleId);
                 DrawTextC2D(buf, font, 52, 64, 0.33f, ToC2D(sub), C2D_AlignLeft, ("Title ID: " + tidHex).c_str());
-                DrawTextC2D(buf, font, 52, 80, 0.33f, ToC2D(sub), C2D_AlignLeft, ("Code: " + sel->productCode + " · Slot " + std::to_string(sel->saveSlot)).c_str());
+                DrawTextC2D(buf, font, 52, 80, 0.33f, ToC2D(sub), C2D_AlignLeft, ("Code: " + sel->productCode + " · " + FormatSaveSlotLabel(sel->saveSlot)).c_str());
                 std::string sizeOwner = "Size: " + AuraController::FormatBytesHuman(sel->sizeBytes) +
                     " · Save: " + st.selectedCtrSaveInfo.ownerDisplay;
                 DrawTextC2D(buf, font, 52, 96, 0.33f, ToC2D(accInk), C2D_AlignLeft, sizeOwner.c_str());
@@ -1311,7 +1288,7 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
                 DrawTextC2D(buf, font, 52, 48, 0.40f, ToC2D(accInk), C2D_AlignLeft, "< Back to Options");
                 std::string tidHex = aura::FormatTitleIdHex(sel->titleId);
                 DrawTextC2D(buf, font, 52, 74, 0.34f, ToC2D(sub), C2D_AlignLeft, ("Title ID: " + tidHex).c_str());
-                DrawTextC2D(buf, font, 52, 92, 0.34f, ToC2D(sub), C2D_AlignLeft, ("Code: " + sel->productCode + " · Slot " + std::to_string(sel->saveSlot)).c_str());
+                DrawTextC2D(buf, font, 52, 92, 0.34f, ToC2D(sub), C2D_AlignLeft, ("Code: " + sel->productCode + " · " + FormatSaveSlotLabel(sel->saveSlot)).c_str());
                 DrawTextC2D(buf, font, 52, 110, 0.34f, ToC2D(sub), C2D_AlignLeft, ("Size: " + AuraController::FormatBytesHuman(sel->sizeBytes)).c_str());
                 if (st.selectedCtrSaveInfo.status == CtrSaveSwapStatus::CartOrSharedSave) {
                     DrawTextC2D(buf, font, 52, 126, 0.31f, ToC2D(sub), C2D_AlignLeft, "Cart / Shared Save (3DS swap N/A)");
@@ -1370,30 +1347,13 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
                 }
             }
         } else if (st.installerTab == InstallerTab::QrUrl) {
-            if (st.pendingQrConfirm.has_value()) {
-                const auto& qr = *st.pendingQrConfirm;
-                DrawRoundedRect(14, 42, 292, 182, 14, cardBg);
-                DrawRoundedOutline(14, 42, 292, 182, 14, 1.4f, ToC2D(accInk));
-                DrawTextC2D(buf, font, 160, 52, 0.44f, ToC2D(txt), C2D_AlignCenter, "Confirm HTTPS Download");
-                DrawTextC2D(buf, font, 26, 80, 0.36f, ToC2D(sub), C2D_AlignLeft, ("Host: " + qr.displayHost).c_str());
-                DrawTextC2D(buf, font, 26, 100, 0.36f, ToC2D(sub), C2D_AlignLeft, ("File: " + qr.filename).c_str());
-                std::string shaShort = qr.expectedSha256Hex.size() >= 16
-                    ? ("SHA256: " + qr.expectedSha256Hex.substr(0, 10) + "..." + qr.expectedSha256Hex.substr(qr.expectedSha256Hex.size() - 8))
-                    : "SHA256: pinned";
-                DrawTextC2D(buf, font, 26, 120, 0.34f, ToC2D(accInk), C2D_AlignLeft, shaShort.c_str());
-                DrawRoundedRect(26, 174, 126, 30, 14, ToC2D(accInk));
-                DrawTextC2D(buf, font, 89, 181, 0.40f, ToC2D(onAcc), C2D_AlignCenter, "Confirm");
-                DrawRoundedRect(168, 174, 126, 30, 14, pillBg);
-                DrawTextC2D(buf, font, 231, 181, 0.40f, ToC2D(txt), C2D_AlignCenter, "Cancel");
-            } else {
-                DrawRoundedRect(16, 46, 288, 140, 14, cardBg);
-                DrawTextC2D(buf, font, 160, 68, 0.44f, ToC2D(txt), C2D_AlignCenter, "Pinned HTTPS QR Installer");
-                DrawTextC2D(buf, font, 160, 96, 0.36f, ToC2D(sub), C2D_AlignCenter,
-                    st.qrCameraActive ? "Scanning live with outer 3DS camera..." : "Requires HTTPS + SHA-256 + RomFS CA");
-                DrawRoundedRect(56, 134, 208, 30, 15, ToC2D(accInk));
-                DrawTextC2D(buf, font, 160, 141, 0.42f, ToC2D(onAcc), C2D_AlignCenter,
-                    st.qrCameraActive ? "Stop QR Camera" : "Start QR Camera");
-            }
+            DrawRoundedRect(16, 46, 288, 140, 14, cardBg);
+            DrawTextC2D(buf, font, 160, 68, 0.44f, ToC2D(txt), C2D_AlignCenter, "Pinned HTTPS QR Installer");
+            DrawTextC2D(buf, font, 160, 96, 0.36f, ToC2D(sub), C2D_AlignCenter,
+                st.qrCameraActive ? "Scanning live with outer 3DS camera..." : "Requires HTTPS + SHA-256 + RomFS CA");
+            DrawRoundedRect(56, 134, 208, 30, 15, ToC2D(accInk));
+            DrawTextC2D(buf, font, 160, 141, 0.42f, ToC2D(onAcc), C2D_AlignCenter,
+                st.qrCameraActive ? "Stop QR Camera" : "Start QR Camera");
         } else {
             if (!st.receiveSheetOpen) {
                 DrawRoundedRect(16, 46, 288, 150, 14, cardBg);
@@ -1401,24 +1361,6 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
                 DrawTextC2D(buf, font, 160, 98, 0.36f, ToC2D(sub), C2D_AlignCenter, "Socket stays closed until you open Receive");
                 DrawRoundedRect(50, 138, 220, 32, 16, ToC2D(accInk));
                 DrawTextC2D(buf, font, 160, 146, 0.42f, ToC2D(onAcc), C2D_AlignCenter, "Open Receive Sheet");
-            } else if (st.pendingPushConfirm.has_value()) {
-                const auto& p = *st.pendingPushConfirm;
-                DrawRoundedRect(14, 42, 292, 186, 14, cardBg);
-                DrawRoundedOutline(14, 42, 292, 186, 14, 1.5f, ToC2D(accInk));
-                DrawTextC2D(buf, font, 160, 50, 0.44f, ToC2D(txt), C2D_AlignCenter,
-                    p.replacesExisting ? "Replace Existing FX?" : "Tap-to-Accept Push v2");
-                DrawTextC2D(buf, font, 26, 76, 0.38f, ToC2D(txt), C2D_AlignLeft, p.filename.c_str());
-                std::string meta = (p.titleId != 0 ? ("TID " + aura::FormatTitleIdHex(p.titleId) + " · ") : "") +
-                                   AuraController::FormatBytesHuman(p.payloadSize) +
-                                   (p.replacesExisting ? " · Replaces live" : "");
-                DrawTextC2D(buf, font, 26, 98, 0.35f, ToC2D(sub), C2D_AlignLeft, meta.c_str());
-                DrawRoundedRect(26, 126, 268, 28, 10, pillBg);
-                DrawTextC2D(buf, font, 160, 132, 0.36f, ToC2D(txt), C2D_AlignCenter,
-                    st.receiverDeleteCiaAfterInstall ? "Delete .cia after install: ON (Tap)" : "Delete .cia after install: OFF (Tap)");
-                DrawRoundedRect(26, 174, 126, 32, 14, ToC2D(accInk));
-                DrawTextC2D(buf, font, 89, 182, 0.42f, ToC2D(onAcc), C2D_AlignCenter, "Accept (A)");
-                DrawRoundedRect(168, 174, 126, 32, 14, C2D_Color32(205, 68, 92, 220));
-                DrawTextC2D(buf, font, 231, 182, 0.42f, C2D_Color32(255, 255, 255, 255), C2D_AlignCenter, "Decline (B)");
             } else {
                 DrawRoundedRect(16, 44, 288, 168, 14, cardBg);
                 DrawRoundedOutline(16, 44, 288, 168, 14, 1.0f, cardBorder);
@@ -1827,88 +1769,236 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
         DrawTextC2D(buf, font, 160, 209, 0.36f, ToC2D(onAcc), C2D_AlignCenter, "Assign Quarantine to Selected (A)");
     }
 
-    // Modal confirmation overlays (topmost layer)
-    if (st.pendingUninstallConfirm.has_value()) {
-        const auto& u = *st.pendingUninstallConfirm;
-        C2D_DrawRectSolid(0, 0, 0.5f, 320, 240, C2D_Color32(8, 6, 16, 175));
-        DrawRoundedRect(20, 32, 280, 184, 14, cardBg);
-        DrawRoundedOutline(20, 32, 280, 184, 14, 1.5f, C2D_Color32(235, 64, 88, 245));
-        DrawTextC2D(buf, font, 160, 44, 0.44f, C2D_Color32(255, 120, 140, 255), C2D_AlignCenter, "Confirm Uninstall Title");
-        DrawTextC2D(buf, font, 32, 74, 0.38f, ToC2D(txt), C2D_AlignLeft, u.name.c_str());
-        std::string idLine = std::string(PlatformLabel(u.platform)) + " · " +
-            (!u.ndsPath.empty() ? u.ndsPath : aura::FormatTitleIdHex(u.titleId));
-        if (idLine.size() > 40) idLine.resize(40);
-        DrawTextC2D(buf, font, 32, 98, 0.32f, ToC2D(sub), C2D_AlignLeft, idLine.c_str());
-        DrawTextC2D(buf, font, 32, 124, 0.33f, ToC2D(sub), C2D_AlignLeft, "Removes installed title from system.");
-        DrawRoundedRect(34, 174, 120, 30, 12, C2D_Color32(225, 52, 76, 245));
-        DrawTextC2D(buf, font, 94, 182, 0.38f, C2D_Color32(255, 255, 255, 255), C2D_AlignCenter, "Uninstall (A)");
-        DrawRoundedRect(166, 174, 120, 30, 12, pillBg);
-        DrawTextC2D(buf, font, 226, 182, 0.38f, ToC2D(txt), C2D_AlignCenter, "Cancel (B)");
-    } else if (st.pendingSharedLaunchConsent.has_value()) {
-        const auto& c = *st.pendingSharedLaunchConsent;
-        C2D_DrawRectSolid(0, 0, 0.5f, 320, 240, C2D_Color32(8, 6, 16, 175));
-        DrawRoundedRect(16, 26, 288, 192, 14, cardBg);
-        DrawRoundedOutline(16, 26, 288, 192, 14, 1.5f, C2D_Color32(245, 168, 48, 240));
-        DrawTextC2D(buf, font, 160, 36, 0.44f, C2D_Color32(245, 188, 88, 255), C2D_AlignCenter, "Shared Save Notice");
-        DrawTextC2D(buf, font, 28, 62, 0.38f, ToC2D(txt), C2D_AlignLeft, c.target.name.c_str());
-        std::string ownerLine = "Save owner: " + c.ownerDisplay + " · Playing: " + controller.ActiveProfile().displayName;
-        if (ownerLine.size() > 44) ownerLine.resize(44);
-        DrawTextC2D(buf, font, 28, 84, 0.32f, ToC2D(accInk), C2D_AlignLeft, ownerLine.c_str());
+    // Modal confirmation overlays (single TopActiveModal priority source of truth, `P3-03`)
+    switch (st.TopActiveModal()) {
+        case ActiveModalKind::CiaConfirm: {
+            const auto& c = *st.pendingCiaConfirm;
+            C2D_DrawRectSolid(0, 0, 0.5f, 320, 240, C2D_Color32(8, 6, 16, 185));
+            DrawRoundedRect(10, 12, 300, 216, 14, cardBg);
+            u32 outlineCol = c.titleIdMismatch ? C2D_Color32(235, 72, 96, 245) : ToC2D(accInk);
+            DrawRoundedOutline(10, 12, 300, 216, 14, 1.6f, outlineCol);
+            DrawTextC2D(buf, font, 160, 20, 0.42f,
+                c.titleIdMismatch ? C2D_Color32(255, 120, 140, 255) : ToC2D(txt),
+                C2D_AlignCenter,
+                c.titleIdMismatch ? "TID Mismatch — Confirm Install" : "Confirm CIA Install");
+            std::string fname = c.filename.size() > 42 ? (c.filename.substr(0, 39) + "...") : c.filename;
+            DrawTextC2D(buf, font, 22, 42, 0.34f, ToC2D(txt), C2D_AlignLeft, fname.c_str());
+            std::string actualLine = "Actual TID: " + aura::FormatTitleIdHex(c.actualTitleId) +
+                " v" + std::to_string(static_cast<unsigned>(c.titleVersion));
+            DrawTextC2D(buf, font, 22, 58, 0.31f, ToC2D(accInk), C2D_AlignLeft, actualLine.c_str());
+            std::string sizeSrc = AuraController::FormatBytesHuman(c.fileSize) + " · " + c.sourceLabel;
+            if (sizeSrc.size() > 44) sizeSrc.resize(44);
+            DrawTextC2D(buf, font, 22, 74, 0.30f, ToC2D(sub), C2D_AlignLeft, sizeSrc.c_str());
 
-        std::string r1 = c.reason;
-        std::string r2;
-        if (r1.size() > 42) {
-            size_t cut = r1.rfind(' ', 42);
-            if (cut == std::string::npos || cut < 18) cut = 42;
-            r2 = r1.substr(cut);
-            while (!r2.empty() && r2.front() == ' ') r2.erase(r2.begin());
-            r1.resize(cut);
-            if (r2.size() > 42) r2.resize(42);
+            float nextY = 90.0f;
+            if (c.titleIdMismatch) {
+                std::string decLine = "Declared TID: " + aura::FormatTitleIdHex(c.declaredTitleId) + " (DIFFERS!)";
+                DrawTextC2D(buf, font, 22, nextY, 0.30f, C2D_Color32(255, 130, 145, 255), C2D_AlignLeft, decLine.c_str());
+                nextY += 16.0f;
+            }
+            if (!c.effectiveOrigin.empty()) {
+                const std::string fullOrigin = "Origin: " + c.effectiveOrigin;
+                std::string o1 = fullOrigin.substr(0, std::min<size_t>(44, fullOrigin.size()));
+                DrawTextC2D(buf, font, 22, nextY, 0.29f, ToC2D(sub), C2D_AlignLeft, o1.c_str());
+                nextY += 14.0f;
+                if (fullOrigin.size() > 44) {
+                    std::string o2 = fullOrigin.substr(44, std::min<size_t>(44, fullOrigin.size() - 44));
+                    DrawTextC2D(buf, font, 22, nextY, 0.29f, ToC2D(sub), C2D_AlignLeft, o2.c_str());
+                    nextY += 14.0f;
+                }
+            }
+            std::string shaLine = c.sha256Hex.size() >= 16
+                ? ("SHA256: " + c.sha256Hex.substr(0, 12) + "..." + c.sha256Hex.substr(c.sha256Hex.size() - 8))
+                : "SHA256: verified";
+            DrawTextC2D(buf, font, 22, std::min(nextY, 136.0f), 0.29f, ToC2D(sub), C2D_AlignLeft, shaLine.c_str());
+
+            DrawRoundedRect(22, 152, 276, 22, 9, pillBg);
+            DrawTextC2D(buf, font, 160, 156, 0.32f, ToC2D(txt), C2D_AlignCenter,
+                c.deleteAfterInstall ? "Delete .cia after install: YES (X/Tap)" : "Keep .cia after install: YES (X/Tap)");
+
+            DrawRoundedRect(22, 182, 130, 32, 12,
+                c.titleIdMismatch ? C2D_Color32(225, 64, 88, 245) : ToC2D(accInk));
+            DrawTextC2D(buf, font, 87, 190, 0.38f,
+                c.titleIdMismatch ? C2D_Color32(255, 255, 255, 255) : ToC2D(onAcc),
+                C2D_AlignCenter, "Install (A)");
+            DrawRoundedRect(168, 182, 130, 32, 12, pillBg);
+            DrawTextC2D(buf, font, 233, 190, 0.38f, ToC2D(txt), C2D_AlignCenter, "Decline (B)");
+            break;
         }
-        DrawTextC2D(buf, font, 28, 110, 0.31f, ToC2D(sub), C2D_AlignLeft, r1.c_str());
-        if (!r2.empty()) {
-            DrawTextC2D(buf, font, 28, 128, 0.31f, ToC2D(sub), C2D_AlignLeft, r2.c_str());
+        case ActiveModalKind::RestoreConfirm: {
+            const auto& rp = *st.pendingRestoreConfirm;
+            C2D_DrawRectSolid(0, 0, 0.5f, 320, 240, C2D_Color32(8, 6, 16, 180));
+            DrawRoundedRect(14, 18, 292, 204, 14, cardBg);
+            DrawRoundedOutline(14, 18, 292, 204, 14, 1.5f, ToC2D(accInk));
+            DrawTextC2D(buf, font, 160, 28, 0.43f, ToC2D(txt), C2D_AlignCenter,
+                rp.manifestVerified ? "Confirm Save Restore" : "Confirm Unverified Import");
+            std::string l1 = rp.titleName + " (" + std::to_string(rp.fileCount) + " file(s) · " +
+                AuraController::FormatBytesHuman(rp.totalBytes) + ")";
+            if (l1.size() > 44) l1.resize(44);
+            DrawTextC2D(buf, font, 26, 54, 0.34f, ToC2D(txt), C2D_AlignLeft, l1.c_str());
+            std::string srcProf = rp.sourceProfileUid.empty() ? "unknown" : rp.sourceProfileUid;
+            std::string l2 = "Profile: " + srcProf + " · Slot: " + FormatSaveSlotLabel(rp.sourceSaveSlot);
+            if (l2.size() > 44) l2.resize(44);
+            DrawTextC2D(buf, font, 26, 76, 0.32f, ToC2D(accInk), C2D_AlignLeft, l2.c_str());
+            if (!rp.sourceRomPath.empty()) {
+                std::string l3 = "ROM: " + rp.sourceRomPath;
+                if (l3.size() > 44) l3 = "ROM: ..." + l3.substr(l3.size() - 36);
+                DrawTextC2D(buf, font, 26, 98, 0.30f, ToC2D(sub), C2D_AlignLeft, l3.c_str());
+            } else {
+                const size_t slash = rp.sourceDir.find_last_of('/');
+                const std::string snapName = (slash == std::string::npos) ? rp.sourceDir : rp.sourceDir.substr(slash + 1);
+                std::string l3 = "Snapshot: " + snapName;
+                if (l3.size() > 44) l3.resize(44);
+                DrawTextC2D(buf, font, 26, 98, 0.30f, ToC2D(sub), C2D_AlignLeft, l3.c_str());
+            }
+            DrawTextC2D(buf, font, 26, 122, 0.31f, ToC2D(sub), C2D_AlignLeft,
+                rp.manifestVerified ? "Auto-backups current save first" : "External save (missing .meta.json)");
+            DrawRoundedRect(28, 174, 124, 32, 12, ToC2D(accInk));
+            DrawTextC2D(buf, font, 90, 182, 0.38f, ToC2D(onAcc), C2D_AlignCenter, "Restore (A)");
+            DrawRoundedRect(168, 174, 124, 32, 12, pillBg);
+            DrawTextC2D(buf, font, 230, 182, 0.38f, ToC2D(txt), C2D_AlignCenter, "Cancel (B)");
+            break;
         }
-        DrawRoundedRect(30, 178, 124, 30, 12, ToC2D(accInk));
-        DrawTextC2D(buf, font, 92, 186, 0.38f, ToC2D(onAcc), C2D_AlignCenter, "Launch (A)");
-        DrawRoundedRect(166, 178, 124, 30, 12, pillBg);
-        DrawTextC2D(buf, font, 228, 186, 0.38f, ToC2D(txt), C2D_AlignCenter, "Cancel (B)");
-    } else if (st.pendingCiaConfirm.has_value()) {
-        const auto& c = *st.pendingCiaConfirm;
-        C2D_DrawRectSolid(0, 0, 0.5f, 320, 240, C2D_Color32(8, 6, 16, 180));
-        DrawRoundedRect(14, 24, 292, 196, 14, cardBg);
-        u32 outlineCol = c.titleIdMismatch ? C2D_Color32(235, 72, 96, 245) : ToC2D(accInk);
-        DrawRoundedOutline(14, 24, 292, 196, 14, 1.6f, outlineCol);
-        DrawTextC2D(buf, font, 160, 32, 0.44f,
-            c.titleIdMismatch ? C2D_Color32(255, 120, 140, 255) : ToC2D(txt),
-            C2D_AlignCenter,
-            c.titleIdMismatch ? "TID Mismatch — Confirm Install" : "Confirm CIA Install");
-        DrawTextC2D(buf, font, 26, 58, 0.36f, ToC2D(txt), C2D_AlignLeft, c.filename.c_str());
-        std::string actualLine = "Actual TID: " + aura::FormatTitleIdHex(c.actualTitleId) +
-            " v" + std::to_string(static_cast<unsigned>(c.titleVersion));
-        DrawTextC2D(buf, font, 26, 78, 0.32f, ToC2D(accInk), C2D_AlignLeft, actualLine.c_str());
-        std::string sizeSrc = AuraController::FormatBytesHuman(c.fileSize) + " · " + c.sourceLabel;
-        if (sizeSrc.size() > 42) sizeSrc.resize(42);
-        DrawTextC2D(buf, font, 26, 98, 0.31f, ToC2D(sub), C2D_AlignLeft, sizeSrc.c_str());
-        if (c.titleIdMismatch) {
-            std::string decLine = "Declared TID: " + aura::FormatTitleIdHex(c.declaredTitleId) + " (DIFFERS!)";
-            DrawTextC2D(buf, font, 26, 118, 0.31f, C2D_Color32(255, 130, 145, 255), C2D_AlignLeft, decLine.c_str());
-        } else if (!c.effectiveOrigin.empty()) {
-            std::string origLine = "Origin: " + c.effectiveOrigin;
-            if (origLine.size() > 42) origLine.resize(42);
-            DrawTextC2D(buf, font, 26, 118, 0.31f, ToC2D(sub), C2D_AlignLeft, origLine.c_str());
+        case ActiveModalKind::UninstallConfirm: {
+            const auto& u = *st.pendingUninstallConfirm;
+            C2D_DrawRectSolid(0, 0, 0.5f, 320, 240, C2D_Color32(8, 6, 16, 175));
+            DrawRoundedRect(20, 32, 280, 184, 14, cardBg);
+            DrawRoundedOutline(20, 32, 280, 184, 14, 1.5f, C2D_Color32(235, 64, 88, 245));
+            DrawTextC2D(buf, font, 160, 44, 0.44f, C2D_Color32(255, 120, 140, 255), C2D_AlignCenter, "Confirm Uninstall Title");
+            DrawTextC2D(buf, font, 32, 74, 0.38f, ToC2D(txt), C2D_AlignLeft, u.name.c_str());
+            std::string idLine = std::string(PlatformLabel(u.platform)) + " · " +
+                (!u.ndsPath.empty() ? u.ndsPath : aura::FormatTitleIdHex(u.titleId));
+            if (idLine.size() > 40) idLine.resize(40);
+            DrawTextC2D(buf, font, 32, 98, 0.32f, ToC2D(sub), C2D_AlignLeft, idLine.c_str());
+            DrawTextC2D(buf, font, 32, 124, 0.33f, ToC2D(sub), C2D_AlignLeft, "Removes installed title from system.");
+            DrawRoundedRect(34, 174, 120, 30, 12, C2D_Color32(225, 52, 76, 245));
+            DrawTextC2D(buf, font, 94, 182, 0.38f, C2D_Color32(255, 255, 255, 255), C2D_AlignCenter, "Uninstall (A)");
+            DrawRoundedRect(166, 174, 120, 30, 12, pillBg);
+            DrawTextC2D(buf, font, 226, 182, 0.38f, ToC2D(txt), C2D_AlignCenter, "Cancel (B)");
+            break;
         }
-        std::string shaLine = c.sha256Hex.size() >= 16
-            ? ("SHA256: " + c.sha256Hex.substr(0, 12) + "..." + c.sha256Hex.substr(c.sha256Hex.size() - 8))
-            : "SHA256: verified";
-        DrawTextC2D(buf, font, 26, 138, 0.30f, ToC2D(sub), C2D_AlignLeft, shaLine.c_str());
-        DrawRoundedRect(26, 176, 126, 30, 12,
-            c.titleIdMismatch ? C2D_Color32(225, 64, 88, 245) : ToC2D(accInk));
-        DrawTextC2D(buf, font, 89, 184, 0.38f,
-            c.titleIdMismatch ? C2D_Color32(255, 255, 255, 255) : ToC2D(onAcc),
-            C2D_AlignCenter, "Install (A)");
-        DrawRoundedRect(168, 176, 126, 30, 12, pillBg);
-        DrawTextC2D(buf, font, 231, 184, 0.38f, ToC2D(txt), C2D_AlignCenter, "Decline (B)");
+        case ActiveModalKind::SharedLaunchConsent: {
+            const auto& c = *st.pendingSharedLaunchConsent;
+            C2D_DrawRectSolid(0, 0, 0.5f, 320, 240, C2D_Color32(8, 6, 16, 175));
+            DrawRoundedRect(16, 26, 288, 192, 14, cardBg);
+            DrawRoundedOutline(16, 26, 288, 192, 14, 1.5f, C2D_Color32(245, 168, 48, 240));
+            DrawTextC2D(buf, font, 160, 36, 0.44f, C2D_Color32(245, 188, 88, 255), C2D_AlignCenter, "Shared Save Notice");
+            DrawTextC2D(buf, font, 28, 62, 0.38f, ToC2D(txt), C2D_AlignLeft, c.target.name.c_str());
+            std::string ownerLine = "Save owner: " + c.ownerDisplay + " · Playing: " + controller.ActiveProfile().displayName;
+            if (ownerLine.size() > 44) ownerLine.resize(44);
+            DrawTextC2D(buf, font, 28, 84, 0.32f, ToC2D(accInk), C2D_AlignLeft, ownerLine.c_str());
+
+            std::string r1 = c.reason;
+            std::string r2;
+            if (r1.size() > 42) {
+                size_t cut = r1.rfind(' ', 42);
+                if (cut == std::string::npos || cut < 18) cut = 42;
+                r2 = r1.substr(cut);
+                while (!r2.empty() && r2.front() == ' ') r2.erase(r2.begin());
+                r1.resize(cut);
+                if (r2.size() > 42) r2.resize(42);
+            }
+            DrawTextC2D(buf, font, 28, 110, 0.31f, ToC2D(sub), C2D_AlignLeft, r1.c_str());
+            if (!r2.empty()) {
+                DrawTextC2D(buf, font, 28, 128, 0.31f, ToC2D(sub), C2D_AlignLeft, r2.c_str());
+            }
+            DrawRoundedRect(30, 178, 124, 30, 12, ToC2D(accInk));
+            DrawTextC2D(buf, font, 92, 186, 0.38f, ToC2D(onAcc), C2D_AlignCenter, "Launch (A)");
+            DrawRoundedRect(166, 178, 124, 30, 12, pillBg);
+            DrawTextC2D(buf, font, 228, 186, 0.38f, ToC2D(txt), C2D_AlignCenter, "Cancel (B)");
+            break;
+        }
+        case ActiveModalKind::FreshSaveConfirm: {
+            const auto& fc = *st.pendingFreshSaveConfirm;
+            C2D_DrawRectSolid(0, 0, 0.5f, 320, 240, C2D_Color32(8, 6, 16, 180));
+            DrawRoundedRect(16, 28, 288, 188, 14, cardBg);
+            DrawRoundedOutline(16, 28, 288, 188, 14, 1.5f, ToC2D(accInk));
+            DrawTextC2D(buf, font, 160, 38, 0.43f, ToC2D(txt), C2D_AlignCenter, "Create Fresh Save?");
+            DrawTextC2D(buf, font, 28, 66, 0.37f, ToC2D(txt), C2D_AlignLeft, fc.target.name.c_str());
+            std::string pLine = "Profile: " + fc.profileDisplay;
+            DrawTextC2D(buf, font, 28, 88, 0.33f, ToC2D(accInk), C2D_AlignLeft, pLine.c_str());
+            DrawTextC2D(buf, font, 28, 114, 0.31f, ToC2D(sub), C2D_AlignLeft, "No 3DS save snapshot exists for this profile.");
+            DrawTextC2D(buf, font, 28, 132, 0.31f, ToC2D(sub), C2D_AlignLeft, "Start with a fresh empty save (other saves kept)?");
+            DrawRoundedRect(28, 174, 124, 30, 12, ToC2D(accInk));
+            DrawTextC2D(buf, font, 90, 182, 0.37f, ToC2D(onAcc), C2D_AlignCenter, "Create (A)");
+            DrawRoundedRect(168, 174, 124, 30, 12, pillBg);
+            DrawTextC2D(buf, font, 230, 182, 0.37f, ToC2D(txt), C2D_AlignCenter, "Cancel (B)");
+            break;
+        }
+        case ActiveModalKind::ExternalImportConfirm: {
+            const auto& ec = *st.pendingExternalImportConfirm;
+            C2D_DrawRectSolid(0, 0, 0.5f, 320, 240, C2D_Color32(8, 6, 16, 180));
+            DrawRoundedRect(16, 28, 288, 188, 14, cardBg);
+            DrawRoundedOutline(16, 28, 288, 188, 14, 1.5f, C2D_Color32(245, 168, 48, 240));
+            DrawTextC2D(buf, font, 160, 38, 0.43f, C2D_Color32(245, 188, 88, 255), C2D_AlignCenter, "Unverified External Save");
+            DrawTextC2D(buf, font, 28, 66, 0.37f, ToC2D(txt), C2D_AlignLeft, ec.target.name.c_str());
+            std::string dirLine = ec.sourceDir.size() > 42 ? ("..." + ec.sourceDir.substr(ec.sourceDir.size() - 39)) : ec.sourceDir;
+            DrawTextC2D(buf, font, 28, 90, 0.30f, ToC2D(sub), C2D_AlignLeft, dirLine.c_str());
+            DrawTextC2D(buf, font, 28, 116, 0.31f, ToC2D(sub), C2D_AlignLeft, "Missing Aura .meta.json manifest.");
+            DrawTextC2D(buf, font, 28, 134, 0.31f, ToC2D(sub), C2D_AlignLeft, "Inspect anyway as an external import?");
+            DrawRoundedRect(28, 174, 124, 30, 12, C2D_Color32(245, 168, 48, 240));
+            DrawTextC2D(buf, font, 90, 182, 0.37f, C2D_Color32(24, 18, 10, 255), C2D_AlignCenter, "Import (A)");
+            DrawRoundedRect(168, 174, 124, 30, 12, pillBg);
+            DrawTextC2D(buf, font, 230, 182, 0.37f, ToC2D(txt), C2D_AlignCenter, "Cancel (B)");
+            break;
+        }
+        case ActiveModalKind::CartSpotlight: {
+            const auto& cart = *st.cartSpotlight;
+            C2D_DrawRectSolid(0, 0, 0.5f, 320, 240, C2D_Color32(8, 6, 16, 175));
+            DrawRoundedRect(18, 26, 284, 188, 16, cardBg);
+            DrawRoundedOutline(18, 26, 284, 188, 16, 1.6f, ToC2D(accInk));
+            DrawTextC2D(buf, font, 160, 36, 0.42f, ToC2D(accInk), C2D_AlignCenter, "Slot-1 Cartridge Detected");
+            DrawTextC2D(buf, font, 160, 62, 0.46f, ToC2D(txt), C2D_AlignCenter, cart.name.c_str());
+            DrawTextC2D(buf, font, 160, 84, 0.35f, ToC2D(sub), C2D_AlignCenter, (cart.publisher + " · " + cart.productCode).c_str());
+            DrawRoundedRect(34, 112, 252, 28, 12, ToC2D(accInk));
+            DrawTextC2D(buf, font, 160, 119, 0.40f, ToC2D(onAcc), C2D_AlignCenter, "Launch Cartridge (A)");
+            DrawRoundedRect(34, 146, 252, 26, 12, pillBg);
+            DrawTextC2D(buf, font, 160, 152, 0.37f, ToC2D(txt), C2D_AlignCenter, "Back Up Cart Save (Y)");
+            DrawRoundedRect(34, 178, 252, 24, 11, pillBg);
+            DrawTextC2D(buf, font, 160, 183, 0.35f, ToC2D(sub), C2D_AlignCenter, "Dismiss (B)");
+            break;
+        }
+        case ActiveModalKind::PushConfirm: {
+            const auto& p = *st.pendingPushConfirm;
+            C2D_DrawRectSolid(0, 0, 0.5f, 320, 240, C2D_Color32(8, 6, 16, 175));
+            DrawRoundedRect(14, 42, 292, 186, 14, cardBg);
+            DrawRoundedOutline(14, 42, 292, 186, 14, 1.5f, ToC2D(accInk));
+            DrawTextC2D(buf, font, 160, 50, 0.44f, ToC2D(txt), C2D_AlignCenter,
+                p.replacesExisting ? "Replace Existing FX?" : "Tap-to-Accept Push v2");
+            DrawTextC2D(buf, font, 26, 76, 0.38f, ToC2D(txt), C2D_AlignLeft, p.filename.c_str());
+            std::string meta = (p.titleId != 0 ? ("TID " + aura::FormatTitleIdHex(p.titleId) + " · ") : "") +
+                               AuraController::FormatBytesHuman(p.payloadSize) +
+                               (p.replacesExisting ? " · Replaces live" : "");
+            DrawTextC2D(buf, font, 26, 98, 0.35f, ToC2D(sub), C2D_AlignLeft, meta.c_str());
+            DrawRoundedRect(26, 126, 268, 28, 10, pillBg);
+            DrawTextC2D(buf, font, 160, 132, 0.36f, ToC2D(txt), C2D_AlignCenter,
+                st.receiverDeleteCiaAfterInstall ? "Delete .cia after install: ON (Tap)" : "Delete .cia after install: OFF (Tap)");
+            DrawRoundedRect(26, 174, 126, 32, 14, ToC2D(accInk));
+            DrawTextC2D(buf, font, 89, 182, 0.42f, ToC2D(onAcc), C2D_AlignCenter, "Accept (A)");
+            DrawRoundedRect(168, 174, 126, 32, 14, C2D_Color32(205, 68, 92, 220));
+            DrawTextC2D(buf, font, 231, 182, 0.42f, C2D_Color32(255, 255, 255, 255), C2D_AlignCenter, "Decline (B)");
+            break;
+        }
+        case ActiveModalKind::QrConfirm: {
+            const auto& qr = *st.pendingQrConfirm;
+            C2D_DrawRectSolid(0, 0, 0.5f, 320, 240, C2D_Color32(8, 6, 16, 175));
+            DrawRoundedRect(14, 42, 292, 182, 14, cardBg);
+            DrawRoundedOutline(14, 42, 292, 182, 14, 1.4f, ToC2D(accInk));
+            DrawTextC2D(buf, font, 160, 52, 0.44f, ToC2D(txt), C2D_AlignCenter, "Confirm HTTPS Download");
+            DrawTextC2D(buf, font, 26, 80, 0.36f, ToC2D(sub), C2D_AlignLeft, ("Host: " + qr.displayHost).c_str());
+            DrawTextC2D(buf, font, 26, 100, 0.36f, ToC2D(sub), C2D_AlignLeft, ("File: " + qr.filename).c_str());
+            std::string shaShort = qr.expectedSha256Hex.size() >= 16
+                ? ("SHA256: " + qr.expectedSha256Hex.substr(0, 10) + "..." + qr.expectedSha256Hex.substr(qr.expectedSha256Hex.size() - 8))
+                : "SHA256: pinned";
+            DrawTextC2D(buf, font, 26, 120, 0.34f, ToC2D(accInk), C2D_AlignLeft, shaShort.c_str());
+            DrawRoundedRect(26, 174, 126, 30, 14, ToC2D(accInk));
+            DrawTextC2D(buf, font, 89, 181, 0.40f, ToC2D(onAcc), C2D_AlignCenter, "Confirm (A)");
+            DrawRoundedRect(168, 174, 126, 30, 14, pillBg);
+            DrawTextC2D(buf, font, 231, 181, 0.40f, ToC2D(txt), C2D_AlignCenter, "Cancel (B)");
+            break;
+        }
+        case ActiveModalKind::None:
+            break;
     }
 }
 #endif
@@ -2073,121 +2163,170 @@ void AuraRenderer::RenderFrame(const AuraController& controller, const uint16_t*
 void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint16_t ty) {
     const auto& st = controller.State();
 
-    // Highest-priority modals: route touch to topmost blocking modal and swallow background taps.
-    if (st.cartSpotlight.has_value()) {
-        if (ty >= 110 && ty <= 140 && tx >= 32 && tx <= 288) {
-            controller.State().sharedLaunchConsented = false;
-            controller.State().pendingLaunch = *st.cartSpotlight;
-            controller.State().cartSpotlight.reset();
-            return;
-        }
-        if (ty >= 144 && ty <= 174 && tx >= 32 && tx <= 288) {
-            controller.SetFilter(FilterMode::All);
-            controller.SetSearchQuery("");
-            for (size_t fi = 0; fi < controller.State().filteredIndices.size(); ++fi) {
-                if (controller.State().library[controller.State().filteredIndices[fi]].platform == PlatformKind::Slot1Cart) {
-                    controller.SelectFilteredIndex(fi);
-                    break;
+    // Topmost blocking modal touch dispatch (identical TopActiveModal priority order, `P3-03`).
+    switch (st.TopActiveModal()) {
+        case ActiveModalKind::CiaConfirm:
+            if (ty >= 150 && ty <= 176 && tx >= 20 && tx <= 300) {
+                if (controller.State().pendingCiaConfirm.has_value()) {
+                    controller.State().pendingCiaConfirm->deleteAfterInstall =
+                        !controller.State().pendingCiaConfirm->deleteAfterInstall;
+                }
+                return;
+            }
+            if (ty >= 178 && ty <= 216) {
+                if (tx >= 20 && tx <= 156) {
+                    controller.State().requestApproveCiaInstall = true;
+                    return;
+                }
+                if (tx >= 164 && tx <= 300) {
+                    controller.State().requestDeclineCiaInstall = true;
+                    return;
                 }
             }
-            controller.State().customBackupLabel = "cart1";
-            controller.State().requestCustomBackupLabel = true;
-            controller.State().cartSpotlight.reset();
             return;
-        }
-        if (ty >= 176 && ty <= 206) {
-            controller.State().cartSpotlight.reset();
-            return;
-        }
-        return;
-    }
-
-    if (st.pendingSharedLaunchConsent.has_value()) {
-        if (ty >= 174 && ty <= 212) {
-            if (tx >= 28 && tx <= 156) {
-                controller.State().sharedLaunchConsented = true;
-                controller.State().pendingLaunch = st.pendingSharedLaunchConsent->target;
-                controller.State().pendingSharedLaunchConsent.reset();
-                return;
+        case ActiveModalKind::RestoreConfirm:
+            if (ty >= 170 && ty <= 210) {
+                if (tx >= 24 && tx <= 156) {
+                    controller.State().requestConfirmRestore = true;
+                    return;
+                }
+                if (tx >= 164 && tx <= 296) {
+                    controller.State().pendingRestoreConfirm.reset();
+                    controller.ShowToast("Restore cancelled");
+                    return;
+                }
             }
-            if (tx >= 164 && tx <= 292) {
-                controller.State().pendingSharedLaunchConsent.reset();
+            return;
+        case ActiveModalKind::UninstallConfirm:
+            if (ty >= 170 && ty <= 208) {
+                if (tx >= 32 && tx <= 156) {
+                    controller.State().requestUninstallSelected = true;
+                    return;
+                }
+                if (tx >= 164 && tx <= 288) {
+                    controller.State().pendingUninstallConfirm.reset();
+                    return;
+                }
+            }
+            return;
+        case ActiveModalKind::SharedLaunchConsent:
+            if (ty >= 174 && ty <= 212) {
+                if (tx >= 28 && tx <= 156) {
+                    controller.State().sharedLaunchConsented = true;
+                    controller.State().pendingLaunch = st.pendingSharedLaunchConsent->target;
+                    controller.State().pendingSharedLaunchConsent.reset();
+                    return;
+                }
+                if (tx >= 164 && tx <= 292) {
+                    controller.State().pendingSharedLaunchConsent.reset();
+                    controller.State().sharedLaunchConsented = false;
+                    controller.ShowToast("Launch cancelled");
+                    return;
+                }
+            }
+            return;
+        case ActiveModalKind::FreshSaveConfirm:
+            if (ty >= 170 && ty <= 208) {
+                if (tx >= 24 && tx <= 156) {
+                    auto fc = *st.pendingFreshSaveConfirm;
+                    controller.State().pendingFreshSaveConfirm.reset();
+                    controller.State().freshSaveConsented = true;
+                    if (fc.isDrawerSwap) {
+                        controller.State().requestSwapCtrSave = true;
+                    } else {
+                        controller.State().pendingLaunch = fc.target;
+                    }
+                    return;
+                }
+                if (tx >= 164 && tx <= 296) {
+                    controller.State().pendingFreshSaveConfirm.reset();
+                    controller.State().freshSaveConsented = false;
+                    controller.ShowToast("Fresh save creation cancelled");
+                    return;
+                }
+            }
+            return;
+        case ActiveModalKind::ExternalImportConfirm:
+            if (ty >= 170 && ty <= 208) {
+                if (tx >= 24 && tx <= 156) {
+                    auto ec = *st.pendingExternalImportConfirm;
+                    controller.State().pendingExternalImportConfirm.reset();
+                    if (!st.profilesManifestCorrupt) {
+                        const auto& actProf = controller.ActiveProfile();
+                        auto prev = PrepareLatestRestorePreview(
+                            ec.target,
+                            actProf.uid8,
+                            actProf.isOwner,
+                            st.profileSdRoot,
+                            true,
+                            st.hw.maxSaveTreeBytes);
+                        if (prev.valid) {
+                            controller.State().pendingRestoreConfirm = std::move(prev);
+                        } else {
+                            controller.ShowToast(prev.error.empty() ? "External import preview failed" : prev.error);
+                        }
+                    }
+                    return;
+                }
+                if (tx >= 164 && tx <= 296) {
+                    controller.State().pendingExternalImportConfirm.reset();
+                    controller.ShowToast("External save import cancelled");
+                    return;
+                }
+            }
+            return;
+        case ActiveModalKind::CartSpotlight:
+            if (ty >= 110 && ty <= 140 && tx >= 32 && tx <= 288) {
                 controller.State().sharedLaunchConsented = false;
-                controller.ShowToast("Launch cancelled");
+                controller.State().pendingLaunch = *st.cartSpotlight;
+                controller.State().cartSpotlight.reset();
                 return;
             }
-        }
-        return;
-    }
-
-    if (st.pendingRestoreConfirm.has_value()) {
-        if (ty >= 170 && ty <= 206) {
-            if (tx >= 56 && tx <= 160) {
-                controller.State().requestConfirmRestore = true;
+            if (ty >= 144 && ty <= 174 && tx >= 32 && tx <= 288) {
+                controller.SetFilter(FilterMode::All);
+                controller.SetSearchQuery("");
+                for (size_t fi = 0; fi < controller.State().filteredIndices.size(); ++fi) {
+                    if (controller.State().library[controller.State().filteredIndices[fi]].platform == PlatformKind::Slot1Cart) {
+                        controller.SelectFilteredIndex(fi);
+                        break;
+                    }
+                }
+                controller.State().customBackupLabel = "cart1";
+                controller.State().requestCustomBackupLabel = true;
+                controller.State().cartSpotlight.reset();
                 return;
             }
-            if (tx >= 168 && tx <= 272) {
-                controller.State().pendingRestoreConfirm.reset();
+            if (ty >= 176 && ty <= 206) {
+                controller.State().cartSpotlight.reset();
                 return;
             }
-        }
-        return;
-    }
-
-    if (st.pendingUninstallConfirm.has_value()) {
-        if (ty >= 170 && ty <= 208) {
-            if (tx >= 32 && tx <= 156) {
-                controller.State().requestUninstallSelected = true;
-                return;
-            }
-            if (tx >= 164 && tx <= 288) {
-                controller.State().pendingUninstallConfirm.reset();
-                return;
-            }
-        }
-        return;
-    }
-
-    if (st.pendingPushConfirm.has_value()) {
-        if (ty >= 122 && ty <= 156 && tx >= 24 && tx <= 296) {
-            controller.State().receiverDeleteCiaAfterInstall = !controller.State().receiverDeleteCiaAfterInstall;
             return;
-        }
-        if (ty >= 170 && ty <= 210) {
-            if (tx >= 24 && tx <= 154) { controller.State().requestApprovePush = true; return; }
-            if (tx >= 166 && tx <= 296) { controller.State().requestDeclinePush = true; return; }
-        }
-        return;
-    }
-
-    if (st.pendingQrConfirm.has_value()) {
-        if (ty >= 170 && ty <= 210) {
-            if (tx >= 24 && tx <= 154) {
-                controller.State().approvedQrDownload = controller.State().pendingQrConfirm;
-                controller.State().pendingQrConfirm.reset();
+        case ActiveModalKind::PushConfirm:
+            if (ty >= 122 && ty <= 156 && tx >= 24 && tx <= 296) {
+                controller.State().receiverDeleteCiaAfterInstall = !controller.State().receiverDeleteCiaAfterInstall;
                 return;
             }
-            if (tx >= 166 && tx <= 296) {
-                controller.State().pendingQrConfirm.reset();
-                controller.ShowToast("QR download cancelled");
-                return;
+            if (ty >= 170 && ty <= 210) {
+                if (tx >= 24 && tx <= 154) { controller.State().requestApprovePush = true; return; }
+                if (tx >= 166 && tx <= 296) { controller.State().requestDeclinePush = true; return; }
             }
-        }
-        return;
-    }
-
-    if (st.pendingCiaConfirm.has_value()) {
-        if (ty >= 172 && ty <= 210) {
-            if (tx >= 24 && tx <= 154) {
-                controller.State().requestApproveCiaInstall = true;
-                return;
+            return;
+        case ActiveModalKind::QrConfirm:
+            if (ty >= 170 && ty <= 210) {
+                if (tx >= 24 && tx <= 154) {
+                    controller.State().approvedQrDownload = controller.State().pendingQrConfirm;
+                    controller.State().pendingQrConfirm.reset();
+                    return;
+                }
+                if (tx >= 166 && tx <= 296) {
+                    controller.State().pendingQrConfirm.reset();
+                    controller.ShowToast("QR download cancelled");
+                    return;
+                }
             }
-            if (tx >= 166 && tx <= 296) {
-                controller.State().requestDeclineCiaInstall = true;
-                return;
-            }
-        }
-        return;
+            return;
+        case ActiveModalKind::None:
+            break;
     }
 
     // Bottom Dock & Top-Left Avatar Badge hitboxes (Home / CoverFlow / BannerList)
@@ -2265,19 +2404,6 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
         }
     } else if (st.view == AppView::GameDrawer) {
         if (tx >= 268 && ty <= 44) { controller.GoBack(); return; }
-        if (st.pendingRestoreConfirm.has_value()) {
-            if (ty >= 170 && ty <= 206) {
-                if (tx >= 56 && tx <= 160) {
-                    controller.State().requestConfirmRestore = true;
-                    return;
-                }
-                if (tx >= 168 && tx <= 272) {
-                    controller.State().pendingRestoreConfirm.reset();
-                    return;
-                }
-            }
-            return;
-        }
         if (!st.drawerDetailsOpen) {
             if (tx >= 50 && tx <= 298) {
                 if (ty >= 44 && ty <= 68) { controller.RequestLaunchSelected(); return; }
@@ -2431,20 +2557,7 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
                 }
             }
         } else if (st.installerTab == InstallerTab::QrUrl) {
-            if (st.pendingQrConfirm.has_value()) {
-                if (ty >= 170 && ty <= 210) {
-                    if (tx >= 24 && tx <= 154) {
-                        controller.State().approvedQrDownload = controller.State().pendingQrConfirm;
-                        controller.State().pendingQrConfirm.reset();
-                        return;
-                    }
-                    if (tx >= 166 && tx <= 296) {
-                        controller.State().pendingQrConfirm.reset();
-                        controller.ShowToast("QR download cancelled");
-                        return;
-                    }
-                }
-            } else if (ty >= 130 && ty <= 168 && tx >= 54 && tx <= 266) {
+            if (ty >= 130 && ty <= 168 && tx >= 54 && tx <= 266) {
                 if (st.qrCameraActive) controller.State().requestStopQr = true;
                 else controller.State().requestStartQr = true;
                 return;
@@ -2454,15 +2567,6 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
                 if (ty >= 134 && ty <= 174 && tx >= 48 && tx <= 272) {
                     controller.State().receiveSheetOpen = true;
                     return;
-                }
-            } else if (st.pendingPushConfirm.has_value()) {
-                if (ty >= 122 && ty <= 156 && tx >= 24 && tx <= 296) {
-                    controller.State().receiverDeleteCiaAfterInstall = !controller.State().receiverDeleteCiaAfterInstall;
-                    return;
-                }
-                if (ty >= 170 && ty <= 210) {
-                    if (tx >= 24 && tx <= 154) { controller.State().requestApprovePush = true; return; }
-                    if (tx >= 166 && tx <= 296) { controller.State().requestDeclinePush = true; return; }
                 }
             } else if (ty >= 154 && ty <= 194 && tx >= 60 && tx <= 260) {
                 controller.State().receiveSheetOpen = false;

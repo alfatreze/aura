@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
@@ -117,16 +118,28 @@ bool TryReadTitleSmdh(uint64_t titleId, uint8_t mediaType, std::string& outName,
     return !name.empty();
 }
 
-void ScanNdsDir(
+bool ScanNdsDir(
     const char* dirPath,
     std::vector<TitleEntry>& out,
     uint64_t& outNdsBytes,
     size_t& usedInlineAssetBytes,
     size_t maxInlineAssetBytes) {
+    errno = 0;
     DIR* dir = opendir(dirPath);
-    if (!dir) return;
+    if (!dir) {
+        return errno == ENOENT;
+    }
     struct dirent* ent = nullptr;
-    while ((ent = readdir(dir)) != nullptr) {
+    for (;;) {
+        errno = 0;
+        ent = readdir(dir);
+        if (!ent) {
+            if (errno != 0) {
+                closedir(dir);
+                return false;
+            }
+            break;
+        }
         if (ent->d_name[0] == '.') continue;
         std::string fname = ent->d_name;
         if (!EndsWithCaseInsensitive(fname, ".nds")) continue;
@@ -185,6 +198,7 @@ void ScanNdsDir(
         out.push_back(std::move(e));
     }
     closedir(dir);
+    return true;
 }
 
 void TryLoad3dsxSmdh(const std::string& fullPath, std::string& outName, std::string& outPub,
@@ -220,23 +234,40 @@ void TryLoad3dsxSmdh(const std::string& fullPath, std::string& outName, std::str
     std::fclose(f);
 }
 
-void Scan3dsxDir(
+bool Scan3dsxDir(
     const char* dirPath,
     std::vector<TitleEntry>& out,
     size_t& usedInlineAssetBytes,
     size_t maxInlineAssetBytes,
     int depth = 0) {
+    errno = 0;
     DIR* dir = opendir(dirPath);
-    if (!dir) return;
+    if (!dir) {
+        return errno == ENOENT;
+    }
     struct dirent* ent = nullptr;
-    while ((ent = readdir(dir)) != nullptr) {
+    for (;;) {
+        errno = 0;
+        ent = readdir(dir);
+        if (!ent) {
+            if (errno != 0) {
+                closedir(dir);
+                return false;
+            }
+            break;
+        }
         if (ent->d_name[0] == '.') continue;
         std::string fname = ent->d_name;
         std::string fullPath = std::string(dirPath) + "/" + fname;
         struct stat st{};
         if (stat(fullPath.c_str(), &st) != 0) continue;
         if (S_ISDIR(st.st_mode)) {
-            if (depth == 0) Scan3dsxDir(fullPath.c_str(), out, usedInlineAssetBytes, maxInlineAssetBytes, depth + 1);
+            if (depth == 0) {
+                if (!Scan3dsxDir(fullPath.c_str(), out, usedInlineAssetBytes, maxInlineAssetBytes, depth + 1)) {
+                    closedir(dir);
+                    return false;
+                }
+            }
             continue;
         }
         if (!EndsWithCaseInsensitive(fname, ".3dsx")) continue;
@@ -264,14 +295,16 @@ void Scan3dsxDir(
         out.push_back(std::move(e));
     }
     closedir(dir);
+    return true;
 }
 #endif
 
 }  // namespace
 
-std::vector<TitleEntry> ScanInstalledTitles(StorageSummary& outStorage, size_t maxInlineAssetBytes) {
-    outStorage = StorageSummary{};
-    std::vector<TitleEntry> out;
+TitleScanResult ScanInstalledTitlesChecked(size_t maxInlineAssetBytes) {
+    TitleScanResult result;
+    StorageSummary& outStorage = result.storage;
+    std::vector<TitleEntry>& out = result.titles;
     size_t usedInlineAssetBytes = 0;
 
 #ifdef __3DS__
@@ -288,10 +321,18 @@ std::vector<TitleEntry> ScanInstalledTitles(StorageSummary& outStorage, size_t m
 
     // 1. Scan SDMC 3DS & DSiWare/Virtual Console titles without a 300-title cap.
     u32 count = 0;
-    if (R_SUCCEEDED(AM_GetTitleCount(MEDIATYPE_SD, &count)) && count > 0) {
+    if (R_FAILED(AM_GetTitleCount(MEDIATYPE_SD, &count))) {
+        result.ok = false;
+        result.amSdOk = false;
+        result.error = "AM_GetTitleCount(MEDIATYPE_SD) failed";
+    } else if (count > 0) {
         std::vector<u64> ids(count);
         u32 read = 0;
-        if (R_SUCCEEDED(AM_GetTitleList(&read, MEDIATYPE_SD, count, ids.data()))) {
+        if (R_FAILED(AM_GetTitleList(&read, MEDIATYPE_SD, count, ids.data()))) {
+            result.ok = false;
+            result.amSdOk = false;
+            result.error = "AM_GetTitleList(MEDIATYPE_SD) failed";
+        } else {
             std::vector<AM_TitleInfo> infos(read);
             AM_GetTitleInfo(MEDIATYPE_SD, read, ids.data(), infos.data());
 
@@ -377,16 +418,25 @@ std::vector<TitleEntry> ScanInstalledTitles(StorageSummary& outStorage, size_t m
     }
 
     // 3. Scan SD .nds ROMs and /3ds/*.3dsx homebrew executables.
-    ScanNdsDir("sdmc:/roms/nds", out, outStorage.ndsBytes, usedInlineAssetBytes, maxInlineAssetBytes);
-    ScanNdsDir("sdmc:/nds", out, outStorage.ndsBytes, usedInlineAssetBytes, maxInlineAssetBytes);
-    Scan3dsxDir("sdmc:/3ds", out, usedInlineAssetBytes, maxInlineAssetBytes);
+    if (!ScanNdsDir("sdmc:/roms/nds", out, outStorage.ndsBytes, usedInlineAssetBytes, maxInlineAssetBytes) ||
+        !ScanNdsDir("sdmc:/nds", out, outStorage.ndsBytes, usedInlineAssetBytes, maxInlineAssetBytes) ||
+        !Scan3dsxDir("sdmc:/3ds", out, usedInlineAssetBytes, maxInlineAssetBytes)) {
+        result.ok = false;
+        if (result.error.empty()) result.error = "SD directory enumeration error";
+    }
 #else
     (void)usedInlineAssetBytes;
     (void)maxInlineAssetBytes;
 #endif
 
     outStorage.installedCount = static_cast<uint32_t>(out.size());
-    return out;
+    return result;
+}
+
+std::vector<TitleEntry> ScanInstalledTitles(StorageSummary& outStorage, size_t maxInlineAssetBytes) {
+    TitleScanResult res = ScanInstalledTitlesChecked(maxInlineAssetBytes);
+    outStorage = res.storage;
+    return res.titles;
 }
 
 std::vector<CiaFileEntry> ScanCiaFolder(const std::string& dirPath) {

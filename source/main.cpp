@@ -84,7 +84,8 @@ void LoadActiveMemoryPair(aura3ds::AuraAppState& st) {
     }
 }
 
-std::string GenerateSixDigitPairingCode() {
+bool GenerateSixDigitPairingCode(std::string& outCode) {
+    outCode.clear();
     u32 code = 0;
     bool ok = false;
     if (R_SUCCEEDED(sslcInit(0))) {
@@ -103,33 +104,42 @@ std::string GenerateSixDigitPairingCode() {
         sslcExit();
     }
     if (!ok) {
-        u64 tick = svcGetSystemTick();
-        u64 salt = static_cast<u64>(std::time(nullptr)) * 2654435761ULL;
-        code = static_cast<u32>((tick ^ (tick >> 17) ^ salt) % 1000000ULL);
+        return false;
     }
     char buf[8]{};
     std::snprintf(buf, sizeof(buf), "%06u", static_cast<unsigned>(code));
-    return std::string(buf);
+    outCode = buf;
+    return true;
 }
 
 void ApplyActiveProfileTitleState(aura3ds::AuraController& controller) {
-    aura3ds::LoadBacklogRibbons(controller.State().library);
+    controller.State().backlogOverlayLoaded =
+        aura3ds::LoadBacklogRibbons(controller.State().library);
     const auto& activeProf = controller.ActiveProfile();
-    aura3ds::LoadProfileFavorites("sdmc:", activeProf.uid8, activeProf.isOwner, controller.State().library);
-    aura3ds::LoadProfilePlaytime("sdmc:", activeProf.uid8, controller.State().library);
+    controller.State().favoritesOverlayLoaded =
+        aura3ds::LoadProfileFavorites("sdmc:", activeProf.uid8, activeProf.isOwner, controller.State().library);
+    controller.State().playtimeOverlayLoaded =
+        aura3ds::LoadProfilePlaytime("sdmc:", activeProf.uid8, controller.State().library);
     controller.RebuildFilter();
 }
 
 void ReloadLibraryAndIndex(aura3ds::AuraController& controller) {
-    aura3ds::StorageSummary s2;
     const size_t assetBudget = controller.State().hw.maxInlineAssetBytes;
-    auto rescanned = aura3ds::ScanInstalledTitles(s2, assetBudget);
-    if (!rescanned.empty()) {
-        aura3ds::SaveLibraryIndex(kLibraryIndexPath, aura3ds::ComputeQuickLibrarySignature(), rescanned, assetBudget);
-        controller.SetLibrary(std::move(rescanned));
-        controller.State().storage = s2;
-        ApplyActiveProfileTitleState(controller);
+    auto scan = aura3ds::ScanInstalledTitlesChecked(assetBudget);
+    if (!scan.ok) {
+        controller.State().libraryScanFailed = true;
+        aura3ds::AuraLog(
+            aura3ds::LogLevel::Warn,
+            scan.error.empty() ? "Library scan failed; preserving cached library" : scan.error);
+        controller.SetCiaFiles(aura3ds::ScanCiaFolder());
+        return;
     }
+    controller.State().libraryScanFailed = false;
+    controller.State().libraryIsDemo = false;
+    aura3ds::SaveLibraryIndex(kLibraryIndexPath, aura3ds::ComputeQuickLibrarySignature(), scan.titles, assetBudget);
+    controller.SetLibrary(std::move(scan.titles));
+    controller.State().storage = scan.storage;
+    ApplyActiveProfileTitleState(controller);
     controller.SetCiaFiles(aura3ds::ScanCiaFolder());
 }
 
@@ -267,15 +277,21 @@ int main(int, char**) {
     uint32_t bootSig = aura3ds::ComputeQuickLibrarySignature();
     std::vector<aura3ds::TitleEntry> titles;
     if (!aura3ds::LoadLibraryIndex(kLibraryIndexPath, bootSig, titles, hw.maxInlineAssetBytes) || titles.empty()) {
-        aura3ds::StorageSummary scannedStorage;
-        titles = aura3ds::ScanInstalledTitles(scannedStorage, hw.maxInlineAssetBytes);
-        if (!titles.empty()) {
-            aura3ds::SaveLibraryIndex(kLibraryIndexPath, bootSig, titles, hw.maxInlineAssetBytes);
-            controller.SetLibrary(std::move(titles));
-            controller.State().storage = scannedStorage;
-            controller.SetCiaFiles(aura3ds::ScanCiaFolder());
-        } else {
+        auto scan = aura3ds::ScanInstalledTitlesChecked(hw.maxInlineAssetBytes);
+        if (!scan.ok) {
+            controller.State().libraryScanFailed = true;
+            controller.State().libraryIsDemo = true;
             controller.InitDefaultDemoLibrary();
+            aura3ds::AuraLog(
+                aura3ds::LogLevel::Warn,
+                scan.error.empty() ? "Boot title scan failed — loaded read-only demo library" : scan.error);
+        } else {
+            controller.State().libraryScanFailed = false;
+            controller.State().libraryIsDemo = false;
+            aura3ds::SaveLibraryIndex(kLibraryIndexPath, bootSig, scan.titles, hw.maxInlineAssetBytes);
+            controller.SetLibrary(std::move(scan.titles));
+            controller.State().storage = scan.storage;
+            controller.SetCiaFiles(aura3ds::ScanCiaFolder());
         }
     } else {
         aura3ds::StorageSummary summary;
@@ -284,6 +300,8 @@ int main(int, char**) {
             if (t.platform == aura3ds::PlatformKind::NdsSd) summary.ndsBytes += t.sizeBytes;
             else summary.ctr3dsBytes += t.sizeBytes;
         }
+        controller.State().libraryScanFailed = false;
+        controller.State().libraryIsDemo = false;
         controller.SetLibrary(std::move(titles));
         controller.State().storage = summary;
         controller.SetCiaFiles(aura3ds::ScanCiaFolder());
@@ -304,8 +322,12 @@ int main(int, char**) {
 
     // Boot recovery check for interrupted CIA installations.
     if (amOk) {
-        controller.State().pendingRecoveryTitles = aura3ds::CheckPendingCiaRecovery();
-        if (!controller.State().pendingRecoveryTitles.empty()) {
+        auto recStatus = aura3ds::CheckPendingCiaRecoveryDetailed();
+        controller.State().pendingRecoveryTitles = std::move(recStatus.ownedPendingTitles);
+        controller.State().pendingRecoveryError = recStatus.ok ? "" : recStatus.error;
+        if (!recStatus.ok) {
+            controller.ShowToast(recStatus.error.empty() ? "CIA recovery check failed" : recStatus.error, 200);
+        } else if (!controller.State().pendingRecoveryTitles.empty()) {
             controller.ShowToast("Interrupted CIA import detected (open Installer to clear)", 180);
         }
     }
@@ -491,77 +513,134 @@ int main(int, char**) {
                 }
             }
         } else if (controller.State().HasBlockingModal()) {
-            // Topmost active modal swallows background directional/filter/theme/view keys.
+            // Topmost active modal swallows background directional/filter/theme/view keys (`P3-03`).
             auto& st = controller.State();
-            if (st.cartSpotlight.has_value()) {
-                if (kDown & KEY_A) {
-                    st.sharedLaunchConsented = false;
-                    st.pendingLaunch = *st.cartSpotlight;
-                    st.cartSpotlight.reset();
-                    audio.PlayFocusTick();
-                } else if (kDown & KEY_B) {
-                    st.cartSpotlight.reset();
-                } else if (kDown & KEY_Y) {
-                    controller.SetFilter(aura3ds::FilterMode::All);
-                    controller.SetSearchQuery("");
-                    for (size_t fi = 0; fi < st.filteredIndices.size(); ++fi) {
-                        if (st.library[st.filteredIndices[fi]].platform == aura3ds::PlatformKind::Slot1Cart) {
-                            controller.SelectFilteredIndex(fi);
-                            break;
+            switch (st.TopActiveModal()) {
+                case aura3ds::ActiveModalKind::CiaConfirm:
+                    if (kDown & KEY_A) {
+                        st.requestApproveCiaInstall = true;
+                        audio.PlayFocusTick();
+                    } else if (kDown & KEY_B) {
+                        st.requestDeclineCiaInstall = true;
+                    } else if (kDown & KEY_X) {
+                        if (st.pendingCiaConfirm.has_value()) {
+                            st.pendingCiaConfirm->deleteAfterInstall = !st.pendingCiaConfirm->deleteAfterInstall;
+                            audio.PlayFocusTick();
                         }
                     }
-                    st.customBackupLabel = "cart1";
-                    st.requestCustomBackupLabel = true;
-                    st.cartSpotlight.reset();
-                }
-            } else if (st.pendingSharedLaunchConsent.has_value()) {
-                if (kDown & KEY_A) {
-                    st.sharedLaunchConsented = true;
-                    st.pendingLaunch = st.pendingSharedLaunchConsent->target;
-                    st.pendingSharedLaunchConsent.reset();
-                    audio.PlayFocusTick();
-                } else if (kDown & KEY_B) {
-                    st.pendingSharedLaunchConsent.reset();
-                    st.sharedLaunchConsented = false;
-                    controller.ShowToast("Launch cancelled");
-                }
-            } else if (st.pendingRestoreConfirm.has_value()) {
-                if (kDown & KEY_A) {
-                    st.requestConfirmRestore = true;
-                    audio.PlayFocusTick();
-                } else if (kDown & KEY_B) {
-                    st.pendingRestoreConfirm.reset();
-                    controller.ShowToast("Restore cancelled");
-                }
-            } else if (st.pendingUninstallConfirm.has_value()) {
-                if (kDown & KEY_A) {
-                    st.requestUninstallSelected = true;
-                    audio.PlayFocusTick();
-                } else if (kDown & KEY_B) {
-                    st.pendingUninstallConfirm.reset();
-                    controller.ShowToast("Uninstall cancelled");
-                }
-            } else if (st.pendingPushConfirm.has_value()) {
-                if (kDown & KEY_A) {
-                    st.requestApprovePush = true;
-                } else if (kDown & KEY_B) {
-                    st.requestDeclinePush = true;
-                }
-            } else if (st.pendingQrConfirm.has_value()) {
-                if (kDown & KEY_A) {
-                    st.approvedQrDownload = st.pendingQrConfirm;
-                    st.pendingQrConfirm.reset();
-                } else if (kDown & KEY_B) {
-                    st.pendingQrConfirm.reset();
-                    controller.ShowToast("QR download cancelled");
-                }
-            } else if (st.pendingCiaConfirm.has_value()) {
-                if (kDown & KEY_A) {
-                    st.requestApproveCiaInstall = true;
-                    audio.PlayFocusTick();
-                } else if (kDown & KEY_B) {
-                    st.requestDeclineCiaInstall = true;
-                }
+                    break;
+                case aura3ds::ActiveModalKind::RestoreConfirm:
+                    if (kDown & KEY_A) {
+                        st.requestConfirmRestore = true;
+                        audio.PlayFocusTick();
+                    } else if (kDown & KEY_B) {
+                        st.pendingRestoreConfirm.reset();
+                        controller.ShowToast("Restore cancelled");
+                    }
+                    break;
+                case aura3ds::ActiveModalKind::UninstallConfirm:
+                    if (kDown & KEY_A) {
+                        st.requestUninstallSelected = true;
+                        audio.PlayFocusTick();
+                    } else if (kDown & KEY_B) {
+                        st.pendingUninstallConfirm.reset();
+                        controller.ShowToast("Uninstall cancelled");
+                    }
+                    break;
+                case aura3ds::ActiveModalKind::SharedLaunchConsent:
+                    if (kDown & KEY_A) {
+                        st.sharedLaunchConsented = true;
+                        st.pendingLaunch = st.pendingSharedLaunchConsent->target;
+                        st.pendingSharedLaunchConsent.reset();
+                        audio.PlayFocusTick();
+                    } else if (kDown & KEY_B) {
+                        st.pendingSharedLaunchConsent.reset();
+                        st.sharedLaunchConsented = false;
+                        controller.ShowToast("Launch cancelled");
+                    }
+                    break;
+                case aura3ds::ActiveModalKind::FreshSaveConfirm:
+                    if (kDown & KEY_A) {
+                        auto fc = *st.pendingFreshSaveConfirm;
+                        st.pendingFreshSaveConfirm.reset();
+                        st.freshSaveConsented = true;
+                        if (fc.isDrawerSwap) {
+                            st.requestSwapCtrSave = true;
+                        } else {
+                            st.pendingLaunch = fc.target;
+                        }
+                        audio.PlayFocusTick();
+                    } else if (kDown & KEY_B) {
+                        st.pendingFreshSaveConfirm.reset();
+                        st.freshSaveConsented = false;
+                        controller.ShowToast("Fresh save creation cancelled");
+                    }
+                    break;
+                case aura3ds::ActiveModalKind::ExternalImportConfirm:
+                    if (kDown & KEY_A) {
+                        auto ec = *st.pendingExternalImportConfirm;
+                        st.pendingExternalImportConfirm.reset();
+                        if (!st.profilesManifestCorrupt) {
+                            const auto& actProf = controller.ActiveProfile();
+                            auto prev = aura3ds::PrepareLatestRestorePreview(
+                                ec.target,
+                                actProf.uid8,
+                                actProf.isOwner,
+                                "sdmc:",
+                                true,
+                                hw.maxSaveTreeBytes);
+                            if (prev.valid) {
+                                st.pendingRestoreConfirm = std::move(prev);
+                            } else {
+                                controller.ShowToast(prev.error.empty() ? "External import preview failed" : prev.error);
+                            }
+                        }
+                        audio.PlayFocusTick();
+                    } else if (kDown & KEY_B) {
+                        st.pendingExternalImportConfirm.reset();
+                        controller.ShowToast("External save import cancelled");
+                    }
+                    break;
+                case aura3ds::ActiveModalKind::CartSpotlight:
+                    if (kDown & KEY_A) {
+                        st.sharedLaunchConsented = false;
+                        st.pendingLaunch = *st.cartSpotlight;
+                        st.cartSpotlight.reset();
+                        audio.PlayFocusTick();
+                    } else if (kDown & KEY_B) {
+                        st.cartSpotlight.reset();
+                    } else if (kDown & KEY_Y) {
+                        controller.SetFilter(aura3ds::FilterMode::All);
+                        controller.SetSearchQuery("");
+                        for (size_t fi = 0; fi < st.filteredIndices.size(); ++fi) {
+                            if (st.library[st.filteredIndices[fi]].platform == aura3ds::PlatformKind::Slot1Cart) {
+                                controller.SelectFilteredIndex(fi);
+                                break;
+                            }
+                        }
+                        st.customBackupLabel = "cart1";
+                        st.requestCustomBackupLabel = true;
+                        st.cartSpotlight.reset();
+                    }
+                    break;
+                case aura3ds::ActiveModalKind::PushConfirm:
+                    if (kDown & KEY_A) {
+                        st.requestApprovePush = true;
+                    } else if (kDown & KEY_B) {
+                        st.requestDeclinePush = true;
+                    }
+                    break;
+                case aura3ds::ActiveModalKind::QrConfirm:
+                    if (kDown & KEY_A) {
+                        st.approvedQrDownload = st.pendingQrConfirm;
+                        st.pendingQrConfirm.reset();
+                    } else if (kDown & KEY_B) {
+                        st.pendingQrConfirm.reset();
+                        controller.ShowToast("QR download cancelled");
+                    }
+                    break;
+                case aura3ds::ActiveModalKind::None:
+                    break;
             }
         } else {
         if (kDown & KEY_START) {
@@ -580,13 +659,20 @@ int main(int, char**) {
         if (kDown & KEY_DOWN)   { controller.MoveSelection(4); audio.PlayFocusTick(); }
         if (kDown & KEY_UP)     { controller.MoveSelection(-4); audio.PlayFocusTick(); }
         if (kDown & KEY_X) {
-            controller.ToggleFavorite();
-            aura3ds::SaveProfileFavorites(
-                "sdmc:",
-                controller.ActiveProfile().uid8,
-                controller.ActiveProfile().isOwner,
-                controller.State().library);
-            audio.PlayFocusTick();
+            if (controller.State().profilesManifestCorrupt ||
+                controller.State().libraryIsDemo ||
+                controller.State().libraryScanFailed ||
+                !controller.State().favoritesOverlayLoaded) {
+                controller.ShowToast("Favorites locked while manifest/library is unsafe");
+            } else {
+                controller.ToggleFavorite();
+                aura3ds::SaveProfileFavorites(
+                    "sdmc:",
+                    controller.ActiveProfile().uid8,
+                    controller.ActiveProfile().isOwner,
+                    controller.State().library);
+                audio.PlayFocusTick();
+            }
         }
         if (kDown & KEY_Y) {
             if (controller.State().view == aura3ds::AppView::GameDrawer) {
@@ -726,9 +812,13 @@ int main(int, char**) {
         bool wantPushServer = socOk && wantReceiveOpen;
 
         if (wantPushServer && !pushServer.IsListening()) {
-            std::string code = GenerateSixDigitPairingCode();
+            std::string code;
             const char* modelStr = isNew3ds ? "New 3DS" : "Old 3DS";
-            if (pushServer.Start(5000, code, modelStr, hw.socRecvBufBytes)) {
+            if (!GenerateSixDigitPairingCode(code)) {
+                controller.State().receiveSheetOpen = false;
+                controller.State().pairingCode = "000000";
+                controller.ShowToast("Hardware RNG unavailable — Receive disabled", 180);
+            } else if (pushServer.Start(5000, code, modelStr, hw.socRecvBufBytes)) {
                 controller.State().localIp = pushServer.LocalIpAddress();
                 controller.State().pairingCode = pushServer.PairingCode();
             } else {
@@ -757,7 +847,8 @@ int main(int, char**) {
             }
 
             aura3ds::ReceivedPush rxPush;
-            if (pushServer.PollIncomingPush(rxPush, controller.State().installProgress)) {
+            const bool pauseNewPush = controller.State().pendingCiaConfirm.has_value();
+            if (pushServer.PollIncomingPush(rxPush, controller.State().installProgress, pauseNewPush)) {
                 controller.State().pendingPushConfirm.reset();
                 if (rxPush.kind == aura3ds::PushKind::Cia) {
                     controller.State().installProgress.active = false;
@@ -818,6 +909,10 @@ int main(int, char**) {
             std::string err;
             std::string effectiveOrigin;
             const std::string dlPath = "sdmc:/cias/" + req.filename;
+            auto cancelDownload = [&]() -> bool {
+                hidScanInput();
+                return ((hidKeysDown() | hidKeysHeld()) & KEY_B) != 0;
+            };
             bool ok = aura3ds::DownloadUrlToCia(
                 req,
                 dlPath,
@@ -826,12 +921,13 @@ int main(int, char**) {
                     renderer.RenderFrame(controller);
                 },
                 err,
-                &effectiveOrigin);
-            if (ok) {
+                &effectiveOrigin,
+                cancelDownload);
+            if (ok && !effectiveOrigin.empty()) {
                 controller.State().installProgress.active = false;
                 controller.State().installProgress.done = true;
                 const bool redirectedCrossOrigin =
-                    (!effectiveOrigin.empty() && !req.origin.empty() && effectiveOrigin != req.origin);
+                    (!req.origin.empty() && effectiveOrigin != req.origin);
                 std::string srcLabel = redirectedCrossOrigin ? "QR Redirect" : "QR HTTPS";
                 std::string stageErr;
                 if (!controller.StageReceivedCiaForConfirmation(
@@ -850,7 +946,7 @@ int main(int, char**) {
             } else {
                 controller.State().installProgress.failed = true;
                 controller.State().installProgress.active = false;
-                controller.ShowToast(err.empty() ? "QR download failed" : err);
+                controller.ShowToast(ok ? "Missing effective HTTPS origin" : (err.empty() ? "QR download failed" : err));
             }
             }
         }
@@ -861,12 +957,42 @@ int main(int, char**) {
             controller.DeclinePendingCiaInstall();
         }
 
-        // Start non-blocking background worker thread for requested .cia installs
-        if (!controller.State().pendingCiaInstallPath.empty() && !installWorker.IsRunning()) {
+        // Start non-blocking background worker thread for explicitly confirmed & SHA-256 pinned .cia installs
+        if (controller.State().pendingApprovedCiaInstall.has_value() && !installWorker.IsRunning()) {
+            aura3ds::ApprovedCiaInstall approved = std::move(*controller.State().pendingApprovedCiaInstall);
+            controller.State().pendingApprovedCiaInstall.reset();
+            controller.State().pendingCiaInstallPath.clear();
+            if (!installWorker.Start(std::move(approved), isNew3ds)) {
+                controller.ShowToast("Failed starting install worker");
+            }
+        } else if (!controller.State().pendingCiaInstallPath.empty() &&
+                   !controller.State().pendingCiaConfirm.has_value() &&
+                   !installWorker.IsRunning()) {
             std::string ciaPath = std::move(controller.State().pendingCiaInstallPath);
             controller.State().pendingCiaInstallPath.clear();
-            if (!installWorker.Start(std::move(ciaPath), controller.State().deleteCiaAfterInstall, isNew3ds)) {
-                controller.ShowToast("Failed starting install worker");
+            if (controller.State().libraryIsDemo) {
+                controller.ShowToast("Demo mode — cannot install sample CIA");
+            } else {
+                std::array<uint8_t, 32> ciaDigest{};
+                uint64_t ciaBytes = 0;
+                if (!aura3ds::ComputeFileSha256(ciaPath, ciaDigest, ciaBytes) || ciaBytes == 0) {
+                    controller.ShowToast("Failed reading/hashing .cia file");
+                } else {
+                    size_t slash = ciaPath.find_last_of('/');
+                    std::string fname = (slash == std::string::npos) ? ciaPath : ciaPath.substr(slash + 1);
+                    std::string stageErr;
+                    if (!controller.StageReceivedCiaForConfirmation(
+                            ciaPath,
+                            fname,
+                            "SD Card",
+                            "",
+                            0,
+                            aura3ds::Sha256ToHex(ciaDigest),
+                            controller.State().deleteCiaAfterInstall,
+                            stageErr)) {
+                        controller.ShowToast(stageErr.empty() ? "Invalid .cia file" : stageErr);
+                    }
+                }
             }
         }
         if (installWorker.IsRunning()) {
@@ -907,15 +1033,26 @@ int main(int, char**) {
             if (installWorker.IsRunning()) {
                 controller.ShowToast("Wait for active CIA install to finish");
             } else {
-                std::string err;
+                std::string firstErr;
                 for (uint64_t ptid : controller.State().pendingRecoveryTitles) {
-                    aura3ds::ClearPendingCiaTitle(ptid, err);
+                    std::string err;
+                    if (!aura3ds::ClearPendingCiaTitle(ptid, err) && firstErr.empty()) {
+                        firstErr = err.empty() ? "Failed clearing pending title" : err;
+                    }
                 }
-                controller.State().pendingRecoveryTitles = aura3ds::CheckPendingCiaRecovery();
-                controller.ShowToast(
-                    controller.State().pendingRecoveryTitles.empty()
-                        ? "Cleared interrupted CIA imports"
-                        : "Some pending imports remain");
+                auto recStatus = aura3ds::CheckPendingCiaRecoveryDetailed();
+                controller.State().pendingRecoveryTitles = std::move(recStatus.ownedPendingTitles);
+                controller.State().pendingRecoveryError = recStatus.ok
+                    ? firstErr
+                    : recStatus.error;
+                if (!controller.State().pendingRecoveryError.empty()) {
+                    controller.ShowToast(controller.State().pendingRecoveryError, 200);
+                } else {
+                    controller.ShowToast(
+                        controller.State().pendingRecoveryTitles.empty()
+                            ? "Cleared interrupted CIA imports"
+                            : "Some pending imports remain");
+                }
             }
         }
 
@@ -1012,7 +1149,11 @@ int main(int, char**) {
         }
         if (controller.State().requestSwapCtrSave) {
             controller.State().requestSwapCtrSave = false;
-            if (const auto* sel = controller.SelectedTitle()) {
+            const bool allowFresh = controller.State().freshSaveConsented;
+            controller.State().freshSaveConsented = false;
+            if (controller.State().profilesManifestCorrupt) {
+                controller.ShowToast("profiles.json corrupt — save swap locked");
+            } else if (const auto* sel = controller.SelectedTitle()) {
                 bool recoveryStillBlocked = false;
                 if (controller.State().swapRecoveryBlocked) {
                     std::string retryNote;
@@ -1052,11 +1193,17 @@ int main(int, char**) {
                             info.ownerUid,
                             controller.ActiveProfile().uid8,
                             "",
-                            hw.maxSaveTreeBytes);
+                            hw.maxSaveTreeBytes,
+                            allowFresh);
                         if (res.outcome == aura::SwapOutcome::Swapped) {
                             audio.PlayGiftChime();
                             controller.State().requestRefreshCtrSaveInfo = true;
                             controller.ShowToast("Switched 3DS save -> " + controller.ActiveProfile().displayName);
+                        } else if (res.outcome == aura::SwapOutcome::FreshSaveNeedsConfirmation) {
+                            controller.State().pendingFreshSaveConfirm = aura3ds::PendingFreshSaveConfirm{
+                                *sel,
+                                controller.ActiveProfile().displayName,
+                                true};
                         } else if (res.outcome == aura::SwapOutcome::QuarantinedNeedsOwnerChoice) {
                             controller.State().quarantinedSaves = aura3ds::ScanQuarantinedSaves("sdmc:");
                             controller.State().quarantineProfileCursor = 0;
@@ -1079,7 +1226,9 @@ int main(int, char**) {
         }
         if (controller.State().requestResolveQuarantine) {
             controller.State().requestResolveQuarantine = false;
-            if (!controller.State().quarantinedSaves.empty()) {
+            if (controller.State().profilesManifestCorrupt) {
+                controller.ShowToast("profiles.json corrupt — quarantine resolve locked");
+            } else if (!controller.State().quarantinedSaves.empty()) {
                 const auto q = controller.State().quarantinedSaves.front();
                 std::string uid = controller.State().resolveQuarantineUid.empty()
                     ? controller.ActiveProfile().uid8
@@ -1116,7 +1265,9 @@ int main(int, char**) {
         }
         if (controller.State().requestBackupSave) {
             controller.State().requestBackupSave = false;
-            if (const auto* sel = controller.SelectedTitle()) {
+            if (controller.State().profilesManifestCorrupt) {
+                controller.ShowToast("profiles.json corrupt — save backup locked");
+            } else if (const auto* sel = controller.SelectedTitle()) {
                 std::string savedDir, err;
                 std::string slotLabel = !controller.State().customBackupLabel.empty()
                     ? controller.State().customBackupLabel
@@ -1133,11 +1284,22 @@ int main(int, char**) {
         }
         if (controller.State().requestPrepareRestore) {
             controller.State().requestPrepareRestore = false;
-            if (const auto* sel = controller.SelectedTitle()) {
+            if (controller.State().profilesManifestCorrupt) {
+                controller.ShowToast("profiles.json corrupt — save restore locked");
+            } else if (const auto* sel = controller.SelectedTitle()) {
                 const auto& actProf = controller.ActiveProfile();
-                auto prev = aura3ds::PrepareLatestRestorePreview(*sel, actProf.uid8, actProf.isOwner);
+                auto prev = aura3ds::PrepareLatestRestorePreview(
+                    *sel,
+                    actProf.uid8,
+                    actProf.isOwner,
+                    "sdmc:",
+                    false,
+                    hw.maxSaveTreeBytes);
                 if (prev.valid) {
                     controller.State().pendingRestoreConfirm = std::move(prev);
+                } else if (prev.requiresExternalImportOptIn) {
+                    controller.State().pendingExternalImportConfirm =
+                        aura3ds::PendingExternalImportConfirm{*sel, prev.sourceDir};
                 } else {
                     controller.ShowToast(prev.error.empty() ? "No backup found" : prev.error);
                 }
@@ -1145,7 +1307,10 @@ int main(int, char**) {
         }
         if (controller.State().requestConfirmRestore) {
             controller.State().requestConfirmRestore = false;
-            if (controller.State().pendingRestoreConfirm.has_value()) {
+            if (controller.State().profilesManifestCorrupt) {
+                controller.State().pendingRestoreConfirm.reset();
+                controller.ShowToast("profiles.json corrupt — save restore locked");
+            } else if (controller.State().pendingRestoreConfirm.has_value()) {
                 aura3ds::RestorePreview prev = *controller.State().pendingRestoreConfirm;
                 controller.State().pendingRestoreConfirm.reset();
                 const aura3ds::TitleEntry* targetEntry = nullptr;
@@ -1160,13 +1325,33 @@ int main(int, char**) {
                 }
                 if (!targetEntry) {
                     controller.ShowToast("Restore aborted: target title missing from library");
-                } else {
-                    std::string safetyDir, err;
-                    if (aura3ds::RestoreTitleSaveWithSafetyBackup(*targetEntry, prev, safetyDir, err)) {
-                        controller.State().requestRefreshCtrSaveInfo = true;
-                        controller.ShowToast("Restored! Safety backup saved");
+                } else if (controller.State().swapRecoveryBlocked) {
+                    std::string retryNote;
+                    if (!aura3ds::RecoverInterrupted3dsSaveSwap("sdmc:", retryNote)) {
+                        controller.State().swapRecoveryError = retryNote.empty()
+                            ? "3DS save recovery blocked — resolve before restoring"
+                            : retryNote;
+                        controller.ShowToast(controller.State().swapRecoveryError, 240);
                     } else {
-                        controller.ShowToast(err.empty() ? "Restore failed" : err);
+                        controller.State().swapRecoveryBlocked = false;
+                        controller.State().swapRecoveryError.clear();
+                    }
+                }
+                if (targetEntry && !controller.State().swapRecoveryBlocked) {
+                    if (!controller.State().quarantinedSaves.empty()) {
+                        controller.ShowToast("Resolve quarantined saves before restoring");
+                    } else {
+                        std::string safetyDir, err;
+                        if (aura3ds::RestoreTitleSaveWithSafetyBackup(*targetEntry, prev, safetyDir, err, hw.maxSaveTreeBytes)) {
+                            controller.State().requestRefreshCtrSaveInfo = true;
+                            if (targetEntry->platform == aura3ds::PlatformKind::NdsSd && safetyDir.empty()) {
+                                controller.ShowToast("Restored! (No prior save existed)");
+                            } else {
+                                controller.ShowToast("Restored! Safety backup saved");
+                            }
+                        } else {
+                            controller.ShowToast(err.empty() ? "Restore failed" : err);
+                        }
                     }
                 }
             }
@@ -1213,11 +1398,16 @@ int main(int, char**) {
             }
         }
 
-        // Launch check (only outside active worker CIA install)
+        // Launch check (only outside active worker CIA install, and gated on healthy profile manifest)
         if (controller.State().pendingLaunch.has_value()) {
             const bool sharedConsented = controller.State().sharedLaunchConsented;
             controller.State().sharedLaunchConsented = false;
-            if (installWorker.IsRunning()) {
+            const bool freshConsented = controller.State().freshSaveConsented;
+            controller.State().freshSaveConsented = false;
+            if (controller.State().profilesManifestCorrupt) {
+                controller.State().pendingLaunch.reset();
+                controller.ShowToast("profiles.json corrupt — launch locked");
+            } else if (installWorker.IsRunning()) {
                 controller.State().pendingLaunch.reset();
                 controller.ShowToast("Wait for background CIA install to finish");
             } else {
@@ -1246,6 +1436,7 @@ int main(int, char**) {
                     aura::SwapResult swapRes;
                     bool blockedByQuarantine = false;
                     bool needsSharedConsent = false;
+                    bool needsFreshConsent = false;
                     std::string sharedOwnerDisplay;
                     std::string sharedReason;
                     std::string swapErr;
@@ -1254,9 +1445,11 @@ int main(int, char**) {
                             target,
                             controller.State().profilesManifest,
                             sharedConsented,
+                            freshConsented,
                             swapRes,
                             blockedByQuarantine,
                             needsSharedConsent,
+                            needsFreshConsent,
                             sharedOwnerDisplay,
                             sharedReason,
                             swapErr,
@@ -1264,6 +1457,9 @@ int main(int, char**) {
                         if (needsSharedConsent) {
                             controller.State().pendingSharedLaunchConsent =
                                 aura3ds::PendingSharedLaunchConsent{target, sharedOwnerDisplay, sharedReason};
+                        } else if (needsFreshConsent) {
+                            controller.State().pendingFreshSaveConfirm =
+                                aura3ds::PendingFreshSaveConfirm{target, controller.ActiveProfile().displayName, false};
                         } else {
                             if (swapRes.outcome == aura::SwapOutcome::BlockedByRecovery) {
                                 controller.State().swapRecoveryBlocked = true;
@@ -1305,16 +1501,26 @@ int main(int, char**) {
     qrScanner.Stop();
     pushServer.Stop();
     aura3ds::SaveAuraSettings(controller.State().settings);
+    const bool allowProfileWrites =
+        !controller.State().profilesManifestCorrupt &&
+        !controller.State().libraryIsDemo &&
+        !controller.State().libraryScanFailed;
     if (!controller.State().profilesManifestCorrupt) {
         aura3ds::SaveProfilesManifest("sdmc:", controller.State().profilesManifest);
     }
-    aura3ds::SaveProfileFavorites(
-        "sdmc:",
-        controller.ActiveProfile().uid8,
-        controller.ActiveProfile().isOwner,
-        controller.State().library);
-    aura3ds::SaveProfilePlaytime("sdmc:", controller.ActiveProfile().uid8, controller.State().library);
-    aura3ds::SaveBacklogRibbons(controller.State().library);
+    if (allowProfileWrites && controller.State().favoritesOverlayLoaded) {
+        aura3ds::SaveProfileFavorites(
+            "sdmc:",
+            controller.ActiveProfile().uid8,
+            controller.ActiveProfile().isOwner,
+            controller.State().library);
+    }
+    if (allowProfileWrites && controller.State().playtimeOverlayLoaded) {
+        aura3ds::SaveProfilePlaytime("sdmc:", controller.ActiveProfile().uid8, controller.State().library);
+    }
+    if (allowProfileWrites && controller.State().backlogOverlayLoaded) {
+        aura3ds::SaveBacklogRibbons(controller.State().library);
+    }
     aura3ds::SaveCustomShelves(controller.State().shelves);
     controller.SaveNotesToSd();
     audio.Shutdown();

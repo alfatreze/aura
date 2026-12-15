@@ -12,6 +12,7 @@
 #include <cstring>
 #include <ctime>
 #include <sys/stat.h>
+#include <vector>
 
 #ifdef __3DS__
 #include <3ds.h>
@@ -95,37 +96,75 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
 
     if (entry.platform == PlatformKind::NdsSd) {
         aura::ClearAuraCtrLaunchSession("sdmc:");
+        if (entry.ndsPath.empty()) {
+            outError = "Missing .nds ROM path";
+            return false;
+        }
         EnsureDirRecursive("sdmc:/_aura/saves");
         EnsureDirRecursive("sdmc:/_aura/state");
         if (!activeProfile.isOwner) {
             EnsureDirRecursive(JoinProfileSdPath("sdmc:", aura::ProfilePaths::NdsSavesDir(activeProfile.uid8)));
         }
 
-        char resolvedSav[256]{};
-        if (!aura_resolve_effective_ds_sav_path(
+        char resolvedSav[AURA_MAX_SAVE_PATH]{};
+        if (!aura_resolve_ds_slot_save_path(
                 activeProfile.isOwner,
                 activeProfile.uid8.c_str(),
                 entry.productCode.c_str(),
                 entry.ndsPath.c_str(),
+                entry.saveSlot,
                 resolvedSav,
                 sizeof(resolvedSav))) {
-            outError = "Failed resolving DS save path";
+            outError = "DS save path exceeds 255 characters or invalid ROM path";
             return false;
         }
 
         if (!activeProfile.isOwner) {
             const std::string effectiveFull = JoinProfileSdPath("sdmc:", resolvedSav);
-            if (!aura_fs_file_exists(effectiveFull.c_str())) {
-                char legacySav[256]{};
-                if (aura_resolve_legacy_crc8_save(
+            const AuraProbeStatus effProbe = aura_fs_probe_file(effectiveFull.c_str());
+            if (effProbe == AURA_PROBE_ERROR) {
+                outError = "Failed probing DS profile save path";
+                return false;
+            }
+            const AuraSaveBindResult preBind =
+                aura_check_or_bind_ds_save_rom(effectiveFull.c_str(), entry.ndsPath.c_str(), false);
+            if (preBind == AURA_BIND_COLLISION) {
+                outError = "DS save path collision with another ROM — launch blocked";
+                return false;
+            }
+            if (preBind == AURA_BIND_ERROR) {
+                outError = "Failed checking DS save ROM binding";
+                return false;
+            }
+
+            if (effProbe == AURA_PROBE_ABSENT && entry.saveSlot == 0) {
+                char candidates[4][AURA_MAX_SAVE_PATH]{};
+                size_t candCount = 0;
+                if (aura_enumerate_legacy_crc8_saves(
                         activeProfile.uid8.c_str(),
                         entry.productCode.c_str(),
                         entry.ndsPath.c_str(),
-                        legacySav,
-                        sizeof(legacySav))) {
-                    const std::string legacyFull = JoinProfileSdPath("sdmc:", legacySav);
-                    if (aura_fs_file_exists(legacyFull.c_str())) {
-                        if (!aura_atomic_copy_file(legacyFull.c_str(), effectiveFull.c_str())) {
+                        candidates,
+                        4,
+                        &candCount)) {
+                    std::vector<std::string> foundLegacy;
+                    for (size_t ci = 0; ci < candCount; ++ci) {
+                        const std::string legacyFull = JoinProfileSdPath("sdmc:", candidates[ci]);
+                        const AuraProbeStatus p = aura_fs_probe_file(legacyFull.c_str());
+                        if (p == AURA_PROBE_ERROR) {
+                            outError = "Failed probing legacy CRC-8 DS save";
+                            return false;
+                        }
+                        if (p == AURA_PROBE_REGULAR) {
+                            foundLegacy.push_back(legacyFull);
+                        }
+                    }
+                    if (foundLegacy.size() > 1) {
+                        outError = "Conflicting legacy CRC-8 DS saves found — resolve manually";
+                        return false;
+                    }
+                    if (foundLegacy.size() == 1) {
+                        if (!aura_atomic_copy_file(foundLegacy[0].c_str(), effectiveFull.c_str())) {
                             outError = "Failed migrating legacy CRC-8 DS .sav";
                             return false;
                         }
@@ -133,13 +172,24 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
                     }
                 }
             }
+
+            const AuraSaveBindResult bindRes =
+                aura_check_or_bind_ds_save_rom(effectiveFull.c_str(), entry.ndsPath.c_str(), true);
+            if (bindRes == AURA_BIND_COLLISION) {
+                outError = "DS save path collision with another ROM — launch blocked";
+                return false;
+            }
+            if (bindRes == AURA_BIND_ERROR) {
+                outError = "Failed binding DS save ROM metadata";
+                return false;
+            }
         }
 
-        // Never clobber global /_nds/nds-bootstrap.ini; atomically stage Aura's isolated ini.
-        std::string ini = AuraController::BuildNdsBootstrapIni(
-            entry, entry.lumaPatchOrWide, activeProfile.isOwner, activeProfile.uid8);
-        if (ini.find("SAV_PATH =") == std::string::npos) {
-            outError = "Generated nds-bootstrap.ini missing SAV_PATH";
+        // Never clobber global /_nds/nds-bootstrap.ini; atomically stage Aura's isolated ini using the single resolved path.
+        std::string ini = AuraController::BuildNdsBootstrapIniWithSavePath(
+            entry, entry.lumaPatchOrWide, resolvedSav);
+        if (ini.empty() || ini.find("SAV_PATH =") == std::string::npos) {
+            outError = "Generated nds-bootstrap.ini invalid or missing SAV_PATH";
             return false;
         }
         const char* destPath = "sdmc:/_aura/nds-bootstrap.ini";
@@ -154,10 +204,19 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
         aura_launch_copy_clean_str(launchState.gameCode, sizeof(launchState.gameCode), entry.productCode.c_str());
         aura_launch_copy_clean_str(launchState.savePath, sizeof(launchState.savePath), resolvedSav);
         aura_launch_copy_clean_str(launchState.loaderId, sizeof(launchState.loaderId), "nds-bootstrap");
-        launchState.launchedAtUtc = static_cast<uint64_t>(std::time(nullptr));
+        const uint64_t nowSec = static_cast<uint64_t>(std::time(nullptr));
+        launchState.launchedAtUtc = nowSec;
+        const uint32_t romFnv = aura_fnv32_path(entry.ndsPath.c_str());
+        char sidBuf[24]{};
+        std::snprintf(
+            sidBuf, sizeof(sidBuf), "a_%08x_%08llx",
+            static_cast<unsigned>(romFnv),
+            static_cast<unsigned long long>(nowSec & 0xFFFFFFFFULL));
+        aura_launch_copy_clean_str(launchState.sessionId, sizeof(launchState.sessionId), sidBuf);
         launchState.valid = true;
         if (!aura_save_launch_state_atomic("sdmc:/_aura/state/launch.json", &launchState)) {
-            AuraLog(LogLevel::Warn, "Failed writing /_aura/state/launch.json");
+            outError = "Failed persisting /_aura/state/launch.json";
+            return false;
         }
 
         AuraLog(LogLevel::Info, "Staged /_aura/nds-bootstrap.ini for " + entry.ndsPath + " (" + activeProfile.uid8 + ")");
@@ -173,16 +232,55 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
 
     if ((entry.platform == PlatformKind::Ctr3ds || entry.platform == PlatformKind::VirtualConsole) &&
         entry.mediaType == MEDIATYPE_SD) {
-        std::string prevSha;
-        if (auto rec = LookupActive3dsSaveOwner("sdmc:", entry.titleId)) {
-            prevSha = rec->sha256Hex;
-        }
-        const uint64_t launchedAtUtc = static_cast<uint64_t>(std::time(nullptr));
-        if (!aura::RecordAuraCtrLaunchSession(
-                "sdmc:", entry.titleId, activeProfile.uid8, prevSha, launchedAtUtc, false)) {
-            AuraLog(LogLevel::Warn, "Failed recording Aura CTR launch session");
-        } else {
+        Ctr3dsSaveSwapHost host;
+        bool dup = false;
+        std::string probeErr;
+        if (host.CheckTitleEligibleAndDuplicateData(entry.titleId, entry.mediaType, dup, probeErr) && dup) {
+            std::vector<aura::SaveFileEntry> liveFiles;
+            if (!host.ExportLiveSaveFiles(entry.titleId, entry.mediaType, liveFiles, probeErr)) {
+                aura::ClearAuraCtrLaunchSession("sdmc:");
+                outError = probeErr.empty() ? "Failed exporting live save before arming launch" : probeErr;
+                return false;
+            }
+            const std::string liveSha = aura::ComputeSaveFingerprint(liveFiles);
+            std::vector<aura::ActiveSaveOwnerRecord> owners;
+            std::string ownerErr;
+            uint32_t digestVer = 2;
+            if (!aura::LoadActiveSaveOwnersStrict(aura::ActiveSaveOwnersFile("sdmc:"), owners, ownerErr, &digestVer)) {
+                aura::ClearAuraCtrLaunchSession("sdmc:");
+                outError = ownerErr.empty() ? "active_save_owner.json unreadable — launch blocked" : ownerErr;
+                return false;
+            }
+            const std::string tidHex = aura::FormatTitleId16Hex(entry.titleId);
+            for (const auto& rec : owners) {
+                if (rec.titleIdHex == tidHex && rec.sha256Hex != liveSha) {
+                    bool hasEmptyDir = false;
+                    for (const auto& lf : liveFiles) {
+                        if (lf.isDir) { hasEmptyDir = true; break; }
+                    }
+                    if (!(digestVer == 1 && !hasEmptyDir &&
+                          aura::ComputeLegacyUntaggedFingerprint(liveFiles) == rec.sha256Hex)) {
+                        const std::string qDir =
+                            std::string("sdmc:") + aura::ProfilePaths::QuarantineDir() + "/" +
+                            tidHex + "_" + MakeSwapTimestamp();
+                        aura::AtomicQuarantineSaveTree(qDir, liveFiles);
+                        aura::ClearAuraCtrLaunchSession("sdmc:");
+                        outError = "Live save modified outside Aura — quarantined before launch";
+                        return false;
+                    }
+                }
+            }
+
+            const uint64_t launchedAtUtc = static_cast<uint64_t>(std::time(nullptr));
+            if (!aura::RecordAuraCtrLaunchSession(
+                    "sdmc:", entry.titleId, activeProfile.uid8, liveSha, launchedAtUtc, false)) {
+                aura::ClearAuraCtrLaunchSession("sdmc:");
+                outError = "Failed recording Aura CTR launch session";
+                return false;
+            }
             gArmedCtrSession = true;
+        } else {
+            aura::ClearAuraCtrLaunchSession("sdmc:");
         }
     } else {
         aura::ClearAuraCtrLaunchSession("sdmc:");
@@ -205,7 +303,14 @@ bool ExecuteArmedLaunch() {
 #ifdef __3DS__
     if (!gHasArmedApt) return false;
     if (gArmedCtrSession && gArmedMediaType == MEDIATYPE_SD && gArmedTitleId != 0) {
-        aura::ArmAuraCtrLaunchSession("sdmc:", gArmedTitleId);
+        if (!aura::ArmAuraCtrLaunchSession("sdmc:", gArmedTitleId)) {
+            aura::ClearAuraCtrLaunchSession("sdmc:");
+            gHasArmedApt = false;
+            gArmedCtrSession = false;
+            gArmedTitleId = 0;
+            gArmedMediaType = 0;
+            return false;
+        }
     }
     aptSetChainloader(gArmedTitleId, gArmedMediaType);
     gHasArmedApt = false;

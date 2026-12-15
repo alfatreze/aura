@@ -72,7 +72,60 @@ bool ReadWholeAligned(const char* path, u8*& outBuf, size_t& outSize, size_t min
     return true;
 }
 
+bool ValidateNdsRomHeader(const char* path, char* errOut, size_t errLen) {
+    if (!path || path[0] == '\0') {
+        std::snprintf(errOut, errLen, "Missing target .nds path");
+        return false;
+    }
+    struct stat st{};
+    if (stat(path, &st) != 0 || S_ISDIR(st.st_mode) || st.st_size < 0x200) {
+        std::snprintf(errOut, errLen, "Target .nds missing or smaller than 0x200 bytes");
+        return false;
+    }
+    const uint64_t romSize = static_cast<uint64_t>(st.st_size);
+    FILE* f = std::fopen(path, "rb");
+    if (!f) {
+        std::snprintf(errOut, errLen, "Cannot open target .nds");
+        return false;
+    }
+    uint8_t hdr[0x200]{};
+    const size_t n = std::fread(hdr, 1, sizeof(hdr), f);
+    std::fclose(f);
+    if (n != sizeof(hdr)) {
+        std::snprintf(errOut, errLen, "Failed reading target .nds header");
+        return false;
+    }
+    auto rd32 = [](const uint8_t* p) -> uint32_t {
+        return static_cast<uint32_t>(p[0]) |
+               (static_cast<uint32_t>(p[1]) << 8) |
+               (static_cast<uint32_t>(p[2]) << 16) |
+               (static_cast<uint32_t>(p[3]) << 24);
+    };
+    const uint32_t arm9Offset = rd32(hdr + 0x20);
+    const uint32_t arm9Entry = rd32(hdr + 0x24);
+    const uint32_t arm9Size = rd32(hdr + 0x2C);
+    const uint32_t arm7Offset = rd32(hdr + 0x30);
+    const uint32_t arm7Entry = rd32(hdr + 0x34);
+    const uint32_t arm7Size = rd32(hdr + 0x3C);
+    if (arm9Size == 0 || arm7Size == 0 || arm9Entry == 0 || arm7Entry == 0 ||
+        arm9Offset < 0x200 || arm7Offset < 0x200 ||
+        static_cast<uint64_t>(arm9Offset) + static_cast<uint64_t>(arm9Size) > romSize ||
+        static_cast<uint64_t>(arm7Offset) + static_cast<uint64_t>(arm7Size) > romSize) {
+        std::snprintf(errOut, errLen, "Corrupt target .nds header offsets");
+        return false;
+    }
+    return true;
+}
+
 bool BootTargetViaPicoLoader(const char* targetNdsPath, char* errOut, size_t errLen) {
+    if (!isDSiMode()) {
+        std::snprintf(errOut, errLen, "TWL Bridge requires DSi mode SD access");
+        return false;
+    }
+    if (!ValidateNdsRomHeader(targetNdsPath, errOut, errLen)) {
+        return false;
+    }
+
     u8* buf9 = nullptr;
     size_t size9 = 0;
     if (!ReadWholeAligned("/_pico/picoLoader9.bin", buf9, size9, PLOAD_MIN_ARM9_SIZE)) {
@@ -218,9 +271,10 @@ int main(void) {
                 std::printf("Preserved edited /_nds/nds-bootstrap.ini.\n");
                 break;
             case aura::BootstrapRestoreStatus::FailedPreserveEvidence:
-                AppendBridgeLog("Failed restoring /_nds/nds-bootstrap.ini (evidence kept)");
-                std::printf("Restore warning: kept /_aura/backups evidence.\n");
-                break;
+                AppendBridgeLog("ABORT: Failed restoring /_nds/nds-bootstrap.ini (evidence kept)");
+                std::printf("Error restoring /_nds/nds-bootstrap.ini\n(evidence kept in /_aura/backups).\nLaunch aborted to protect saves.\n");
+                WaitForStartExit();
+                return 1;
             case aura::BootstrapRestoreStatus::Clean:
                 if (!FileExists(kGlobalIni) && FileExists(kBackupIni)) {
                     if (aura_atomic_copy_file(kBackupIni, kGlobalIni)) {

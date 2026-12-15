@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
@@ -321,6 +322,52 @@ inline bool VerifyPushV2Hmac(
     return ConstantTimeEquals(expected.data(), decoded.headerHmac.data(), 32);
 }
 
+inline std::array<uint8_t, 32> ComputePushV2AcceptHmac(
+    const std::array<uint8_t, 8>& nonce,
+    const std::array<uint8_t, 32>& payloadSha256,
+    std::string_view pairingCode) {
+
+    std::array<uint8_t, 14 + 8 + 32> msg{};
+    std::memcpy(msg.data(), "AURA_ACCEPT_V2", 14);
+    std::memcpy(msg.data() + 14, nonce.data(), 8);
+    std::memcpy(msg.data() + 22, payloadSha256.data(), 32);
+    return HmacSha256(
+        reinterpret_cast<const uint8_t*>(pairingCode.data()),
+        pairingCode.size(),
+        msg.data(),
+        msg.size());
+}
+
+inline std::string FormatAuthenticatedPushAccept(
+    const std::array<uint8_t, 8>& nonce,
+    const std::array<uint8_t, 32>& payloadSha256,
+    std::string_view pairingCode) {
+
+    auto mac = ComputePushV2AcceptHmac(nonce, payloadSha256, pairingCode);
+    return std::string("ACCEPT:") + Sha256ToHex(mac) + "\n";
+}
+
+inline bool VerifyAuthenticatedPushAccept(
+    std::string_view acceptLine,
+    const std::array<uint8_t, 8>& nonce,
+    const std::array<uint8_t, 32>& payloadSha256,
+    std::string_view pairingCode) {
+
+    if (!IsValidPairingCode(pairingCode)) return false;
+    while (!acceptLine.empty() && (acceptLine.back() == '\n' || acceptLine.back() == '\r')) {
+        acceptLine.remove_suffix(1);
+    }
+    if (acceptLine.size() != 7 + 64 || acceptLine.rfind("ACCEPT:", 0) != 0) {
+        return false;
+    }
+    std::array<uint8_t, 32> provided{};
+    if (!ParseHexSha256(acceptLine.substr(7), provided)) {
+        return false;
+    }
+    auto expected = ComputePushV2AcceptHmac(nonce, payloadSha256, pairingCode);
+    return ConstantTimeEquals(expected.data(), provided.data(), 32);
+}
+
 inline std::array<uint8_t, 32> ComputePushV2AckHmac(
     const std::array<uint8_t, 8>& nonce,
     const std::array<uint8_t, 32>& payloadSha256,
@@ -372,12 +419,12 @@ inline bool VerifyAuthenticatedPushAck(
 inline bool ComputeFileSha256(
     const std::string& path,
     std::array<uint8_t, 32>& outDigest,
-    uint64_t& outBytes) {
+    uint64_t& outBytes,
+    const std::function<void()>& onHeartbeat = nullptr) {
 
     outDigest.fill(0);
     outBytes = 0;
-    struct stat st{};
-    if (stat(path.c_str(), &st) != 0 || S_ISDIR(st.st_mode)) {
+    if (aura_fs_probe_file(path.c_str()) != AURA_PROBE_REGULAR) {
         return false;
     }
     FILE* f = std::fopen(path.c_str(), "rb");
@@ -386,11 +433,16 @@ inline bool ComputeFileSha256(
     Sha256 ctx;
     std::array<uint8_t, 8192> buf{};
     bool ioErr = false;
+    size_t chunkCount = 0;
     for (;;) {
         size_t n = std::fread(buf.data(), 1, buf.size(), f);
         if (n > 0) {
             ctx.Update(buf.data(), n);
             outBytes += static_cast<uint64_t>(n);
+            ++chunkCount;
+            if (onHeartbeat && (chunkCount % 64u) == 0u) {
+                onHeartbeat();
+            }
         }
         if (n < buf.size()) {
             if (std::ferror(f) != 0) ioErr = true;
@@ -729,8 +781,12 @@ inline bool SafeCommitPartFile(
     const std::string& destPath,
     std::string& outError,
     bool allowReplace = false) {
-    struct stat st{};
-    if (stat(destPath.c_str(), &st) == 0) {
+    const AuraProbeStatus probe = aura_fs_probe_file(destPath.c_str());
+    if (probe == AURA_PROBE_ERROR) {
+        outError = "Failed probing destination file path";
+        return false;
+    }
+    if (probe == AURA_PROBE_REGULAR) {
         if (!allowReplace) {
             outError = "Destination file already exists (refusing overwrite)";
             return false;
