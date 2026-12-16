@@ -277,7 +277,9 @@ int main(int, char**) {
     uint32_t bootSig = aura3ds::ComputeQuickLibrarySignature();
     std::vector<aura3ds::TitleEntry> titles;
     if (!aura3ds::LoadLibraryIndex(kLibraryIndexPath, bootSig, titles, hw.maxInlineAssetBytes) || titles.empty()) {
-        auto scan = aura3ds::ScanInstalledTitlesChecked(hw.maxInlineAssetBytes);
+        auto scan = aura3ds::ScanInstalledTitlesChecked(
+            hw.maxInlineAssetBytes,
+            [&](const char* msg) { renderer.RenderBootSplash(msg); });
         if (!scan.ok) {
             controller.State().libraryScanFailed = true;
             controller.State().libraryIsDemo = true;

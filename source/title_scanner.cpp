@@ -301,13 +301,21 @@ bool Scan3dsxDir(
 
 }  // namespace
 
-TitleScanResult ScanInstalledTitlesChecked(size_t maxInlineAssetBytes) {
+TitleScanResult ScanInstalledTitlesChecked(
+    size_t maxInlineAssetBytes,
+    const std::function<void(const char*)>& onProgress) {
     TitleScanResult result;
     StorageSummary& outStorage = result.storage;
     std::vector<TitleEntry>& out = result.titles;
     size_t usedInlineAssetBytes = 0;
 
 #ifdef __3DS__
+    auto emitProgress = [&](const char* msg) {
+        if (onProgress && msg && msg[0] != '\0') {
+            onProgress(msg);
+        }
+    };
+
     struct statvfs vfs{};
     if (statvfs("sdmc:/", &vfs) == 0) {
         outStorage.totalBytes = static_cast<uint64_t>(vfs.f_blocks) * static_cast<uint64_t>(vfs.f_frsize);
@@ -318,6 +326,8 @@ TitleScanResult ScanInstalledTitlesChecked(size_t maxInlineAssetBytes) {
     if (R_SUCCEEDED(AM_GetTicketCount(&ticketCount))) {
         outStorage.ticketCount = ticketCount;
     }
+
+    emitProgress("Scanning 3DS titles...");
 
     // 1. Scan SDMC 3DS & DSiWare/Virtual Console titles without a 300-title cap.
     u32 count = 0;
@@ -336,11 +346,24 @@ TitleScanResult ScanInstalledTitlesChecked(size_t maxInlineAssetBytes) {
             std::vector<AM_TitleInfo> infos(read);
             AM_GetTitleInfo(MEDIATYPE_SD, read, ids.data(), infos.data());
 
+            u32 scannedEligible = 0;
             for (u32 i = 0; i < read; ++i) {
                 u64 tid = ids[i];
                 u32 high = static_cast<u32>(tid >> 32);
                 // Show full 3DS apps (0x00040000) and DSiWare/VC (0x00048004); skip updates/DLC/system.
                 if (high != 0x00040000u && high != 0x00048004u) continue;
+
+                ++scannedEligible;
+                if ((scannedEligible % 8u) == 0u) {
+                    char progBuf[64]{};
+                    std::snprintf(
+                        progBuf,
+                        sizeof(progBuf),
+                        "Scanning 3DS titles (%u/%u)...",
+                        static_cast<unsigned>(i + 1u),
+                        static_cast<unsigned>(read));
+                    emitProgress(progBuf);
+                }
 
                 TitleEntry e;
                 e.titleId = tid;
@@ -376,6 +399,7 @@ TitleScanResult ScanInstalledTitlesChecked(size_t maxInlineAssetBytes) {
     }
 
     // 2. Scan Game Card / Slot-1 Flashcart if inserted.
+    emitProgress("Checking Game Card...");
     bool cardInserted = false;
     if (R_SUCCEEDED(FSUSER_CardSlotIsInserted(&cardInserted)) && cardInserted) {
         FS_CardType cardType = CARD_CTR;
@@ -418,15 +442,22 @@ TitleScanResult ScanInstalledTitlesChecked(size_t maxInlineAssetBytes) {
     }
 
     // 3. Scan SD .nds ROMs and /3ds/*.3dsx homebrew executables.
+    emitProgress("Scanning DS ROMs...");
     if (!ScanNdsDir("sdmc:/roms/nds", out, outStorage.ndsBytes, usedInlineAssetBytes, maxInlineAssetBytes) ||
-        !ScanNdsDir("sdmc:/nds", out, outStorage.ndsBytes, usedInlineAssetBytes, maxInlineAssetBytes) ||
-        !Scan3dsxDir("sdmc:/3ds", out, usedInlineAssetBytes, maxInlineAssetBytes)) {
+        !ScanNdsDir("sdmc:/nds", out, outStorage.ndsBytes, usedInlineAssetBytes, maxInlineAssetBytes)) {
         result.ok = false;
         if (result.error.empty()) result.error = "SD directory enumeration error";
+    } else {
+        emitProgress("Scanning homebrew...");
+        if (!Scan3dsxDir("sdmc:/3ds", out, usedInlineAssetBytes, maxInlineAssetBytes)) {
+            result.ok = false;
+            if (result.error.empty()) result.error = "SD directory enumeration error";
+        }
     }
 #else
     (void)usedInlineAssetBytes;
     (void)maxInlineAssetBytes;
+    (void)onProgress;
 #endif
 
     outStorage.installedCount = static_cast<uint32_t>(out.size());

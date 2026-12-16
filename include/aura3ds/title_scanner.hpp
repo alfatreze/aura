@@ -5,6 +5,7 @@
 #include "aura3ds/types.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -46,7 +47,9 @@ struct TitleScanResult {
 };
 
 /// @brief Scans installed 3DS titles (AM), Game Card slot, SD .nds ROMs, and /3ds/*.3dsx with explicit error tracking (`P2-03`).
-TitleScanResult ScanInstalledTitlesChecked(size_t maxInlineAssetBytes = 8u * 1024u * 1024u);
+TitleScanResult ScanInstalledTitlesChecked(
+    size_t maxInlineAssetBytes = 8u * 1024u * 1024u,
+    const std::function<void(const char*)>& onProgress = {});
 
 /// @brief Scans installed 3DS titles (AM), Game Card slot, SD .nds ROMs, and /3ds/*.3dsx without applying profile favorites.
 std::vector<TitleEntry> ScanInstalledTitles(

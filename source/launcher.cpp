@@ -37,9 +37,15 @@ bool HbldrSetTargetAndArgv(Handle hbldrHandle, const std::string& fullSdmcPath) 
         return false;
     }
 
+    // Luma3DS Rosalina HBLDR_SetArgv expects u32 argc followed by null-terminated argv strings.
+    std::vector<u8> argvBuf(sizeof(u32) + fullSdmcPath.size() + 1, 0);
+    const u32 argc = 1;
+    std::memcpy(argvBuf.data(), &argc, sizeof(argc));
+    std::memcpy(argvBuf.data() + sizeof(u32), fullSdmcPath.data(), fullSdmcPath.size());
+
     cmdbuf[0] = IPC_MakeHeader(3, 0, 2);  // HBLDR_SetArgv
-    cmdbuf[1] = IPC_Desc_StaticBuffer(fullSdmcPath.size() + 1, 1);
-    cmdbuf[2] = reinterpret_cast<u32>(fullSdmcPath.c_str());
+    cmdbuf[1] = IPC_Desc_StaticBuffer(argvBuf.size(), 1);
+    cmdbuf[2] = reinterpret_cast<u32>(argvBuf.data());
     rc = svcSendSyncRequest(hbldrHandle);
     return R_SUCCEEDED(rc) && R_SUCCEEDED(static_cast<Result>(cmdbuf[1]));
 }
@@ -49,8 +55,9 @@ bool HbldrSetTargetAndArgv(Handle hbldrHandle, const std::string& fullSdmcPath) 
 
 bool DetectLumaHbldr() {
 #ifdef __3DS__
+    // hb:ldr is a Rosalina named kernel port, not a srv: registered service.
     Handle h = 0;
-    if (R_SUCCEEDED(srvGetServiceHandle(&h, "hb:ldr"))) {
+    if (R_SUCCEEDED(svcConnectToPort(&h, "hb:ldr"))) {
         svcCloseHandle(h);
         return true;
     }
@@ -67,7 +74,7 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
 
     if (entry.platform == PlatformKind::Homebrew && !entry.homebrewPath.empty()) {
         Handle hbldr = 0;
-        if (R_FAILED(srvGetServiceHandle(&hbldr, "hb:ldr"))) {
+        if (R_FAILED(svcConnectToPort(&hbldr, "hb:ldr"))) {
             aura::ClearAuraCtrLaunchSession("sdmc:");
             AuraLog(LogLevel::Warn, "hb:ldr unavailable for " + entry.homebrewPath);
             outError = "Luma3DS hb:ldr unavailable — run from Homebrew Launcher";
