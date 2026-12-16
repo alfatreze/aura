@@ -95,6 +95,8 @@ struct AuraAppState {
     StudioTab studioTab = StudioTab::Themes;
     size_t studioThemePage = 0;
     size_t studioFxPage = 0;
+    size_t libraryManagerPage = 0;
+    size_t sdCiaPage = 0;
     std::vector<LoadedBackdropEffect> backdropEffects = []() { return ScanBackdropEffects("", ""); }();
     float switchGustVel = 0.0f;
     bool requestReloadEffects = false;

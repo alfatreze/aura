@@ -16,6 +16,7 @@
 #include "aura3ds/profile_store.hpp"
 #include "aura3ds/push_protocol.hpp"
 #include "aura3ds/qr_scanner.hpp"
+#include "aura3ds/renderer.hpp"
 #include "aura3ds/save_manager.hpp"
 #include "aura3ds/save_profile_swap.hpp"
 #include "aura3ds/state.hpp"
@@ -3290,6 +3291,115 @@ void TestCoverLookupBmpDecodeAndSingleOwnerLaunch() {
     ++gPassed;
 }
 
+void TestMenuTouchHitboxes() {
+    using namespace aura3ds;
+    AuraController ctrl;
+    AuraRenderer renderer;
+
+    std::vector<TitleEntry> lib;
+    for (int i = 0; i < 6; ++i) {
+        TitleEntry t{};
+        t.titleId = 0x0004000000100000ULL + static_cast<uint64_t>(i);
+        t.mediaType = 1;
+        t.platform = (i % 2 == 0) ? PlatformKind::Ctr3ds : PlatformKind::NdsSd;
+        t.name = "Game " + std::to_string(i);
+        t.publisher = "Pub";
+        t.playMinutes = static_cast<uint32_t>(i * 30 + 10);
+        t.playCount = static_cast<uint32_t>(i + 1);
+        lib.push_back(t);
+    }
+    ctrl.SetLibrary(lib);
+    ctrl.SetCiaFiles({
+        {"sdmc:/cias/Alpha.cia", "Alpha.cia", "Alpha", 1024},
+        {"sdmc:/cias/Beta.cia",  "Beta.cia",  "Beta",  2048},
+        {"sdmc:/cias/Gamma.cia", "Gamma.cia", "Gamma", 4096},
+        {"sdmc:/cias/Delta.cia", "Delta.cia", "Delta", 8192},
+    });
+
+    // 1. HomeGrid top-bar filter cycle pill + CIA/Hub/UI + dock buttons
+    CHECK(ctrl.State().view == AppView::HomeGrid);
+    CHECK(ctrl.State().filter == FilterMode::All);
+    renderer.HandleBottomTap(ctrl, 136, 15);  // Filter pill center (92..180)
+    CHECK(ctrl.State().filter == FilterMode::Only3ds);
+    renderer.HandleBottomTap(ctrl, 204, 15);  // CIA shortcut
+    CHECK(ctrl.State().view == AppView::AuraInstaller);
+    renderer.HandleBottomTap(ctrl, 280, 18);  // Done
+    CHECK(ctrl.State().view == AppView::HomeGrid);
+    renderer.HandleBottomTap(ctrl, 282, 218); // Dock -> Options
+    CHECK(ctrl.State().view == AppView::GameDrawer);
+
+    // 2. GameDrawer option rows (even across tight gaps) & Close
+    const bool favBefore = ctrl.SelectedTitle()->favorite;
+    renderer.HandleBottomTap(ctrl, 160, 86);  // Gap/row boundary inside Favorite band (no badge -> 72..98)
+    CHECK(ctrl.SelectedTitle()->favorite != favBefore);
+    const auto ribBefore = ctrl.SelectedTitle()->ribbon;
+    renderer.HandleBottomTap(ctrl, 160, 115); // Ribbon row
+    CHECK(ctrl.SelectedTitle()->ribbon != ribBefore);
+    const bool patchBefore = ctrl.SelectedTitle()->lumaPatchOrWide;
+    renderer.HandleBottomTap(ctrl, 160, 178); // Patch row
+    CHECK(ctrl.SelectedTitle()->lumaPatchOrWide != patchBefore);
+    renderer.HandleBottomTap(ctrl, 160, 209); // Details row
+    CHECK(ctrl.State().drawerDetailsOpen);
+    renderer.HandleBottomTap(ctrl, 90, 50);   // < Back to Options
+    CHECK(!ctrl.State().drawerDetailsOpen);
+    renderer.HandleBottomTap(ctrl, 278, 22);  // Close ("B")
+    CHECK(ctrl.State().view == AppView::HomeGrid);
+
+    // 3. DisplayStudio tabs + Themes/FX/Options row taps
+    ctrl.OpenView(AppView::DisplayStudio);
+    renderer.HandleBottomTap(ctrl, 128, 18);  // Backdrop tab
+    CHECK(ctrl.State().studioTab == StudioTab::BackdropFx);
+    if (ctrl.State().backdropEffects.size() >= 2) {
+        const std::string fx1 = ctrl.State().backdropEffects[1].spec.id;
+        renderer.HandleBottomTap(ctrl, 160, 96);  // Row 1 (y=77..114)
+        CHECK(ctrl.State().settings.backdropFxId == fx1);
+    }
+    renderer.HandleBottomTap(ctrl, 210, 18);  // 3D & UI tab
+    CHECK(ctrl.State().studioTab == StudioTab::Motion3D);
+    const uint8_t dBefore = ctrl.State().settings.depth3dPercent;
+    renderer.HandleBottomTap(ctrl, 160, 146); // 3D Depth Scale row
+    CHECK(ctrl.State().settings.depth3dPercent != dBefore);
+    renderer.HandleBottomTap(ctrl, 46, 18);   // Themes tab
+    CHECK(ctrl.State().studioTab == StudioTab::Themes);
+    renderer.HandleBottomTap(ctrl, 260, 216); // Next > page
+    CHECK(ctrl.State().studioThemePage == 1);
+    renderer.HandleBottomTap(ctrl, 160, 54);  // Row 0 of page 1 (themes[4])
+    CHECK(ctrl.State().theme.id == aura::CanonicalThemes()[4].id);
+
+    // 4. LibraryManager row tap -> opens GameDrawer on tapped title + paging
+    ctrl.SetFilter(FilterMode::All);
+    ctrl.OpenView(AppView::LibraryManager);
+    renderer.HandleBottomTap(ctrl, 260, 190); // Next > page
+    CHECK(ctrl.State().libraryManagerPage == 1);
+    renderer.HandleBottomTap(ctrl, 140, 58);  // Row 0 on page 1 -> Game 3
+    CHECK(ctrl.State().view == AppView::GameDrawer);
+    CHECK(ctrl.SelectedTitle() != nullptr && ctrl.SelectedTitle()->name == "Game 3");
+
+    // 5. ActivityLog ranked row tap -> opens GameDrawer on #1 top-played title (Game 5)
+    ctrl.OpenView(AppView::ActivityLog);
+    renderer.HandleBottomTap(ctrl, 140, 55);  // Top ranked row
+    CHECK(ctrl.State().view == AppView::GameDrawer);
+    CHECK(ctrl.SelectedTitle() != nullptr && ctrl.SelectedTitle()->name == "Game 5");
+
+    // 6. AuraInstaller pagination + full row tap (including +Del & Cancel)
+    ctrl.OpenView(AppView::AuraInstaller);
+    renderer.HandleBottomTap(ctrl, 260, 216); // Next > page (Delta.cia)
+    CHECK(ctrl.State().sdCiaPage == 1);
+    renderer.HandleBottomTap(ctrl, 100, 60);  // Tapping left side of row 0 stages Install
+    CHECK(ctrl.State().selectedCiaIdx == 3);
+    CHECK(!ctrl.State().pendingCiaInstallPath.empty());
+    CHECK(!ctrl.State().deleteCiaAfterInstall);
+
+    // 7. BannerList & CoverFlow top-bar Layout cycle pill tap (Home -> CoverFlow -> BannerList -> Home)
+    ctrl.OpenView(AppView::CoverFlow);
+    renderer.HandleBottomTap(ctrl, 200, 15);
+    CHECK(ctrl.State().view == AppView::BannerList);
+    renderer.HandleBottomTap(ctrl, 200, 15);
+    CHECK(ctrl.State().view == AppView::HomeGrid);
+
+    ++gPassed;
+}
+
 }  // namespace
 
 int main() {
@@ -3315,6 +3425,7 @@ int main() {
     TestConvenienceLockAndPinDisclosures();
     TestR2HardeningRegressions();
     TestCoverLookupBmpDecodeAndSingleOwnerLaunch();
+    TestMenuTouchHitboxes();
 
     std::printf("=== Aura 3DS Host Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;

@@ -576,6 +576,7 @@ void AuraController::SetLibrary(std::vector<TitleEntry> entries) {
     _state.filteredIndices.clear();
     _state.selectedFilteredIdx = 0;
     _state.library = std::move(entries);
+    _state.libraryManagerPage = 0;
     _state.storage.installedCount = static_cast<uint32_t>(_state.library.size());
     RebuildFilter();
 
@@ -598,6 +599,7 @@ void AuraController::SetLibrary(std::vector<TitleEntry> entries) {
 
 void AuraController::SetCiaFiles(std::vector<CiaFileEntry> files) {
     _state.ciaFiles = std::move(files);
+    _state.sdCiaPage = 0;
     if (_state.selectedCiaIdx >= _state.ciaFiles.size()) {
         _state.selectedCiaIdx = _state.ciaFiles.empty() ? 0 : (_state.ciaFiles.size() - 1);
     }

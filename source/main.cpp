@@ -388,7 +388,11 @@ int main(int, char**) {
 
     bool touching = false;
     bool drawingNoteStroke = false;
+    bool touchWasGridScroll = false;
+    bool hasValidTouch = false;
     u16 touchStartX = 0, touchStartY = 0, prevTouchY = 0;
+    u16 lastValidTouchX = 0, lastValidTouchY = 0;
+    int maxTouchDragDist = 0;
     float lastDragVy = 0.0f;
     float telemetryAccumSec = 0.0f;
     u64 prevTick = svcGetSystemTick();
@@ -724,29 +728,53 @@ int main(int, char**) {
         touchPosition touch{};
         if (kHeld & KEY_TOUCH) {
             hidTouchRead(&touch);
+            const bool sampleValid = (touch.px > 0 || touch.py > 0) && touch.px <= 320 && touch.py <= 240;
             if (!touching) {
                 touching = true;
                 touchStartX = touch.px;
                 touchStartY = touch.py;
                 prevTouchY = touch.py;
+                lastValidTouchX = touch.px;
+                lastValidTouchY = touch.py;
+                hasValidTouch = sampleValid;
+                maxTouchDragDist = 0;
                 lastDragVy = 0.0f;
-                if (controller.State().view == aura3ds::AppView::GameNotes &&
-                    touch.px >= 10 && touch.px <= 310 && touch.py >= 32 && touch.py <= 204) {
+
+                const auto& stTouch = controller.State();
+                const bool inNotesCanvas = (!stTouch.HasBlockingModal() && !stTouch.pinPromptOpen &&
+                                            stTouch.view == aura3ds::AppView::GameNotes &&
+                                            touch.px >= 10 && touch.px <= 310 && touch.py >= 32 && touch.py <= 204);
+                touchWasGridScroll = (!stTouch.HasBlockingModal() && !stTouch.pinPromptOpen &&
+                                      stTouch.view == aura3ds::AppView::HomeGrid);
+                if (inNotesCanvas) {
                     drawingNoteStroke = true;
                     controller.BeginNoteStroke(touch.px, touch.py);
                 } else {
                     drawingNoteStroke = false;
-                    controller.State().scroller.BeginDrag();
+                    if (touchWasGridScroll) {
+                        controller.State().scroller.BeginDrag();
+                    }
                 }
             } else if (drawingNoteStroke) {
-                int16_t cx = static_cast<int16_t>(std::clamp(static_cast<int>(touch.px), 10, 310));
-                int16_t cy = static_cast<int16_t>(std::clamp(static_cast<int>(touch.py), 32, 204));
-                controller.AppendNotePoint(cx, cy);
-            } else {
-                float dy = static_cast<float>(prevTouchY - touch.py);
-                if (std::fabs(dy) > 0.5f) {
-                    controller.State().scroller.DragDelta(dy);
-                    lastDragVy = dy;
+                if (sampleValid) {
+                    int16_t cx = static_cast<int16_t>(std::clamp(static_cast<int>(touch.px), 10, 310));
+                    int16_t cy = static_cast<int16_t>(std::clamp(static_cast<int>(touch.py), 32, 204));
+                    controller.AppendNotePoint(cx, cy);
+                }
+            } else if (sampleValid) {
+                lastValidTouchX = touch.px;
+                lastValidTouchY = touch.py;
+                hasValidTouch = true;
+                int dist = std::abs(static_cast<int>(touch.px) - static_cast<int>(touchStartX)) +
+                           std::abs(static_cast<int>(touch.py) - static_cast<int>(touchStartY));
+                if (dist > maxTouchDragDist) maxTouchDragDist = dist;
+
+                if (touchWasGridScroll) {
+                    float dy = static_cast<float>(prevTouchY - touch.py);
+                    if (std::fabs(dy) > 0.5f) {
+                        controller.State().scroller.DragDelta(dy);
+                        lastDragVy = dy;
+                    }
                 }
                 prevTouchY = touch.py;
             }
@@ -755,15 +783,51 @@ int main(int, char**) {
             if (drawingNoteStroke) {
                 drawingNoteStroke = false;
                 controller.SaveNotesToSd();
-            } else {
-                int moveDist = std::abs(static_cast<int>(touchStartY) - static_cast<int>(prevTouchY));
-                if (moveDist < 8) {
-                    controller.State().scroller.EndDrag(0.0f);
-                    renderer.HandleBottomTap(controller, touchStartX, touchStartY);
+            } else if (hasValidTouch) {
+                const auto& stRelease = controller.State();
+                const u16 tapX = lastValidTouchX;
+                const u16 tapY = lastValidTouchY;
+                if (touchWasGridScroll) {
+                    if (maxTouchDragDist <= 16) {
+                        controller.State().scroller.EndDrag(0.0f);
+                        renderer.HandleBottomTap(controller, tapX, tapY);
+                        audio.PlayFocusTick();
+                    } else {
+                        controller.State().scroller.EndDrag(lastDragVy * 0.9f);
+                    }
+                } else if (!stRelease.HasBlockingModal() && !stRelease.pinPromptOpen &&
+                           stRelease.view == aura3ds::AppView::CoverFlow) {
+                    int dx = static_cast<int>(tapX) - static_cast<int>(touchStartX);
+                    int dy = static_cast<int>(tapY) - static_cast<int>(touchStartY);
+                    if (std::abs(dx) >= 28 && std::abs(dx) * 10 > std::abs(dy) * 14) {
+                        controller.MoveSelection(dx < 0 ? 1 : -1);
+                        audio.PlayFocusTick();
+                    } else {
+                        renderer.HandleBottomTap(controller, tapX, tapY);
+                        audio.PlayFocusTick();
+                    }
+                } else if (!stRelease.HasBlockingModal() && !stRelease.pinPromptOpen &&
+                           stRelease.view == aura3ds::AppView::BannerList) {
+                    int dx = static_cast<int>(tapX) - static_cast<int>(touchStartX);
+                    int dy = static_cast<int>(tapY) - static_cast<int>(touchStartY);
+                    if (std::abs(dy) >= 32 && std::abs(dy) * 10 > std::abs(dx) * 14) {
+                        controller.MoveSelection(dy < 0 ? 4 : -4);
+                        audio.PlayFocusTick();
+                    } else {
+                        renderer.HandleBottomTap(controller, tapX, tapY);
+                        audio.PlayFocusTick();
+                    }
                 } else {
-                    controller.State().scroller.EndDrag(lastDragVy * 0.9f);
+                    // Menu lists, drawers, modals, and tool sheets never scroll vertically —
+                    // never discard a stylus/finger tap due to resistive micro-drift.
+                    renderer.HandleBottomTap(controller, tapX, tapY);
+                    audio.PlayFocusTick();
                 }
+            } else if (touchWasGridScroll) {
+                controller.State().scroller.EndDrag(0.0f);
             }
+            touchWasGridScroll = false;
+            hasValidTouch = false;
         }
 
         // QR Camera scanner lifecycle + polling (never auto-downloads without confirmation sheet)
