@@ -79,7 +79,13 @@ bool TryReadTitleSmdh(uint64_t titleId, uint8_t mediaType, std::string& outName,
         mediaType,
         0,
     };
-    static const u32 fileData[5] = {0, 0, 2, 0, 0};
+    static const u32 fileData[5] = {
+        0x00000000u,
+        0x00000000u,
+        0x00000002u,
+        0x6E6F6369u,  // "icon" in ExeFS
+        0x00000000u,
+    };
 
     Handle file = 0;
     Result rc = FSUSER_OpenFileDirectly(
@@ -105,7 +111,18 @@ bool TryReadTitleSmdh(uint64_t titleId, uint8_t mediaType, std::string& outName,
     std::string name = Utf16LeToAscii(shortTitle, 0x40);
     std::string pub = Utf16LeToAscii(pubPtr, 0x40);
     if (name.empty()) {
-        name = Utf16LeToAscii(reinterpret_cast<const uint16_t*>(smdh.data() + 0x08), 0x40);
+        for (u32 slot = 0; slot < 12; ++slot) {
+            const u32 slotOff = 0x08u + slot * 0x200u;
+            if (slotOff + 0x200u > readBytes) break;
+            std::string cand = Utf16LeToAscii(reinterpret_cast<const uint16_t*>(smdh.data() + slotOff), 0x40);
+            if (!cand.empty()) {
+                name = std::move(cand);
+                if (pub.empty()) {
+                    pub = Utf16LeToAscii(reinterpret_cast<const uint16_t*>(smdh.data() + slotOff + 0x180u), 0x40);
+                }
+                break;
+            }
+        }
     }
     if (!name.empty()) outName = name;
     if (!pub.empty()) outPub = pub;
@@ -959,7 +976,7 @@ uint32_t ComputeLibrarySignatureFromInputs(
     uint64_t slot1TitleId) {
 
     uint64_t h = 14695981039346656037ULL;
-    const char tag[] = "AURA_SIG_V3";
+    const char tag[] = "AURA_SIG_V4";
     h = Fnv64Step(h, tag, sizeof(tag) - 1);
 
     std::vector<uint64_t> sortedIds = sdTitleIds;

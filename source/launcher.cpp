@@ -22,6 +22,7 @@ namespace aura3ds {
 namespace {
 
 bool gHasArmedApt = false;
+bool gChainloadToSelf = false;
 u64 gArmedTitleId = 0;
 u8 gArmedMediaType = 0;
 bool gArmedCtrSession = false;
@@ -68,6 +69,7 @@ bool DetectLumaHbldr() {
 bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& activeProfile, std::string& outError) {
 #ifdef __3DS__
     gHasArmedApt = false;
+    gChainloadToSelf = false;
     gArmedTitleId = 0;
     gArmedMediaType = 0;
     gArmedCtrSession = false;
@@ -92,11 +94,19 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
             return false;
         }
 
-        // Standard HBL loader CIA Title ID on Luma3DS systems.
-        static constexpr uint64_t kHblLoaderTid = 0x000400000D921E00ULL;
-        gHasArmedApt = true;
-        gArmedTitleId = kHblLoaderTid;
-        gArmedMediaType = MEDIATYPE_SD;
+        if (envIsHomebrew()) {
+            gHasArmedApt = true;
+            gChainloadToSelf = true;
+            gArmedTitleId = 0;
+            gArmedMediaType = 0;
+        } else {
+            // Standard HBL loader CIA Title ID on Luma3DS systems.
+            static constexpr uint64_t kHblLoaderTid = 0x000400000D921E00ULL;
+            gHasArmedApt = true;
+            gChainloadToSelf = false;
+            gArmedTitleId = kHblLoaderTid;
+            gArmedMediaType = MEDIATYPE_SD;
+        }
         AuraLog(LogLevel::Info, "Armed hb:ldr launch: " + fullPath);
         return true;
     }
@@ -319,8 +329,13 @@ bool ExecuteArmedLaunch() {
             return false;
         }
     }
-    aptSetChainloader(gArmedTitleId, gArmedMediaType);
+    if (gChainloadToSelf) {
+        aptSetChainloaderToSelf();
+    } else {
+        aptSetChainloader(gArmedTitleId, gArmedMediaType);
+    }
     gHasArmedApt = false;
+    gChainloadToSelf = false;
     gArmedCtrSession = false;
     return true;
 #else

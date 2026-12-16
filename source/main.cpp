@@ -879,6 +879,7 @@ int main(int, char**) {
                     controller.State().installProgress.done = true;
                 } else {
                     ReloadLibraryAndIndex(controller);
+                    renderer.InvalidateCoverMisses();
                     controller.ShowToast("Received " + rxPush.filename + " (SHA-256 OK)");
                     controller.State().installProgress.active = false;
                     controller.State().installProgress.done = true;
@@ -1019,6 +1020,7 @@ int main(int, char**) {
         if (controller.State().requestReloadLibrary) {
             controller.State().requestReloadLibrary = false;
             ReloadLibraryAndIndex(controller);
+            renderer.InvalidateCoverMisses();
             aura3ds::AuraLog(aura3ds::LogLevel::Info, "Rebuilt binary library_index.bin");
             controller.ShowToast("Rebuilt library cache (" + std::to_string(controller.State().library.size()) + " titles)");
         }

@@ -9,6 +9,7 @@
 #include "aura3ds/backdrop_fx_loader.hpp"
 #include "aura3ds/cia_installer.hpp"
 #include "aura3ds/icon_cache.hpp"
+#include "aura3ds/icon_cache.hpp"
 #include "aura3ds/logger.hpp"
 #include "aura3ds/memories.hpp"
 #include "aura3ds/net_receiver.hpp"
@@ -3181,6 +3182,114 @@ void TestR2HardeningRegressions() {
     ++gPassed;
 }
 
+void TestCoverLookupBmpDecodeAndSingleOwnerLaunch() {
+    // 1. Cover lookup codes extract 4-char GameTDB code first, then full code, then 16-hex Title ID
+    {
+        auto ctrCodes = aura3ds::ExtractCoverLookupCodes("CTR-P-BZLE", 0x0004000000055D00ULL);
+        CHECK(ctrCodes.size() == 3);
+        CHECK(ctrCodes[0] == "BZLE");
+        CHECK(ctrCodes[1] == "CTR-P-BZLE");
+        CHECK(ctrCodes[2] == "0004000000055D00");
+
+        auto ndsCodes = aura3ds::ExtractCoverLookupCodes("NTR-AENE", 0);
+        CHECK(ndsCodes.size() == 2);
+        CHECK(ndsCodes[0] == "AENE");
+        CHECK(ndsCodes[1] == "NTR-AENE");
+
+        auto placeholderCodes = aura3ds::ExtractCoverLookupCodes("CTR-CART", 0x000400000011C500ULL);
+        CHECK(placeholderCodes.size() == 1);
+        CHECK(placeholderCodes[0] == "000400000011C500");
+    }
+
+    // 2. DecodeCoverBmpToRgb565 handles 8-bit indexed and 24-bit uncompressed BMPs safely
+    {
+        std::vector<uint8_t> bmp8(54 + 256 * 4 + 4 * 2, 0);
+        bmp8[0] = 'B'; bmp8[1] = 'M';
+        uint32_t pixOff8 = 54 + 256 * 4;
+        bmp8[10] = static_cast<uint8_t>(pixOff8 & 0xFF);
+        bmp8[11] = static_cast<uint8_t>((pixOff8 >> 8) & 0xFF);
+        bmp8[14] = 40;
+        bmp8[18] = 4; bmp8[22] = 2;
+        bmp8[26] = 1; bmp8[28] = 8;
+        bmp8[54 + 1 * 4 + 2] = 255;  // index 1 -> R=255,G=0,B=0
+        bmp8[pixOff8 + 0] = 1;       // bottom row left pixel -> logical y=1, x=0
+
+        int w = 0, h = 0;
+        std::vector<uint16_t> rgb565;
+        CHECK(aura3ds::DecodeCoverBmpToRgb565(bmp8.data(), bmp8.size(), 128, 128, w, h, rgb565));
+        CHECK(w == 4 && h == 2 && rgb565.size() == 8);
+        CHECK(rgb565[1 * 4 + 0] == static_cast<uint16_t>(31u << 11));
+
+        std::vector<uint8_t> bmp24(54 + 8 * 2, 0);
+        bmp24[0] = 'B'; bmp24[1] = 'M';
+        bmp24[10] = 54; bmp24[14] = 40;
+        bmp24[18] = 2; bmp24[22] = 2;
+        bmp24[26] = 1; bmp24[28] = 24;
+        bmp24[54 + 8 + 0] = 0; bmp24[54 + 8 + 1] = 255; bmp24[54 + 8 + 2] = 0;  // top-left -> green
+        CHECK(aura3ds::DecodeCoverBmpToRgb565(bmp24.data(), bmp24.size(), 128, 128, w, h, rgb565));
+        CHECK(w == 2 && h == 2 && rgb565[0] == static_cast<uint16_t>(63u << 5));
+    }
+
+    // 3. Single-profile Owner launches cleanly without ARCHIVE_USER_SAVEDATA access errors blocking,
+    //    while multi-profile still strictly enforces AccessOrStorageError (`P1-02`).
+    {
+        std::string tmp = "/tmp/aura_single_owner_test";
+        aura::swap_detail::RemoveDirRecursive(tmp);
+        std::filesystem::create_directories(tmp);
+
+        struct SingleOwnerProbeHost : public aura::ISaveSwapHost {
+            bool returnStorageError = true;
+            bool CheckTitleEligibleAndDuplicateData(
+                uint64_t, uint8_t, bool& outDup, std::string& outErr) override {
+                outDup = false;
+                if (returnStorageError) {
+                    outErr = "Save archive access error (0xC9204400)";
+                    return false;
+                }
+                return true;
+            }
+            bool ExportLiveSaveFiles(uint64_t, uint8_t, std::vector<aura::SaveFileEntry>& out, std::string&) override {
+                out.clear();
+                return true;
+            }
+            bool WriteAndCommitLiveSaveFiles(uint64_t, uint8_t, const std::vector<aura::SaveFileEntry>&, std::string&) override {
+                return true;
+            }
+            bool DeleteSdSecureValue(uint64_t, std::string&) override { return true; }
+        } probeHost;
+
+        aura::ProfilesManifest singleOwner;
+        singleOwner.activeUid = "owner001";
+        singleOwner.profiles.push_back(aura::DefaultOwnerProfile());
+
+        aura3ds::TitleEntry sdCtr{};
+        sdCtr.titleId = 0x00040000000EC300ULL;
+        sdCtr.mediaType = 1;
+        sdCtr.platform = aura3ds::PlatformKind::Ctr3ds;
+        sdCtr.name = "Test CTR";
+
+        aura::SwapResult sr;
+        bool bq = false, nsc = false, nfc = false;
+        std::string ownerDisp, reason, err;
+        CHECK(aura3ds::PrepareCtr3dsSaveBeforeLaunch(
+            tmp, probeHost, sdCtr, singleOwner, "20261216_080000", false, false,
+            sr, bq, nsc, nfc, ownerDisp, reason, err));
+
+        // Adding a second profile restores strict P1-02 storage error hard-block.
+        auto second = aura::DefaultOwnerProfile();
+        second.uid8 = "alice002";
+        second.isOwner = false;
+        singleOwner.profiles.push_back(second);
+        CHECK(!aura3ds::PrepareCtr3dsSaveBeforeLaunch(
+            tmp, probeHost, sdCtr, singleOwner, "20261216_080000", false, false,
+            sr, bq, nsc, nfc, ownerDisp, reason, err));
+
+        aura::swap_detail::RemoveDirRecursive(tmp);
+    }
+
+    ++gPassed;
+}
+
 }  // namespace
 
 int main() {
@@ -3205,6 +3314,7 @@ int main() {
     TestWave5HardeningAndRemediations();
     TestConvenienceLockAndPinDisclosures();
     TestR2HardeningRegressions();
+    TestCoverLookupBmpDecodeAndSingleOwnerLaunch();
 
     std::printf("=== Aura 3DS Host Tests ===\nSummary: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;

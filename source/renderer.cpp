@@ -206,10 +206,28 @@ void DrawGlassPrismCase(
     float spineX = is3ds ? (ix + caseW - spineW) : ix;
     C2D_DrawRectSolid(spineX, iy, 0.5f, spineW, caseH, spineCol);
 
-    // Center monogram emblem inside jewel case
-    float artCx = is3ds ? (ix + (caseW - spineW) * 0.5f) : (ix + spineW + (caseW - spineW) * 0.5f);
-    float artSz = std::min(caseW, caseH) * 0.52f;
-    DrawIconTileContent(item, artCx - artSz * 0.5f, cy - artSz * 0.5f, artSz, iconCache, buf, font, floatTimeSec);
+    // Render full SD box art inside jewel case artwork area if available, falling back to title icon.
+    const float artW = std::max(8.0f, caseW - spineW);
+    const float artX = is3ds ? ix : (ix + spineW);
+    uint64_t coverKey = item.titleId;
+    if (coverKey == 0) {
+        uint64_t h = 14695981039346656037ULL;
+        const std::string& src = !item.ndsPath.empty() ? item.ndsPath : item.name;
+        for (char c : src) h = (h ^ static_cast<uint8_t>(c)) * 1099511628211ULL;
+        coverKey = (h & 0x3FFFFFFFFFFFFFFFULL) | 1ULL;
+    }
+    C2D_Image coverImg{};
+    if (iconCache &&
+        iconCache->GetOrLoadSdCover(coverKey, item.productCode, item.titleId, coverImg) &&
+        coverImg.subtex && coverImg.subtex->width > 0 && coverImg.subtex->height > 0) {
+        const float sx = artW / static_cast<float>(coverImg.subtex->width);
+        const float sy = caseH / static_cast<float>(coverImg.subtex->height);
+        C2D_DrawImageAt(coverImg, artX, iy, 0.5f, nullptr, sx, sy);
+    } else {
+        float artCx = is3ds ? (ix + artW * 0.5f) : (ix + spineW + artW * 0.5f);
+        float artSz = std::min(caseW, caseH) * 0.52f;
+        DrawIconTileContent(item, artCx - artSz * 0.5f, cy - artSz * 0.5f, artSz, iconCache, buf, font, floatTimeSec);
+    }
 
     // Sweeping specular sheen across inner acrylic face
     float sheenX = ix + std::fmod(floatTimeSec * 28.0f, caseW + 30.0f) - 18.0f;
@@ -2059,6 +2077,12 @@ bool AuraRenderer::Init() {
     return true;
 #else
     return true;
+#endif
+}
+
+void AuraRenderer::InvalidateCoverMisses() {
+#ifdef __3DS__
+    _iconCache.InvalidateCoverMisses();
 #endif
 }
 

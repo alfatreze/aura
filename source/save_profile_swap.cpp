@@ -927,6 +927,12 @@ bool PrepareCtr3dsSaveBeforeLaunch(
     if (!host.CheckTitleEligibleAndDuplicateData(entry.titleId, entry.mediaType, duplicateData, checkErr)) {
         const CtrSaveSwapStatus failStatus = ClassifyProbeFailureStatus(checkErr);
         if (failStatus == CtrSaveSwapStatus::AccessOrStorageError) {
+            // Single-profile Owner has no secondary profile saves to isolate, so do not block launch
+            // if ARCHIVE_USER_SAVEDATA cannot be probed under .3dsx / least-privilege permissions.
+            if (manifest.profiles.size() <= 1 && activeIsOwner &&
+                !HasPendingSwapJournalFile(sdRoot) && quarantines.empty()) {
+                return true;
+            }
             // Hard-block on storage/access errors; NEVER bypass with shared consent!
             outError = checkErr.empty() ? "Save archive access error — launch blocked" : checkErr;
             outSwapResult.outcome = aura::SwapOutcome::StepFailed;

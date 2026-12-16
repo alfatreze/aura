@@ -24,6 +24,9 @@ public:
     /// @brief Handles stylus tap/release on the 320x240 bottom screen with pixel-exact layout hitboxes.
     void HandleBottomTap(AuraController& controller, uint16_t tx, uint16_t ty);
 
+    /// @brief Clears negative cover misses when library index or pushed box art updates.
+    void InvalidateCoverMisses();
+
 private:
 #ifdef __3DS__
     void* _topLeft = nullptr;
