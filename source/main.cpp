@@ -168,12 +168,12 @@ int main(int, char**) {
         APT_SetAppCpuTimeLimit(30);
     }
 
-    aura3ds::AuraLog(aura3ds::LogLevel::Info, isNew3ds ? "AURA.boot_n3ds" : "AURA.boot_o3ds");
+    aura3ds::AuraLog(aura3ds::LogLevel::Info, !modelKnown ? "AURA.boot_unknown" : isNew3ds ? "AURA.boot_n3ds" : "AURA.boot_o3ds");
     aura3ds::AuraLog(aura3ds::LogLevel::Info, "AURA.version_" AURA_BUILD_REVISION);
     const aura3ds::HardwareProfile hw = aura3ds::HardwareProfile::ForHardware(isNew3ds);
     aura3ds::AuraLog(
         aura3ds::LogLevel::Info,
-        std::string("Boot: start (") + (isNew3ds ? "N3DS 804MHz" : "O3DS") +
+        std::string("Boot: start (") + (!modelKnown ? "unknown model" : isNew3ds ? "N3DS 804MHz" : "O3DS") +
             ", am=" + (amOk ? "1" : "0") +
             ", ptmu=" + (ptmuOk ? "1" : "0") +
             ", ac=" + (acOk ? "1" : "0") +
@@ -945,7 +945,7 @@ int main(int, char**) {
 
         if (wantPushServer && !pushServer.IsListening()) {
             std::string code;
-            const char* modelStr = isNew3ds ? "New 3DS" : "Old 3DS";
+            const char* modelStr = !modelKnown ? "Nintendo 3DS" : isNew3ds ? "New 3DS" : "Old 3DS";
             if (!GenerateSixDigitPairingCode(code)) {
                 controller.State().receiveSheetOpen = false;
                 controller.State().pairingCode = "000000";
