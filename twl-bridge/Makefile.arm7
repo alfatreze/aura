@@ -24,8 +24,7 @@ COMPDB		?= 0
 
 SOURCEDIRS	?= arm7/source
 AURA_CORE_DIR ?= ../../aura-core
-LUMEN_DIR ?= ../../lumen
-INCLUDEDIRS	?= arm7/source $(LUMEN_DIR)/common $(AURA_CORE_DIR)/include
+INCLUDEDIRS	?= arm7/source $(AURA_CORE_DIR)/include
 BINDIRS		?=
 
 # Defines passed to all files

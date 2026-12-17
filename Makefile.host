@@ -20,8 +20,14 @@ tests/build/aura_3ds_tests: $(OBJS)
 	@mkdir -p tests/build
 	$(CXX) $(CXXFLAGS) $(OBJS) -o $@
 
-test: tests/build/aura_3ds_tests
+tests/build/%_link_test: tests/%_link_test.cpp include/aura3ds/%_link.hpp Makefile.host
+	@mkdir -p tests/build
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test: tests/build/aura_3ds_tests tests/build/homebrew_link_test tests/build/backup_link_test
 	./tests/build/aura_3ds_tests
+	./tests/build/homebrew_link_test
+	./tests/build/backup_link_test
 
 clean:
 	rm -rf tests/build

@@ -7,7 +7,9 @@
 #include "aura3ds/logger.hpp"
 #include "aura3ds/memories.hpp"
 #include "aura3ds/net_receiver.hpp"
+#include "aura3ds/secure_air.hpp"
 #include "aura3ds/profile_store.hpp"
+#include "aura3ds/play_duration.hpp"
 #include "aura3ds/qr_scanner.hpp"
 #include "aura3ds/renderer.hpp"
 #include "aura3ds/save_manager.hpp"
@@ -156,7 +158,7 @@ int main(int, char**) {
     const bool cfguOk = R_SUCCEEDED(cfguInit());
 
     bool isNew3ds = false;
-    APT_CheckNew3DS(&isNew3ds);
+    const bool modelKnown = R_SUCCEEDED(APT_CheckNew3DS(&isNew3ds));
     bool irrstOk = false;
     if (isNew3ds) {
         osSetSpeedupEnable(true);
@@ -390,6 +392,7 @@ int main(int, char**) {
         aura3ds::LogLevel::Info,
         "Boot: ready (" + std::to_string(controller.State().library.size()) + " titles)");
 
+    uint64_t activityTitle = 0;
     bool touching = false;
     bool drawingNoteStroke = false;
     bool touchWasGridScroll = false;
@@ -401,6 +404,27 @@ int main(int, char**) {
     float telemetryAccumSec = 0.0f;
     u64 prevTick = svcGetSystemTick();
 
+    aura3ds::SecureAir link;
+    aptHookCookie linkHook{};
+    aptHook(&linkHook, [](APT_HookType event, void* ctx) {
+        if (event == APTHOOK_ONSUSPEND || event == APTHOOK_ONSLEEP || event == APTHOOK_ONEXIT)
+            static_cast<aura3ds::SecureAir*>(ctx)->Interrupt();
+    }, &link);
+    auto closeLink = [&]() {
+        auto& st = controller.State();
+        link.Stop();
+        if (st.secureKey.empty()) return;
+        std::fill(st.secureKey.begin(), st.secureKey.end(), 0);
+        st.secureKey.clear();
+        // Never let a cached pre-sync manifest overwrite the received version.
+        aura::ProfilesManifest refreshed;
+        if (aura3ds::LoadProfilesManifest("sdmc:", refreshed) == aura::ManifestLoadStatus::Loaded) {
+            controller.LoadProfiles(refreshed);
+        } else {
+            st.profilesManifestCorrupt = true;
+            controller.ShowToast("Profile recovery required. Changes blocked.",180);
+        }
+    };
     while (aptMainLoop() && !controller.State().shouldExit) {
         u64 nowTick = svcGetSystemTick();
         float dt = static_cast<float>(static_cast<double>(nowTick - prevTick) / SYSCLOCK_ARM11);
@@ -410,6 +434,37 @@ int main(int, char**) {
         hidScanInput();
         u32 kDown = hidKeysDown();
         u32 kHeld = hidKeysHeld();
+
+        auto& linkState = controller.State();
+        if (linkState.requestSecureAir) {
+            linkState.requestSecureAir = false;
+            if (linkState.view != aura3ds::AppView::AuraInstaller ||
+                linkState.installerTab != aura3ds::InstallerTab::MacPush ||
+                linkState.HasBlockingModal() || linkState.receiveSheetOpen || pushServer.IsListening() ||
+                linkState.profilesManifestCorrupt || linkState.swapRecoveryBlocked ||
+                linkState.libraryScanFailed || linkState.libraryIsDemo || installWorker.IsRunning() ||
+                !linkState.pendingRecoveryTitles.empty()) {
+                controller.ShowToast("Resolve pending operations before syncing",160);
+            } else if (!modelKnown || !ensureSocInit() ||
+                !aura3ds::SaveProfilesManifest("sdmc:",linkState.profilesManifest) ||
+                (linkState.playtimeOverlayLoaded &&
+                 !aura3ds::SaveProfilePlaytime("sdmc:",controller.ActiveProfile().uid8,linkState.library)) ||
+                !link.Start(isNew3ds,linkState.localIp,linkState.secureKey)) {
+                controller.ShowToast("Could not start Secure Air Sync",160);
+            }
+        }
+        // While paired, no other menu operation may alter profiles or launch a game.
+        if (!linkState.secureKey.empty()) {
+            bool close = link.Expired() || (kDown & KEY_B);
+            if (kDown & KEY_TOUCH) {
+                touchPosition tap{};
+                hidTouchRead(&tap);
+                close = close || (tap.py >= 169 && tap.py <= 210 && tap.px >= 38 && tap.px <= 282);
+            }
+            if (close) closeLink();
+            renderer.RenderFrame(controller);
+            continue;
+        }
 
         circlePosition cpad{};
         hidCircleRead(&cpad);
@@ -659,7 +714,9 @@ int main(int, char**) {
             }
         } else {
         if (kDown & KEY_START) {
-            if (controller.State().view == aura3ds::AppView::DisplayStudio) controller.GoBack();
+            if (controller.State().view == aura3ds::AppView::GameDrawer) {
+                controller.State().requestMinutesKeyboard = true;
+            } else if (controller.State().view == aura3ds::AppView::DisplayStudio) controller.GoBack();
             else controller.OpenView(aura3ds::AppView::DisplayStudio);
         }
         if (kDown & KEY_SELECT) {
@@ -1165,6 +1222,31 @@ int main(int, char**) {
                 controller.SetSearchQuery(q);
             }
         }
+        if (controller.State().requestMinutesKeyboard) {
+            controller.State().requestMinutesKeyboard = false;
+            if (controller.State().view == aura3ds::AppView::GameDrawer && !controller.State().HasBlockingModal()) {
+                auto* game = controller.SelectedTitleMutable();
+                const auto& st = controller.State();
+                if (!game || !game->playCount || st.libraryIsDemo || st.libraryScanFailed ||
+                    st.profilesManifestCorrupt || !st.playtimeOverlayLoaded) {
+                    controller.ShowToast("No recorded launch for this player");
+                } else {
+                    std::string input;
+                    std::string hint = "Add missing minutes (1-1440). Current: " + std::to_string(game->playMinutes);
+                    if (aura3ds::PromptNativeKeyboard(hint.c_str(), "", 4, input)) {
+                        uint32_t extra = 0;
+                        for (char c : input) {
+                            if (c < '0' || c > '9') { extra = 0; break; }
+                            extra = extra * 10 + c - '0';
+                        }
+                        if (!extra || extra > aura3ds::duration::maxMinutes) controller.ShowToast("Enter 1 to 1440 minutes");
+                        else if (aura3ds::AddMissingMinutes("sdmc:", controller.ActiveProfile().uid8, *game, extra))
+                            controller.ShowToast("Added " + std::to_string(extra) + " min to this player");
+                        else controller.ShowToast("Could not save time. Reload activity.");
+                    }
+                }
+            }
+        }
         if (controller.State().requestNewShelfKeyboard) {
             controller.State().requestNewShelfKeyboard = false;
             std::string shelfName;
@@ -1561,6 +1643,7 @@ int main(int, char**) {
                         std::string err;
                         if (aura3ds::PrepareLaunchTitle(target, controller.ActiveProfile(), err)) {
                             controller.RecordPreparedLaunch(target);
+                            if (isCtrSdTitle) activityTitle = target.titleId;
                             controller.State().shouldExit = true;
                         } else {
                             aura::ClearAuraCtrLaunchSession("sdmc:");
@@ -1575,6 +1658,8 @@ int main(int, char**) {
         renderer.RenderFrame(controller, controller.State().qrCameraActive ? qrScanner.FrameRgb565() : nullptr);
     }
 
+    aptUnhook(&linkHook);
+    closeLink();
     installWorker.JoinAndCleanup();
     qrScanner.Stop();
     pushServer.Stop();
@@ -1594,7 +1679,15 @@ int main(int, char**) {
             controller.State().library);
     }
     if (allowProfileWrites && controller.State().playtimeOverlayLoaded) {
-        aura3ds::SaveProfilePlaytime("sdmc:", controller.ActiveProfile().uid8, controller.State().library);
+        const auto& uid = controller.ActiveProfile().uid8;
+        if (aura3ds::SaveProfilePlaytime("sdmc:", uid, controller.State().library) && activityTitle) {
+            for (const auto& game : controller.State().library) {
+                if (game.titleId == activityTitle && game.mediaType == 1) {
+                    aura3ds::duration::arm("sdmc:", uid, game);
+                    break;
+                }
+            }
+        }
     }
     if (allowProfileWrites && controller.State().backlogOverlayLoaded) {
         aura3ds::SaveBacklogRibbons(controller.State().library);

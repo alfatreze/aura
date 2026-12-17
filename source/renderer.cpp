@@ -25,6 +25,11 @@ namespace {
     return ".sav" + std::to_string(static_cast<unsigned>(slot)) + " (" + std::to_string(static_cast<unsigned>(slot)) + ")";
 }
 
+bool CanAddMinutes(const AuraAppState& st, const TitleEntry* game) {
+    return game && game->playCount && st.playtimeOverlayLoaded && !st.libraryIsDemo &&
+           !st.libraryScanFailed && !st.profilesManifestCorrupt;
+}
+
 bool HasGameDrawerCtrBadge(const AuraAppState& st) {
     const TitleEntry* sel = (st.selectedFilteredIdx < st.filteredIndices.size() &&
                              st.filteredIndices[st.selectedFilteredIdx] < st.library.size())
@@ -933,18 +938,20 @@ void DrawTopScreenForEye(
             DrawRoundedOutline(34, 52, 332, 138, 16, 1.2f, cardBorder);
             const char* modeTitle = (st.installerTab == InstallerTab::SdCia)
                 ? "Aura Installer (.cia)"
-                : (st.installerTab == InstallerTab::QrUrl ? "Pinned HTTPS QR Installer" : "Aura Lens Wi-Fi Push v2");
+                : (st.installerTab == InstallerTab::QrUrl ? "Pinned HTTPS QR Installer" : "Aura Lens · Receive");
             DrawTextC2DFit(buf, font, 200, 72, 304.0f, 0.56f, ToC2D(txt), C2D_AlignCenter, modeTitle);
             std::string line2;
             if (st.installerTab == InstallerTab::MacPush) {
                 if (st.pendingPushConfirm.has_value()) {
                     line2 = "Incoming: " + st.pendingPushConfirm->filename + " (" +
                             AuraController::FormatBytesHuman(st.pendingPushConfirm->payloadSize) + ")";
+                } else if (!st.secureKey.empty()) {
+                    line2 = "Secure Air Sync · Encrypted · Up to 15 min";
                 } else if (st.receiveSheetOpen) {
                     line2 = "Listening " + st.localIp + ":" + std::to_string(st.macPushPort) +
                             " · Code " + st.pairingCode;
                 } else {
-                    line2 = "Receiver OFF (tap Open Receive Sheet below)";
+                    line2 = "Select a transfer below";
                 }
             } else if (st.installerTab == InstallerTab::QrUrl && st.pendingQrConfirm.has_value()) {
                 line2 = "HTTPS: " + st.pendingQrConfirm->displayHost + " / " + st.pendingQrConfirm->filename;
@@ -1437,6 +1444,11 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
                     DrawTextInBox(buf, font, 24, ry, 202, lay.rowH, 0.42f, ToC2D(txt), C2D_AlignLeft, rows[r], 10.0f);
                     DrawRoundedRect(232, ry, 64, lay.rowH, 10, ToC2D(accInk, 52));
                     DrawTextInBox(buf, font, 232, ry, 64, lay.rowH, 0.42f, ToC2D(accInk), C2D_AlignCenter, "+New", 4.0f);
+                } else if (r == 3 && CanAddMinutes(st, sel)) {
+                    DrawRoundedRect(24, ry, 148, lay.rowH, 10, pillBg);
+                    DrawTextInBox(buf, font, 24, ry, 148, lay.rowH, 0.39f, ToC2D(txt), C2D_AlignLeft, rows[r], 8.0f);
+                    DrawRoundedRect(178, ry, 118, lay.rowH, 10, ToC2D(accInk, 52));
+                    DrawTextInBox(buf, font, 178, ry, 118, lay.rowH, 0.39f, ToC2D(accInk), C2D_AlignCenter, "Add time (START)", 4.0f);
                 } else {
                     DrawRoundedRect(24, ry, 272, lay.rowH, 10, pillBg);
                     DrawTextInBox(buf, font, 24, ry, 272, lay.rowH, 0.42f, (r == 4 ? ToC2D(accInk) : ToC2D(txt)), C2D_AlignLeft, rows[r], 10.0f);
@@ -1521,7 +1533,7 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             }
         }
     } else if (st.view == AppView::AuraInstaller) {
-        const char* tabs[3] = {"SD .cia", "QR & URL", "Mac Push"};
+        const char* tabs[3] = {"SD .cia", "QR & URL", "Receive"};
         for (int i = 0; i < 3; ++i) {
             bool on = static_cast<int>(st.installerTab) == i;
             float tx = 10.0f + i * 80.0f;
@@ -1580,13 +1592,25 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             DrawTextInBox(buf, font, 46, 134, 228, 34, 0.46f, ToC2D(onAcc), C2D_AlignCenter,
                 st.qrCameraActive ? "Stop QR Camera" : "Start QR Camera", 6.0f);
         } else {
-            if (!st.receiveSheetOpen) {
-                DrawRoundedRect(14, 44, 292, 156, 14, cardBg);
-                DrawRoundedOutline(14, 44, 292, 156, 14, 1.0f, cardBorder);
-                DrawTextC2D(buf, font, 160, 64, 0.50f, ToC2D(txt), C2D_AlignCenter, "Push v2 Receiver (Off)");
-                DrawTextC2DFit(buf, font, 160, 96, 264.0f, 0.42f, ToC2D(sub), C2D_AlignCenter, "Socket stays closed until Receive opens");
-                DrawRoundedRect(44, 136, 232, 34, 17, ToC2D(accInk));
-                DrawTextInBox(buf, font, 44, 136, 232, 34, 0.46f, ToC2D(onAcc), C2D_AlignCenter, "Open Receive Sheet", 6.0f);
+            if (!st.secureKey.empty()) {
+                DrawRoundedRect(14, 42, 292, 176, 14, cardBg);
+                DrawTextC2D(buf, font, 160, 49, 0.48f, ToC2D(txt), C2D_AlignCenter, "Secure Air Sync");
+                auto address = st.localIp + ":5002";
+                DrawTextC2DFit(buf, font, 160, 72, 270, 0.45f, ToC2D(sub), C2D_AlignCenter, address.c_str());
+                DrawTextC2DFit(buf, font, 160, 97, 275, 0.42f, ToC2D(txt), C2D_AlignCenter, st.secureKey.c_str());
+                DrawTextC2DFit(buf, font, 160, 122, 275, 0.39f, ToC2D(sub), C2D_AlignCenter, "Enter this private key only in Aura Lens.");
+                DrawTextC2DFit(buf, font, 160, 142, 275, 0.39f, ToC2D(sub), C2D_AlignCenter, "Keep open until all transfers finish.");
+                DrawRoundedRect(40, 170, 240, 36, 16, pillBg);
+                DrawTextInBox(buf,font,40,170,240,36,0.44f,ToC2D(txt),C2D_AlignCenter,"B   Close Secure Air Sync",5.0f);
+            } else if (!st.receiveSheetOpen) {
+                DrawRoundedRect(14, 42, 292, 176, 14, cardBg);
+                DrawRoundedRect(35, 54, 250, 35, 16, ToC2D(accInk));
+                DrawTextInBox(buf,font,35,54,250,35,0.46f,ToC2D(onAcc),C2D_AlignCenter,"Open Secure Air Sync",6.0f);
+                DrawTextC2DFit(buf,font,160,95,274,0.39f,ToC2D(sub),C2D_AlignCenter,"Back up saves. Allow profile, DS save and");
+                DrawTextC2DFit(buf,font,160,113,274,0.39f,ToC2D(sub),C2D_AlignCenter,"homebrew changes using a private key.");
+                DrawRoundedRect(35, 144, 250, 35, 16, pillBg);
+                DrawTextInBox(buf,font,35,144,250,35,0.46f,ToC2D(txt),C2D_AlignCenter,"Receive games and artwork",6.0f);
+                DrawTextC2DFit(buf,font,160,186,274,0.39f,ToC2D(sub),C2D_AlignCenter,"Confirm each file with a six-digit code.");
             } else {
                 DrawRoundedRect(14, 42, 292, 176, 14, cardBg);
                 DrawRoundedOutline(14, 42, 292, 176, 14, 1.0f, cardBorder);
@@ -1710,7 +1734,7 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             DrawTextC2D(buf, font, 298, ry + 12, 0.40f, ToC2D(accInk), C2D_AlignRight, ">");
         }
         DrawRoundedRect(12, 206, 296, 26, 13, pillBg);
-        DrawTextInBox(buf, font, 12, 206, 296, 26, 0.42f, ToC2D(sub), C2D_AlignCenter, "Return to Home (B)", 6.0f);
+        DrawTextInBox(buf, font, 12, 206, 296, 26, 0.42f, ToC2D(sub), C2D_AlignCenter, "3DS foreground time + logged minutes", 6.0f);
     } else if (st.view == AppView::GameNotes) {
         for (int p = 0; p < 8; ++p) {
             bool on = (st.activeNotePage == p);
@@ -2671,7 +2695,11 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
                                 if (tx >= 228) controller.State().requestNewShelfKeyboard = true;
                                 else controller.ToggleSelectedInActiveShelf();
                                 break;
-                            case 3: controller.TogglePatchOrWide(); break;
+                            case 3:
+                                if (tx >= 175 && CanAddMinutes(st, controller.SelectedTitle()))
+                                    controller.State().requestMinutesKeyboard = true;
+                                else controller.TogglePatchOrWide();
+                                break;
                             case 4: controller.ToggleDrawerDetails(); break;
                         }
                         return;
@@ -2847,7 +2875,11 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
             }
         } else {
             if (!st.receiveSheetOpen) {
-                if (ty >= 132 && ty <= 176 && tx >= 40 && tx <= 280) {
+                if (ty >= 50 && ty <= 91 && tx >= 35 && tx <= 285) {
+                    controller.State().requestSecureAir = true;
+                    return;
+                }
+                if (ty >= 140 && ty <= 181 && tx >= 35 && tx <= 285) {
                     controller.State().receiveSheetOpen = true;
                     return;
                 }

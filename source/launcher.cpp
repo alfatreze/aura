@@ -134,8 +134,7 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
             outError = "Install Aura DS Bridge · Lens > Software > DS games";
             return false;
         }
-        for (auto path : {"sdmc:/_nds/nds-bootstrap-release.nds", "sdmc:/_aura/picoLoader7.bin",
-                          "sdmc:/_aura/picoLoader9.bin", "sdmc:/_aura/ds/ROMList.h"}) {
+        for (auto path : {"sdmc:/_nds/nds-bootstrap-release.nds", "sdmc:/_aura/ds/ROMList.h"}) {
             if (!aura_fs_file_exists(path)) {
                 AuraLog(LogLevel::Warn, "DS1.runtime_missing");
                 outError = "Set up DS games in Aura Lens > Software";

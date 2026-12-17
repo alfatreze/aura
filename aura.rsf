@@ -54,6 +54,8 @@ AccessControlInfo:
     - ir:rst
     - ndm:u
     - ptm:u
+    # libctru ptmPlaysInit uses ptm:plays, truncated to eight bytes by srvGetServiceHandleDirect.
+    - ptm:play
     - soc:U
     - ssl:C
 

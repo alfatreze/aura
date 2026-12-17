@@ -1,5 +1,7 @@
 # Aura Push Protocol v2 — Wire Specification & Threat Model
 
+See [Secure Air Sync v1](SECURE_AIR_SYNC.md) for the encrypted receiver on port 5002. The six-digit Push v2 code applies only to the transfer flow described here.
+
 > **Status:** Shipped in `aura` (`v0.1` + `v0.2` hardening) and `aura-lens` (`aura-lens-ops` + CLI + Desktop UI). Replaces and permanently retires Push v1.
 
 ---

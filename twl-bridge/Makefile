@@ -32,6 +32,7 @@ clean:
 	$(V)$(RM) $(ROM) build
 
 arm9:
+	$(V)cd chainloader && shasum -a 256 -c SHA256SUMS
 	$(V)+$(MAKE) -f Makefile.arm9 --no-print-directory
 
 arm7:
@@ -42,3 +43,4 @@ $(ROM): arm9 arm7
 	$(V)$(BLOCKSDS)/tools/ndstool/ndstool -c $@ \
 		-7 build/arm7.elf -9 build/arm9.elf -g HAUL 01 AURADS -uc 3 -u 00030004 \
 		-b $(GAME_ICON) "$(GAME_TITLE);$(GAME_SUBTITLE);$(GAME_AUTHOR)"
+	$(V)python3 chainloader/verify.py "$@"

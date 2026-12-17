@@ -122,6 +122,8 @@ struct AuraAppState {
 
     // Hardened Push v2 & QR Pinning confirmation sheets
     bool receiveSheetOpen = false;
+    bool requestSecureAir = false;
+    std::string secureKey;
     std::string pairingCode = "000000";
     bool receiverDeleteCiaAfterInstall = false;
     std::optional<PendingIncomingPush> pendingPushConfirm;
@@ -156,6 +158,7 @@ struct AuraAppState {
     bool requestCustomBackupLabel = false;
     bool requestSearchKeyboard = false;
     bool requestNewShelfKeyboard = false;
+    bool requestMinutesKeyboard = false;
     bool requestOpenMemories = false;
     int requestStepMemory = 0;
     bool requestMuteToggle = false;

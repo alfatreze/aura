@@ -22,9 +22,13 @@ Lens → Profiles → Sync profiles pairs players. Select which main saves to co
 
 ## Handoff and recovery
 
-Aura verifies the mounted ROM and installed HAUL title and prepares a single-use request at /_aura/ds/pending.ini. The DSiWare bridge claims it, stages the global nds-bootstrap settings with a journal and starts the external release binary via Pico Loader in DSi SD mode. Aura restores the prior settings on its next start. Local bridge failures attempt immediate recovery. External edits are preserved.
+Aura verifies the mounted ROM and installed HAUL title and prepares a single-use request at /_aura/ds/pending.ini. The DSiWare bridge claims it, stages the global nds-bootstrap settings with a journal and starts the external release binary using the embedded ARM7 and ARM9 stages in DSi SD mode. Aura restores the prior settings on its next start. Local bridge failures attempt immediate recovery. External edits are preserved.
 
-The release loader lives in /_nds/nds-bootstrap-release.nds. Lens stages unmodified picoLoader7.bin and picoLoader9.bin in /_aura. The bridge checks both original loader paths in the ARM7 image and redirects them in RAM to the same-length /_aura/ prefix. Unknown layouts abort with recovery. The console SD must keep /_pico/ free for the dual-card distinction. Reinstall the updated bridge and stage the runtime with the corresponding Lens build before testing. Lens downloads the unmodified melonDS save-size table from DS-Homebrew/TWiLightMenu revision f40a056d1af930adbda52850f41ef9fd3f16a059 as a data file and checks its SHA-256. No menu code is linked into Aura. Unknown sizes require an existing save. Existing saves are never expanded automatically.
+The bridge boots only `sd:/_nds/nds-bootstrap-release.nds`. Its console SD loader is built into the bridge. Lens does not install any separate Pico Loader files for this route and leaves legacy copies untouched. The read-only Slot-1 diagnostic still recognizes the original flashcart markers. After upgrading from a previous build, install the new bridge CIA even if the old title ID is already present. The same title ID identifies both versions.
+
+Lens verifies the v2.17.0 release download and its extracted executable. It preserves any existing compatible shared release. For an existing file, the bridge and Lens check the homebrew identifier and section bounds. This compatibility check cannot establish authorship or prove a successful boot. Keep a backup of any existing shared bootstrap before replacing it yourself.
+
+Lens downloads the unmodified melonDS save-size table from DS-Homebrew/TWiLightMenu revision f40a056d1af930adbda52850f41ef9fd3f16a059 as a data file and checks its SHA-256. No menu code is linked into Aura. Unknown sizes require an existing save. Existing saves are never expanded automatically.
 
 ## Launch records and statistics
 

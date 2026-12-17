@@ -4,27 +4,25 @@
 #include <cstdint>
 
 namespace aura_bridge {
-// Relocate only the complete, NUL-terminated filenames used by the loader
-// to reopen its own images. The upstream files remain unchanged on disk.
-// Both prefixes have equal length, so all loader offsets stay valid.
-inline bool RouteLoaderFiles(unsigned char* image, size_t size) {
-    constexpr char path7[] = "/_pico/picoLoader7.bin";
-    constexpr char path9[] = "/_pico/picoLoader9.bin";
-    static_assert(sizeof(path7) == sizeof(path9));
-    if (!image || size < sizeof(path7)) return false;
-    unsigned found = 0;
-    for (size_t i = 0; i <= size - sizeof(path7); ++i) {
-        if (image[i] != '/') continue;
-        if (!std::memcmp(image+i, path7, sizeof(path7))) found |= 1;
-        else if (!std::memcmp(image+i, path9, sizeof(path9))) found |= 2;
-    }
-    if (found != 3) return false;
-    for (size_t i = 0; i <= size - sizeof(path7); ++i) {
-        if (image[i] == '/' && (!std::memcmp(image+i, path7, sizeof(path7)) ||
-                                !std::memcmp(image+i, path9, sizeof(path9))))
-            std::memcpy(image+i, "/_aura/", 7);
-    }
-    return true;
+// The console stages load the four uncompressed TWL homebrew sections and place
+// argv[0] directly above ARM9/ARM9i. Validate before touching the shared INI.
+inline bool CompatibleBootstrap(const uint8_t* h, size_t n, uint64_t fileSize) {
+    if (!h || n < 512 || fileSize < 512 || fileSize > (16u << 20) ||
+        std::memcmp(h, "NDSBOOTSTRAPKBSE", 16) || !(h[0x12] & 2)) return false;
+    auto word = [h](size_t i) -> uint32_t {
+        return h[i] | uint32_t(h[i+1]) << 8 | uint32_t(h[i+2]) << 16 | uint32_t(h[i+3]) << 24;
+    };
+    if (word(0x70) || word(0x74)) return false;
+    auto valid = [&](size_t i, bool arm9, bool hasEntry) {
+        const uint64_t from = word(i), len = word(i+12), dst = word(i+8), entry = word(i+4);
+        const uint64_t end = dst + len;
+        const bool ram = dst >= 0x02000000 && end <= 0x02ff0000 - (arm9 ? 64 : 0);
+        const bool wram = !arm9 && dst >= 0x037f8000 && end <= 0x03810000;
+        return len && from >= 512 && from + len <= fileSize && (ram || wram) &&
+               (!hasEntry || (entry >= dst && entry < end));
+    };
+    return valid(0x20, true, true) && valid(0x30, false, true) &&
+           valid(0x1c0, true, false) && valid(0x1d0, false, false);
 }
 
 inline bool FreshRequest(uint64_t requested, uint64_t now) {

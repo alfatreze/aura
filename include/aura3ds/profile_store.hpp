@@ -46,4 +46,6 @@ bool SaveProfilePlaytime(
     const std::string& uid8,
     const std::vector<TitleEntry>& titles);
 
+bool AddMissingMinutes(const std::string& root, const std::string& uid, TitleEntry& title, uint32_t minutes);
+
 }  // namespace aura3ds

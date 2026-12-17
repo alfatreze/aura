@@ -19,6 +19,7 @@
 #include "aura3ds/memories.hpp"
 #include "aura3ds/net_receiver.hpp"
 #include "aura3ds/profile_store.hpp"
+#include "aura3ds/play_duration.hpp"
 #include "aura3ds/push_protocol.hpp"
 #include "aura3ds/qr_scanner.hpp"
 #include "aura3ds/renderer.hpp"
@@ -3441,6 +3442,45 @@ void TestDualRead() {
     ++gPassed;
 }
 
+void TestPlayDuration() {
+    using namespace aura3ds::duration;
+    const Anchor a{{12,Launch,300},42,97,304,3,7,"player01"};
+    std::vector<Event> log{a.source,{12,Exit,304},{42,Launch,305},{42,Leave,312},
+        {0,AppletLaunch,312},{0,AppletExit,325},{42,Jump,325},{0,LidClose,328},
+        {0,LidOpen,335},{42,Exit,339},{55,Launch,450}};
+    CHECK(measuredMinutes(a,log)==14);
+    for (auto e : {Event{0,OldTime,320},Event{0,NewTime,321},Event{0,Shutdown,325},
+                   Event{7,Launch,320},Event{0,LidClose,310}}) {
+        auto wrong = log;
+        wrong[4] = e;
+        CHECK(measuredMinutes(a,wrong)==0);
+    }
+    auto wrong = log;
+    wrong[2].title = 59;
+    CHECK(measuredMinutes(a,wrong)==0);
+    wrong[2] = {42,Launch,310};
+    CHECK(measuredMinutes(a,wrong)==0);
+    wrong = log;
+    wrong[0].minute = 301;
+    CHECK(measuredMinutes(a,wrong)==0);
+    wrong = log;
+    wrong.resize(9);
+    CHECK(measuredMinutes(a,wrong)==0);
+    aura::ProfilePlaytimeDoc doc;
+    doc.entries.push_back({aura::FormatTitleIdHex(42),3,7});
+    CHECK(!aura3ds::duration::apply(doc,a,log));
+    doc.uid8 = "player01";
+    CHECK(aura3ds::duration::apply(doc,a,log));
+    CHECK(doc.entries[0].playMinutes==21 && doc.entries[0].playCount==3);
+    const auto json = aura::SerializeProfilePlaytimeJson(doc);
+    CHECK(aura::ParseProfilePlaytimeJson(json,doc));
+    CHECK(!aura3ds::duration::apply(doc,a,log));
+    CHECK(doc.entries[0].playMinutes==21 && doc.entries[0].playCount==3);
+    doc.entries[0].playMinutes = 7;
+    CHECK(!aura3ds::duration::apply(doc,a,log));
+    ++gPassed;
+}
+
 void TestAuditRegressions() {
     using namespace aura3ds;
     namespace fs = std::filesystem;
@@ -3468,6 +3508,11 @@ void TestAuditRegressions() {
         t.playCount = 0;
         CHECK(LoadProfileFavorites(root, uid, owner, titles) && t.favorite);
         CHECK(LoadProfilePlaytime(root, uid, titles) && t.playCount == 1);
+        auto stale = t;
+        CHECK(!AddMissingMinutes(root, uid,t,0) && !AddMissingMinutes(root,uid,t,1441));
+        CHECK(AddMissingMinutes(root,uid,t,14));
+        CHECK(!AddMissingMinutes(root,uid,stale,14));
+        CHECK(LoadProfilePlaytime(root,uid,titles) && t.playMinutes==14 && t.playCount==1);
         std::ofstream(JoinProfileSdPath(root, aura::ProfilePaths::PlaytimePath(uid))) << "bad";
         CHECK(!LoadProfilePlaytime(root, uid, titles));
         CHECK(!SaveProfilePlaytime(root, uid, titles));
@@ -3523,11 +3568,22 @@ void TestAuditRegressions() {
     CHECK(aura::RestoreNdsBootstrapIniTx(live,backup,journal) == aura::BootstrapRestoreStatus::RestoredOriginal);
     CHECK(fs::file_size(live) == 0);
 
-    unsigned char image[] = "sd:/_pico/picoLoader7.bin\0/_pico/picoLoader9.bin\0/_pico/other.bin";
-    CHECK(!aura_bridge::RouteLoaderFiles(image, 30) && std::strstr(reinterpret_cast<char*>(image), "/_pico/"));
-    CHECK(aura_bridge::RouteLoaderFiles(image, sizeof(image)));
-    const char expected[] = "sd:/_aura/picoLoader7.bin\0/_aura/picoLoader9.bin\0/_pico/other.bin";
-    CHECK(std::memcmp(image,expected,sizeof(expected))==0);
+    uint8_t bootstrap[512]{};
+    std::memcpy(bootstrap, "NDSBOOTSTRAPKBSE", 16);
+    bootstrap[0x12] = 3;
+    for (int i : {0x20, 0x30, 0x1c0, 0x1d0}) {
+        bootstrap[i+1] = 2;
+        bootstrap[i+7] = bootstrap[i+11] = 2;
+        bootstrap[i+12] = 16;
+    }
+    CHECK(aura_bridge::CompatibleBootstrap(bootstrap, sizeof(bootstrap), 528));
+    CHECK(!aura_bridge::CompatibleBootstrap(bootstrap, 511, 528));
+    CHECK(!aura_bridge::CompatibleBootstrap(bootstrap, sizeof(bootstrap), 527));
+    bootstrap[0x1df] = 255;
+    CHECK(!aura_bridge::CompatibleBootstrap(bootstrap, sizeof(bootstrap), 528));
+    bootstrap[0x1df] = 0;
+    bootstrap[0] = 0;
+    CHECK(!aura_bridge::CompatibleBootstrap(bootstrap, sizeof(bootstrap), 528));
     CHECK(aura_bridge::FreshRequest(100,190));
     CHECK(!aura_bridge::FreshRequest(100,191) && !aura_bridge::FreshRequest(100,99));
     const auto unicode = Utf8ToUtf16Z("保存é.bin");
@@ -3614,6 +3670,7 @@ void TestDirectDsLaunch() {
 int main() {
     TestDualRead();
     TestDirectDsLaunch();
+    TestPlayDuration();
     TestAuditRegressions();
     TestOver300TitlesBypassAndFilters();
     TestLayoutsDrawerTogglesAndNdsBootstrap();

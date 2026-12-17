@@ -24,8 +24,7 @@ COMPDB		?= 0
 
 SOURCEDIRS	?= arm9/source
 AURA_CORE_DIR ?= ../../aura-core
-LUMEN_DIR ?= ../../lumen
-INCLUDEDIRS	?= arm9/source $(LUMEN_DIR)/common $(AURA_CORE_DIR)/include
+INCLUDEDIRS	?= arm9/source $(AURA_CORE_DIR)/include
 GFXDIRS		?=
 BINDIRS		?=
 AUDIODIRS	?=
@@ -279,3 +278,6 @@ $(SOURCES_S) $(SOURCES_C) $(SOURCES_CPP): $(HEADERS_ASSETS)
 # --------------------------------------
 
 -include $(DEPS)
+
+# .incbin dependencies are not emitted by GCC.
+$(BUILDDIR)/arm9/source/stages.s.o: chainloader/images/aura_sd7.bin chainloader/images/aura_sd9.bin

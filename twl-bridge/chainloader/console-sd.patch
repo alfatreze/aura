@@ -1,0 +1,741 @@
+diff --git a/arm7/source/loader/NdsLoader.cpp b/arm7/source/loader/NdsLoader.cpp
+index 82ab566..8325305 100644
+--- a/arm7/source/loader/NdsLoader.cpp
++++ b/arm7/source/loader/NdsLoader.cpp
+@@ -1,3 +1,4 @@
++// Altered for Aura TWL Bridge: console SD homebrew only. See included zlib license.
+ #include "common.h"
+ #include <string.h>
+ #include <libtwl/rtos/rtosIrq.h>
+@@ -47,207 +48,21 @@ void NdsLoader::Load(BootMode bootMode)
+
+     u32 cardId = *(vu32*)&TWL_SHARED_MEMORY->ntrSharedMem.bootCheckInfo[0];
+     u32 agbMem = *(vu32*)&TWL_SHARED_MEMORY->ntrSharedMem.isDebuggerData[0x1C];
+-    u32 resetParam = bootMode == BootMode::SdkResetSystem
+-        ? TWL_SHARED_MEMORY->ntrSharedMem.resetParam
+-        : 0;
+-    u32 bootType = TWL_SHARED_MEMORY->ntrSharedMem.multibootInfo.bootType;
+-    u32 romOffset = bootMode == BootMode::SdkResetSystem
+-        ? TWL_SHARED_MEMORY->ntrSharedMem.romOffset
+-        : 0;
+-    if (romOffset < 0x8000)
+-    {
+-        romOffset = 0;
+-    }
+-
+-    if (bootMode != BootMode::Multiboot)
+-    {
+-        u8* gap0Buffer = nullptr;
+-        u8* gap200Buffer = nullptr;
+-        u8* pokemonBuffer = nullptr;
+-        u8* multibootBuffer = nullptr;
+-        if (bootMode == BootMode::SdkResetSystem)
+-        {
+-            gap0Buffer = new u8[sizeof(TWL_SHARED_MEMORY->ntrSharedMem.gap0)];
+-            memcpy(gap0Buffer, TWL_SHARED_MEMORY->ntrSharedMem.gap0, sizeof(TWL_SHARED_MEMORY->ntrSharedMem.gap0));
+-            gap200Buffer = new u8[sizeof(TWL_SHARED_MEMORY->ntrSharedMem.gap200)];
+-            memcpy(gap200Buffer, TWL_SHARED_MEMORY->ntrSharedMem.gap200, sizeof(TWL_SHARED_MEMORY->ntrSharedMem.gap200));
+-            multibootBuffer = new u8[sizeof(TWL_SHARED_MEMORY->ntrSharedMem.multibootInfo)];
+-            memcpy(multibootBuffer, &TWL_SHARED_MEMORY->ntrSharedMem.multibootInfo,
+-                sizeof(TWL_SHARED_MEMORY->ntrSharedMem.multibootInfo));
+-            if (*(vu32*)0x02FFF00C == GAMECODE("ADAJ"))
+-            {
+-                pokemonBuffer = new u8[0x160];
+-                memcpy(pokemonBuffer, (void*)0x02FFF000, 0x160);
+-            }
+-        }
+-
+-        ClearMainMemory();
+-
+-        if (Environment::IsIsNitroEmulator())
+-        {
+-            memset(&TWL_SHARED_MEMORY->ntrSharedMem, 0, sizeof(shared_memory_ntr_t));
+-            memset((void*)0x02FFF000, 0, 0x160);
+-            *(vu32*)&TWL_SHARED_MEMORY->ntrSharedMem.isDebuggerData[0x1C] = agbMem;
+-        }
+-
+-        if (bootMode == BootMode::SdkResetSystem)
+-        {
+-            memcpy(TWL_SHARED_MEMORY->ntrSharedMem.gap0, gap0Buffer, sizeof(TWL_SHARED_MEMORY->ntrSharedMem.gap0));
+-            delete[] gap0Buffer;
+-            memcpy(TWL_SHARED_MEMORY->ntrSharedMem.gap200, gap200Buffer, sizeof(TWL_SHARED_MEMORY->ntrSharedMem.gap200));
+-            delete[] gap200Buffer;
+-            memcpy(&TWL_SHARED_MEMORY->ntrSharedMem.multibootInfo, multibootBuffer,
+-                sizeof(TWL_SHARED_MEMORY->ntrSharedMem.multibootInfo));
+-            delete[] multibootBuffer;
+-            if (pokemonBuffer)
+-            {
+-                memcpy((void*)0x02FFF000, pokemonBuffer, 0x160);
+-                delete[] pokemonBuffer;
+-            }
+-        }
+-    }
+-
+-    if (!PicoLoaderArranger().SetupPicoLoaderInfo((loader_info_t*)TWL_SHARED_MEMORY->ntrSharedMem.cardRomHeader))
+-    {
+-        ErrorDisplay().PrintError("Failed to setup Pico Loader info.");
++    if (bootMode != BootMode::Normal || !Environment::IsDsiMode())
+         return;
+-    }
+
+-    sendToArm9(IPC_COMMAND_ARM9_INITIALIZE_LOADER_INFO);
+-    receiveFromArm9();
+-
+-    switch (bootMode)
++    ClearMainMemory();
++    if (f_open(&_romFile, _romPath, FA_OPEN_EXISTING | FA_READ) != FR_OK ||
++        !TryLoadRomHeader(0) || memcmp(&_romHeader, "NDSBOOTSTRAPKBSE", 16) != 0 ||
++        !_romHeader.SupportsDsiMode() || _romHeader.arm9AutoLoadDoneHookAddress ||
++        _romHeader.arm7AutoLoadDoneHookAddress)
+     {
+-        case BootMode::Multiboot:
+-        {
+-            // already in memory
+-            break;
+-        }
+-        case BootMode::SdkResetSystem:
+-        {
+-            _romFile.obj.fs = &gFatFs;
+-            _romFile.obj.id = gFatFs.id;
+-            _romFile.obj.sclust = SHARED_ROM_FILE_INFO->clusterMap[2];
+-            _romFile.obj.attr = 0;
+-            _romFile.obj.objsize = SHARED_ROM_FILE_INFO->fileSize;
+-            _romFile.dir_sect = 0;
+-            _romFile.dir_ptr = gFatFs.win;
+-            _romFile.cltbl = (DWORD*)SHARED_ROM_FILE_INFO->clusterMap;
+-            _romFile.flag = FA_OPEN_EXISTING | FA_READ;
+-            _romFile.err = 0;
+-            _romFile.sect = 0;
+-            _romFile.fptr = 0;
+-            break;
+-        }
+-        default:
+-        {
+-            if (f_open(&_romFile, _romPath, FA_OPEN_EXISTING | FA_READ) != FR_OK)
+-            {
+-                LOG_FATAL("Failed to open rom file\n");
+-                ErrorDisplay().PrintError("Failed to open the rom file.\n%s", _romPath);
+-                return;
+-            }
+-
+-            CreateRomClusterTable();
+-            break;
+-        }
+-    }
+-
+-    if (bootMode == BootMode::Multiboot)
+-    {
+-        memcpy(&_romHeader, TWL_SHARED_MEMORY->ntrSharedMem.romHeader, sizeof(TWL_SHARED_MEMORY->ntrSharedMem.romHeader));
+-        _romFile.dir_sect = 0;
+-        _romFile.dir_ptr = gFatFs.win;
+-    }
+-    else
+-    {
+-        if (!TryLoadRomHeader(romOffset))
+-        {
+-            ErrorDisplay().PrintError("Failed to load rom header.");
+-            return;
+-        }
+-    }
+-
+-    bool isHomebrew = (_romHeader.makerCode[0] == 0 && _romHeader.makerCode[1] == 0)
+-        || (_romHeader.arm9AutoLoadDoneHookAddress == 0 && _romHeader.arm7AutoLoadDoneHookAddress == 0)
+-        || _romHeader.arm7LoadAddress >= 0x03000000;
+-
+-    _runInDSiMode = _runInDSiMode && Environment::IsDsiMode() && _romHeader.SupportsDsiMode();
+-    bool isCloneBootRom = false;
+-    if (isHomebrew)
+-    {
+-        LOG_DEBUG("Homebrew\n");
+-    }
+-    else
+-    {
+-        LOG_DEBUG("Sdk rom\n");
+-
+-        if (_runInDSiMode && !IsValidDSiRom())
+-        {
+-            LOG_WARNING("Broken DSi ROM detected\n");
+-            _runInDSiMode = false;
+-            ErrorDisplay().PrintWarning(
+-                "WARNING: DSi ROM detected with missing DSi parts.\nROM will run in DS mode.\n\nPress (A) to continue...");
+-        }
+-
+-        isCloneBootRom = bootMode != BootMode::Multiboot && IsCloneBootRom(romOffset);
+-    }
+-
+-    sendToArm9(IPC_COMMAND_ARM9_SET_ROM_FILE_INFO);
+-    sendToArm9(isHomebrew ? 0 : _romFile.dir_sect);
+-    sendToArm9(isHomebrew ? 0 : (u32)(_romFile.dir_ptr - _romFile.obj.fs->win));
+-    sendToArm9((isCloneBootRom ? 1 : 0) | (_runInDSiMode ? 2 : 0));
+-
+-    if (!isHomebrew)
+-    {
+-        memset(&_dsiwareSaveResult, 0, sizeof(_dsiwareSaveResult));
+-        if (bootMode != BootMode::Multiboot)
+-        {
+-            if (_romHeader.IsDsiWare())
+-            {
+-                // There exist DS mode DSiWare applications, which don't have a save file.
+-                if (_romHeader.SupportsDsiMode())
+-                {
+-                    if (bootMode == BootMode::SdkResetSystem)
+-                    {
+-                        // todo: for DSiWare we should store the rom path
+-                        LOG_FATAL("Soft reset from DSiWare not yet supported\n");
+-                        return;
+-                    }
+-
+-                    if (!TrySetupDsiWareSave())
+-                    {
+-                        ErrorDisplay().PrintError("Failed to setup DSiWare save.");
+-                        return;
+-                    }
+-                }
+-            }
+-            else
+-            {
+-                if (bootMode != BootMode::SdkResetSystem)
+-                {
+-                    if (!CardSaveArranger().SetupCardSave(&_romHeader, _savePath))
+-                    {
+-                        ErrorDisplay().PrintError("Failed to setup save file.");
+-                        return;
+-                    }
+-                }
+-
+-                HandleAntiPiracy();
+-            }
+-        }
+-    }
+-
+-    if (bootMode == BootMode::Normal)
+-    {
+-        bootType = _romHeader.IsDsiWare() ? BOOT_TYPE_NAND : BOOT_TYPE_CARD;
+-        HandleIQueRegionFreePatching();
+-    }
+-    else if (bootMode == BootMode::Multiboot)
+-    {
+-        bootType = BOOT_TYPE_MULTIBOOT;
++        ErrorDisplay().PrintError("Aura DS: check nds-bootstrap on your console SD.");
++        return;
+     }
+-
++    _runInDSiMode = true;
++    const u32 resetParam = 0, romOffset = 0;
++    const u32 bootType = _romHeader.IsDsiWare() ? BOOT_TYPE_NAND : BOOT_TYPE_CARD;
+     SetupSharedMemory(cardId, agbMem, resetParam, romOffset, bootType);
+
+     if (Environment::IsDsiMode())
+@@ -276,11 +91,6 @@ void NdsLoader::Load(BootMode bootMode)
+         }
+     }
+
+-    if (!isHomebrew)
+-    {
+-        sendToArm9(IPC_COMMAND_ARM9_APPLY_PATCHES);
+-    }
+-
+     if (bootMode != BootMode::Multiboot)
+     {
+         if (!TryLoadArm7())
+@@ -296,20 +106,6 @@ void NdsLoader::Load(BootMode bootMode)
+         }
+     }
+
+-    if (!isHomebrew)
+-    {
+-        // wait for arm9 patches to be ready
+-        receiveFromArm9();
+-
+-        HandleGameSpecificPatches();
+-
+-        LOG_DEBUG("Arm9 patches done\n");
+-
+-        ApplyArm7Patches();
+-
+-        LOG_DEBUG("Arm7 patches done\n");
+-    }
+-
+     if (_runInDSiMode)
+     {
+         SetupDsiDeviceList();
+@@ -362,13 +158,7 @@ void NdsLoader::Load(BootMode bootMode)
+         }
+     }
+
+-    if (isHomebrew)
+-    {
+-        InsertArgv();
+-        HandleHomebrewPatching();
+-    }
+-
+-    HandleDldiPatching();
++    InsertArgv();
+     StartRom(bootMode);
+ }
+
+@@ -441,45 +231,9 @@ void NdsLoader::InsertArgv()
+         }
+     }
+
+-    // If the rom path starts with / insert the drive prefix
+-    if (_romPath[0] == '/')
+-    {
+-        const char* drivePrefix;
+-        switch (gLoaderHeader.bootDrive)
+-        {
+-            case PLOAD_BOOT_DRIVE_DLDI:
+-            default:
+-            {
+-                drivePrefix = "fat:";
+-                break;
+-            }
+-            case PLOAD_BOOT_DRIVE_DSI_SD:
+-            {
+-                drivePrefix = "sd:";
+-                break;
+-            }
+-            case PLOAD_BOOT_DRIVE_AGB_SEMIHOSTING:
+-            {
+-                drivePrefix = "pc2:";
+-                break;
+-            }
+-        }
+-
+-        strcpy((char*)(argDst + argSize), drivePrefix);
+-        argSize += strlen(drivePrefix);
+-    }
+-
+-    // Copy the rom path
+-    strcpy((char*)(argDst + argSize), _romPath);
+-    argSize += strlen(_romPath) + 1;
+-
+-    // Copy any additional arguments
+-    if (_argumentsLength > 0)
+-    {
+-        memcpy((void*)(argDst + argSize), _arguments, _argumentsLength);
+-        argSize += _argumentsLength;
+-    }
+-
++    // Homebrew ABI: exactly argv[0], including its trailing NUL.
++    argSize = strlen(_romPath) + 1;
++    memcpy((void*)argDst, _romPath, argSize);
+     HOMEBREW_ARGV->magic = HOMEBREW_ARGV_MAGIC;
+     HOMEBREW_ARGV->commandLine = (char*)argDst;
+     HOMEBREW_ARGV->length = argSize;
+@@ -845,13 +599,6 @@ bool NdsLoader::TryLoadArm9()
+         return false;
+     }
+
+-    if (!TryDecryptSecureArea())
+-    {
+-        LOG_WARNING("Failed to decrypt secure area\n");
+-        // Keep going. In case the rom doesn't actually have a(n encrypted) secure area
+-        // it will run anyway. This can happen for homebrew for example.
+-    }
+-
+     LOG_DEBUG("Arm9 loaded\n");
+     return true;
+ }
+@@ -879,7 +626,7 @@ bool NdsLoader::TryLoadArm9i()
+
+     LOG_DEBUG("Arm9i loaded\n");
+
+-    return TryDecryptArm9i();
++    return true;
+ }
+
+ bool NdsLoader::TryDecryptArm9i()
+@@ -965,7 +712,7 @@ bool NdsLoader::TryLoadArm7i()
+
+     LOG_DEBUG("Arm7i loaded\n");
+
+-    return TryDecryptArm7i();
++    return true;
+ }
+
+ void NdsLoader::HandleDldiPatching()
+diff --git a/arm7/source/main.cpp b/arm7/source/main.cpp
+index 96c2122..7b96c4c 100644
+--- a/arm7/source/main.cpp
++++ b/arm7/source/main.cpp
+@@ -1,3 +1,4 @@
++// Altered for Aura TWL Bridge: console SD homebrew only. See included zlib license.
+ #include "common.h"
+ #include <memory>
+ #include <string.h>
+@@ -14,7 +15,7 @@
+ #include "logger/NocashOutputStream.h"
+ #include "logger/NullLogger.h"
+ #include "logger/PlainLogger.h"
+-#include "fat/dldi.h"
++#include "errorDisplay/ErrorDisplay.h"
+ #include "loader/NdsLoader.h"
+ #include "sharedMemory.h"
+ #include "ndsHeader.h"
+@@ -54,18 +55,6 @@ static void initLogger()
+     gLogger = new PlainLogger(LogLevel::All, std::move(outputStream));
+ }
+
+-static bool mountDldi()
+-{
+-    FRESULT res = f_mount(&gFatFs, "fat:", 1);
+-    if (res != FR_OK)
+-    {
+-        LOG_ERROR("dldi mount failed: %d\n", res);
+-        return false;
+-    }
+-    f_chdrive("fat:");
+-    return true;
+-}
+-
+ static bool mountDsiSd()
+ {
+     FRESULT res = f_mount(&gFatFs, "sd:", 1);
+@@ -78,38 +67,8 @@ static bool mountDsiSd()
+     return true;
+ }
+
+-static bool mountAgbSemihosting()
+-{
+-    FRESULT res = f_mount(&gFatFs, "pc2:", 1);
+-    if (res != FR_OK)
+-    {
+-        LOG_ERROR("pc2 sd mount failed: %d\n", res);
+-        return false;
+-    }
+-    f_chdrive("pc2:");
+-    return true;
+-}
+-
+ extern "C" void __libc_init_array();
+
+-static void handleSavePath()
+-{
+-    if (gLoaderHeader.loadParams.savePath[0] == 0)
+-    {
+-        char* savePath = (char*)gLoaderHeader.loadParams.savePath;
+-        strcpy(savePath, gLoaderHeader.loadParams.romPath);
+-        char* extension = strrchr(savePath, '.');
+-        if (!extension)
+-            extension = &savePath[strlen(savePath)];
+-        extension[0] = '.';
+-        extension[1] = 's';
+-        extension[2] = 'a';
+-        extension[3] = 'v';
+-        extension[4] = 0;
+-    }
+-    sLoader.SetSavePath(gLoaderHeader.loadParams.savePath);
+-}
+-
+ static void clearSoundRegisters()
+ {
+     REG_SOUNDCNT = 0;
+@@ -175,64 +134,15 @@ extern "C" void loaderMain()
+     }
+
+     memset(&gFatFs, 0, sizeof(gFatFs));
+-    bool multiboot = (gLoaderHeader.bootDrive & PLOAD_BOOT_DRIVE_MULTIBOOT_FLAG) != 0;
+-    gLoaderHeader.bootDrive &= ~PLOAD_BOOT_DRIVE_MULTIBOOT_FLAG;
+-    switch (gLoaderHeader.bootDrive)
+-    {
+-        case PLOAD_BOOT_DRIVE_DLDI:
+-        {
+-            if (dldi_init())
+-            {
+-                mountDldi();
+-            }
+-            break;
+-        }
+-        case PLOAD_BOOT_DRIVE_DSI_SD:
+-        {
+-            if (Environment::IsDsiMode())
+-            {
+-                mountDsiSd();
+-            }
+-            break;
+-        }
+-        case PLOAD_BOOT_DRIVE_AGB_SEMIHOSTING:
+-        {
+-            if (Environment::SupportsAgbSemihosting())
+-            {
+-                mountAgbSemihosting();
+-            }
+-            break;
+-        }
+-    }
+-
+-    if (gLoaderHeader.v3.cheats != nullptr && gLoaderHeader.v3.cheats->numberOfCheats != 0)
++    gLoaderHeader.bootDrive = PLOAD_BOOT_DRIVE_DSI_SD;
++    if (Environment::IsDsiMode() && mountDsiSd())
+     {
+-        // Copy cheats to vram
+-        auto cheats = (pload_cheats_t*)malloc(gLoaderHeader.v3.cheats->length);
+-        memcpy(cheats, gLoaderHeader.v3.cheats, gLoaderHeader.v3.cheats->length);
+-        sLoader.SetCheats(cheats);
+-    }
+-
+-    if (multiboot)
+-    {
+-        LOG_DEBUG("Multiboot\n");
+-        sLoader.Load(BootMode::Multiboot);
+-    }
+-    else if (((nds_header_ntr_t*)TWL_SHARED_MEMORY->ntrSharedMem.romHeader)->arm7EntryAddress == (u32)gLoaderHeader.entryPoint)
+-    {
+-        LOG_DEBUG("Retail soft reset detected\n");
+-        u32 originalArm7EntryAddress = ((nds_header_ntr_t*)TWL_SHARED_MEMORY->ntrSharedMem.cardRomHeader)->arm7EntryAddress;
+-        ((nds_header_ntr_t*)TWL_SHARED_MEMORY->ntrSharedMem.romHeader)->arm7EntryAddress = originalArm7EntryAddress;
+-        sLoader.Load(BootMode::SdkResetSystem);
++        sLoader.SetRomPath("sd:/_nds/nds-bootstrap-release.nds");
++        sLoader.Load(BootMode::Normal);
+     }
+     else
+     {
+-        sLoader.SetRomPath(gLoaderHeader.loadParams.romPath);
+-        handleSavePath();
+-        sLoader.SetArguments(gLoaderHeader.loadParams.arguments, gLoaderHeader.loadParams.argumentsLength);
+-        sLoader.SetLauncherPath(gLoaderHeader.v2.launcherPath);
+-        sLoader.Load(BootMode::Normal);
++        ErrorDisplay().PrintError("Aura DS: cannot mount console SD.");
+     }
+-
+     while (true);
+ }
+\ No newline at end of file
+diff --git a/arm9/source/main.cpp b/arm9/source/main.cpp
+index b5a882a..a6ef00a 100644
+--- a/arm9/source/main.cpp
++++ b/arm9/source/main.cpp
+@@ -1,3 +1,4 @@
++// Altered for Aura TWL Bridge: console SD homebrew only. See included zlib license.
+ #include "common.h"
+ #include "ApList.h"
+ #include <libtwl/gfx/gfx3d.h>
+@@ -39,16 +40,7 @@ static NocashOutputStream/*PicoAgbAdapterOutputStream*/ sNocashOutput;
+ static PlainLogger sPlainLogger { LogLevel::All, &sNocashOutput };
+ ILogger* gLogger = &sPlainLogger;
+
+-static ApListEntry sApListEntry;
+-
+-static LoaderPlatform* sLoaderPlatform;
+-
+-static u32 sRomDirSector;
+-static u32 sRomDirSectorOffset;
+-static u16 sIsCloneBootRom;
+-static u16 sRunInDSiMode;
+-static loader_info_t sLoaderInfo;
+-static void** sSoftResetCheatsPointer = nullptr;
++static const bool sRunInDSiMode = true;
+
+ u16 gIsDsiMode;
+
+@@ -115,14 +107,6 @@ static void bootArm9()
+     jumpToArm9EntryPoint((void*)romHeader->arm9EntryAddress);
+ }
+
+-static void handleInitializeSdCardCommand()
+-{
+-    REG_EXMEMCNT &= ~0x0880; // map ds and gba slot to arm9
+-    bool result = sLoaderPlatform->InitializeSdCard();
+-    REG_EXMEMCNT |= 0x0880; // map ds and gba slot to arm7
+-    ipc_sendWordDirect(result);
+-}
+-
+ static void handleWramConfigCommand()
+ {
+     REG_WRAMCNT = receiveFromArm7();
+@@ -147,75 +131,6 @@ static void handleClearMainMemCommand()
+     ipc_sendWordDirect(1);
+ }
+
+-static void handleApplyArm9PatchesCommand()
+-{
+-    auto result = Arm9Patcher().ApplyPatches(
+-        sLoaderPlatform,
+-        sApListEntry.GetGameCode() == 0 ? nullptr : &sApListEntry,
+-        sIsCloneBootRom,
+-        sRunInDSiMode,
+-        &sLoaderInfo);
+-    sSoftResetCheatsPointer = result.softResetCheatsPointer;
+-    ipc_sendWordDirect(1);
+-}
+-
+-static void handleApplyArm7PatchesCommand(u32 cheatsLength)
+-{
+-    void* cheats = nullptr;
+-    void* patchSpaceStart = Arm7Patcher().ApplyPatches(sLoaderPlatform, cheatsLength, cheats, sRunInDSiMode);
+-    if (sSoftResetCheatsPointer != nullptr)
+-    {
+-        *sSoftResetCheatsPointer = cheats;
+-    }
+-    ipc_sendWordDirect((u32)patchSpaceStart);
+-    ipc_sendWordDirect((u32)cheats);
+-}
+-
+-static void handleSetAPInfoCommand()
+-{
+-    ((u32*)&sApListEntry)[0] = receiveFromArm7();
+-    ((u32*)&sApListEntry)[1] = receiveFromArm7();
+-    ((u32*)&sApListEntry)[2] = receiveFromArm7();
+-    ((u32*)&sApListEntry)[3] = receiveFromArm7();
+-}
+-
+-static void handleSetRomFileInfoCommand()
+-{
+-    sRomDirSector = receiveFromArm7();
+-    sRomDirSectorOffset = receiveFromArm7();
+-    u32 flags = receiveFromArm7();
+-    sIsCloneBootRom = (flags & 1) != 0;
+-    sRunInDSiMode = (flags & 2) != 0;
+-}
+-
+-static void handleInitializeLoaderInfoCommand()
+-{
+-    dc_invalidateRange(TWL_SHARED_MEMORY->ntrSharedMem.cardRomHeader, sizeof(loader_info_t));
+-    memcpy(&sLoaderInfo, TWL_SHARED_MEMORY->ntrSharedMem.cardRomHeader, sizeof(loader_info_t));
+-    dc_flushAll();
+-    dc_drainWriteBuffer();
+-    ipc_sendWordDirect(1);
+-}
+-
+-static void handleGetSdFunctionsCommand()
+-{
+-    mem_setNtrWramMapping(MEM_NTR_WRAM_ARM9, MEM_NTR_WRAM_ARM9);
+-    PatchHeap patchHeap;
+-    PatchCodeCollection patchCodeCollection;
+-    patchHeap.AddFreeSpace((void*)0x037F8020, 16 * 1024);
+-    {
+-        auto sdReadPatchCode = sLoaderPlatform->CreateSdReadPatchCode(patchCodeCollection, patchHeap);
+-        auto sdWritePatchCode = sLoaderPlatform->CreateSdWritePatchCode(patchCodeCollection, patchHeap);
+-        *(vu32*)0x037F8000 = (u32)sdReadPatchCode->GetReadSectorsFunction();
+-        *(vu32*)0x037F8004 = (u32)sdWritePatchCode->GetWriteSectorFunction();
+-        patchCodeCollection.CopyAllToTarget();
+-    }
+-    dc_flushAll();
+-    dc_drainWriteBuffer();
+-    mem_setNtrWramMapping(MEM_NTR_WRAM_ARM7, MEM_NTR_WRAM_ARM7);
+-    ipc_sendWordDirect(1);
+-}
+-
+ static void handleDisplayErrorCommand()
+ {
+     bool isWarning = receiveFromArm7();
+@@ -244,7 +159,6 @@ static void handleBootCommand()
+ {
+     bool isSdkResetSystem = receiveFromArm7() != 0;
+     REG_EXMEMCNT &= ~0x0880; // map ds and gba slot to arm9
+-    sLoaderPlatform->PrepareRomBoot(sRomDirSector, sRomDirSectorOffset);
+     Arm9IoRegisterClearer().ClearNtrIoRegisters(isSdkResetSystem);
+     REG_EXMEMCNT |= 0x0880; // map ds and gba slot to arm7
+     if (sRunInDSiMode)
+@@ -258,45 +172,10 @@ static void handleBootCommand()
+     bootArm9();
+ }
+
+-static void handleSetupHomebrewBootstub(u32 dldiRequiredSpace)
+-{
+-    PatchHeap patchHeap;
+-    PatchCodeCollection patchCodeCollection;
+-    void* patchSpace = (void*)&HOMEBREW_BOOTSTUB[1];
+-    auto romHeader = (const nds_header_ntr_t*)TWL_SHARED_MEMORY->ntrSharedMem.romHeader;
+-    if (!romHeader->SupportsDsiMode())
+-    {
+-        patchSpace = (u8*)patchSpace - 0x2F00000 + 0x2300000;
+-    }
+-    patchHeap.AddFreeSpace(patchSpace, 32 * 1024 - sizeof(homebrew_bootstub_t));
+-
+-    void* dldi = patchHeap.Alloc(dldiRequiredSpace);
+-    char* launcherPath = (char*)patchHeap.Alloc(256);
+-
+-    auto bootstubPatchCode = patchCodeCollection.AddUniquePatchCode<BootstubPatchCode>(
+-        patchHeap, dldi, launcherPath, &sLoaderInfo,
+-        sLoaderPlatform->CreateSdReadPatchCode(patchCodeCollection, patchHeap));
+-
+-    HOMEBREW_BOOTSTUB->bootSig = HOMEBREW_BOOTSTUB_BOOTSIG;
+-    HOMEBREW_BOOTSTUB->arm9Reboot = (void*)bootstubPatchCode->GetArm9RebootFunction();
+-    HOMEBREW_BOOTSTUB->arm7Reboot = (void*)bootstubPatchCode->GetArm7RebootFunction();
+-    HOMEBREW_BOOTSTUB->bootSize = 32 * 1024 - sizeof(homebrew_bootstub_t);
+-
+-    patchCodeCollection.CopyAllToTarget();
+-
+-    ipc_sendWordDirect((u32)dldi);
+-    ipc_sendWordDirect((u32)launcherPath);
+-}
+-
+ static void handleArm7Command(u32 command)
+ {
+     switch (command)
+     {
+-        case IPC_COMMAND_ARM9_INITIALIZE_SD_CARD:
+-        {
+-            handleInitializeSdCardCommand();
+-            break;
+-        }
+         case IPC_COMMAND_ARM9_WRAM_CONFIG:
+         {
+             handleWramConfigCommand();
+@@ -307,37 +186,6 @@ static void handleArm7Command(u32 command)
+             handleClearMainMemCommand();
+             break;
+         }
+-        case IPC_COMMAND_ARM9_APPLY_PATCHES:
+-        {
+-            handleApplyArm9PatchesCommand();
+-            break;
+-        }
+-        case IPC_COMMAND_ARM9_APPLY_ARM7_PATCHES:
+-        {
+-            u32 cheatsLength = receiveFromArm7();
+-            handleApplyArm7PatchesCommand(cheatsLength);
+-            break;
+-        }
+-        case IPC_COMMAND_ARM9_SET_AP_INFO:
+-        {
+-            handleSetAPInfoCommand();
+-            break;
+-        }
+-        case IPC_COMMAND_ARM9_SET_ROM_FILE_INFO:
+-        {
+-            handleSetRomFileInfoCommand();
+-            break;
+-        }
+-        case IPC_COMMAND_ARM9_INITIALIZE_LOADER_INFO:
+-        {
+-            handleInitializeLoaderInfoCommand();
+-            break;
+-        }
+-        case IPC_COMMAND_ARM9_GET_SD_FUNCTIONS:
+-        {
+-            handleGetSdFunctionsCommand();
+-            break;
+-        }
+         case IPC_COMMAND_ARM9_DISPLAY_ERROR:
+         {
+             handleDisplayErrorCommand();
+@@ -353,12 +201,7 @@ static void handleArm7Command(u32 command)
+             handleBootCommand();
+             break;
+         }
+-        case IPC_COMMAND_ARM9_SETUP_HOMEBREW_BOOTSTUB:
+-        {
+-            u32 dldiRequiredSpace = receiveFromArm7();
+-            handleSetupHomebrewBootstub(dldiRequiredSpace);
+-            break;
+-        }
++
+     }
+ }
+
+@@ -389,12 +232,6 @@ extern "C" void loaderMain()
+
+     heap_init();
+
+-    sLoaderPlatform = LoaderPlatformFactory().CreateLoaderPlatform();
+-
+-    sRomDirSector = 0;
+-    sRomDirSectorOffset = 0;
+-    sIsCloneBootRom = false;
+-
+     LOG_DEBUG("Pico Loader ARM9 started\n");
+
+     while (true)

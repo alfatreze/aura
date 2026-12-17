@@ -1,4 +1,5 @@
 #include "aura3ds/profile_store.hpp"
+#include "aura3ds/play_duration.hpp"
 #include "aura/aura_atomic_fs.h"
 #include "aura/metadata.hpp"
 #include "aura/profile_state_format.hpp"
@@ -131,7 +132,8 @@ OverlayReadStatus LoadPlaytimeDocInternal(
     }
     std::string text;
     if (jsonProbe == AURA_PROBE_REGULAR) {
-        if (!ReadSmallTextFile(jsonPath, text) || !aura::ParseProfilePlaytimeJson(text, outDoc)) {
+        if (!ReadSmallTextFile(jsonPath, text) || !aura::ParseProfilePlaytimeJson(text, outDoc)
+            || outDoc.uid8 != cleanUid || outDoc.schemaVersion != aura::ProfilePlaytimeDoc::kSchemaVersion) {
             return OverlayReadStatus::CorruptOrError;
         }
         return OverlayReadStatus::Ok;
@@ -220,6 +222,11 @@ aura::ManifestLoadStatus LoadProfilesManifest(const std::string& sdRoot, aura::P
     }
 
     const std::string path = JoinProfileSdPath(sdRoot, aura::ProfilePaths::ManifestPath());
+    if (aura_fs_probe_file((path+".lens-bak").c_str()) != AURA_PROBE_ABSENT ||
+        aura_fs_probe_file((path+".lens-part").c_str()) != AURA_PROBE_ABSENT) {
+        setDefaultFallback();
+        return aura::ManifestLoadStatus::CorruptOrUnsupported;
+    }
     const AuraAtomicRecoverStatus rec =
         aura_recover_atomic_file_validated(path.c_str(), aura_validate_json_object_file, nullptr);
     if (rec == AURA_RECOVER_BLOCKED_CORRUPT) {
@@ -356,6 +363,11 @@ bool LoadProfilePlaytime(
         return false;
     }
 
+#ifdef __3DS__
+    if (sdRoot == "sdmc:" && cleanUid == uid8 && doc.uid8 == uid8) {
+        duration::reconcile(sdRoot,doc);
+    }
+#endif
     for (auto& t : titles) {
         std::string tk = TitleKey(t);
         t.playCount = 0;
@@ -368,6 +380,29 @@ bool LoadProfilePlaytime(
             }
         }
     }
+    return true;
+}
+
+// A confirmed correction changes only the minutes for the selected title. Refuse a
+// stale UI after a device swap or a concurrent change, including a prior retry.
+bool AddMissingMinutes(const std::string& root, const std::string& uid, TitleEntry& title, uint32_t minutes) {
+    if (root.empty() || !minutes || minutes > duration::maxMinutes || !title.playCount ||
+        title.playMinutes > INT32_MAX - minutes || uid.empty() || uid != aura::SanitizeProfileUid8(uid)) return false;
+    aura::ProfilePlaytimeDoc doc;
+    if (LoadPlaytimeDocInternal(root,uid,doc) != OverlayReadStatus::Ok || doc.uid8 != uid) return false;
+    const auto key = TitleKey(title);
+    aura::ProfilePlaytimeEntry* record = nullptr;
+    for (auto& entry : doc.entries) {
+        if (entry.id != key) continue;
+        if (record || entry.playCount != title.playCount || entry.playMinutes != title.playMinutes) return false;
+        record = &entry;
+    }
+    if (!record) return false;
+    record->playMinutes += minutes;
+    const auto raw = aura::SerializeProfilePlaytimeJson(doc);
+    const auto path = JoinProfileSdPath(root, aura::ProfilePaths::PlaytimePath(uid));
+    if (raw.size() > 256u*1024u || !aura_atomic_write_bytes(path.c_str(), raw.data(), raw.size())) return false;
+    title.playMinutes = record->playMinutes;
     return true;
 }
 
@@ -405,6 +440,7 @@ bool SaveProfilePlaytime(
     }
 
     std::string jsonStr = aura::SerializeProfilePlaytimeJson(doc);
+    if (jsonStr.size() > 256u*1024u) return false;
     std::string jsonPath = JoinProfileSdPath(sdRoot, aura::ProfilePaths::PlaytimePath(cleanUid));
     return aura_atomic_write_bytes(jsonPath.c_str(), jsonStr.data(), jsonStr.size());
 }
