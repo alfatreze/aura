@@ -113,7 +113,7 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
         return true;
     }
 
-    if (entry.platform == PlatformKind::Slot1Cart && entry.productCode == "NTR-SLOT1") {
+    if (entry.platform == PlatformKind::Slot1Cart) {
         AuraLog(LogLevel::Info, "DS1.slot_selected");
         TitleEntry live;
         if (!TryScanInsertedCart(live) || live.productCode != entry.productCode ||
@@ -134,8 +134,8 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
             outError = "Install Aura DS Bridge · Lens > Software > DS games";
             return false;
         }
-        for (auto path : {"sdmc:/_nds/nds-bootstrap-release.nds", "sdmc:/_aura/ds/picoLoader7.bin",
-                          "sdmc:/_aura/ds/picoLoader9.bin", "sdmc:/_aura/ds/ROMList.h"}) {
+        for (auto path : {"sdmc:/_nds/nds-bootstrap-release.nds", "sdmc:/_aura/picoLoader7.bin",
+                          "sdmc:/_aura/picoLoader9.bin", "sdmc:/_aura/ds/ROMList.h"}) {
             if (!aura_fs_file_exists(path)) {
                 AuraLog(LogLevel::Warn, "DS1.runtime_missing");
                 outError = "Set up DS games in Aura Lens > Software";
@@ -167,6 +167,7 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
                 entry.saveSlot,
                 resolvedSav,
                 sizeof(resolvedSav))) {
+            AuraLog(LogLevel::Warn, "DS1.path_invalid");
             outError = "DS save path exceeds 255 characters or invalid ROM path";
             return false;
         }
@@ -175,6 +176,7 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
             const std::string effectiveFull = JoinProfileSdPath("sdmc:", resolvedSav);
             const AuraProbeStatus effProbe = aura_fs_probe_file(effectiveFull.c_str());
             if (effProbe == AURA_PROBE_ERROR) {
+                AuraLog(LogLevel::Warn, "DS1.save_probe_failed");
                 outError = "Failed probing DS profile save path";
                 return false;
             }
@@ -186,6 +188,7 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
                 return false;
             }
             if (preBind == AURA_BIND_ERROR) {
+                AuraLog(LogLevel::Warn, "DS1.binding_failed");
                 outError = "Failed checking DS save ROM binding";
                 return false;
             }
@@ -205,6 +208,7 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
                         const std::string legacyFull = JoinProfileSdPath("sdmc:", candidates[ci]);
                         const AuraProbeStatus p = aura_fs_probe_file(legacyFull.c_str());
                         if (p == AURA_PROBE_ERROR) {
+                            AuraLog(LogLevel::Warn, "DS1.legacy_probe_failed");
                             outError = "Failed probing legacy CRC-8 DS save";
                             return false;
                         }
@@ -219,6 +223,7 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
                     }
                     if (foundLegacy.size() == 1) {
                         if (!aura_atomic_copy_file(foundLegacy[0].c_str(), effectiveFull.c_str())) {
+                            AuraLog(LogLevel::Warn, "DS1.migration_failed");
                             outError = "Failed migrating legacy CRC-8 DS .sav";
                             return false;
                         }
@@ -235,6 +240,7 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
                 return false;
             }
             if (bindRes == AURA_BIND_ERROR) {
+                AuraLog(LogLevel::Warn, "DS1.binding_failed");
                 outError = "Failed binding DS save ROM metadata";
                 return false;
             }
@@ -244,6 +250,7 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
         std::string ini = AuraController::BuildNdsBootstrapIniWithSavePath(
             entry, entry.lumaPatchOrWide, resolvedSav);
         if (ini.empty() || ini.find("SAV_PATH =") == std::string::npos) {
+            AuraLog(LogLevel::Warn, "DS1.ini_failed");
             outError = "Generated nds-bootstrap.ini invalid or missing SAV_PATH";
             return false;
         }
@@ -268,15 +275,20 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
             static_cast<unsigned long long>(nowSec & 0xFFFFFFFFULL));
         aura_launch_copy_clean_str(launchState.sessionId, sizeof(launchState.sessionId), sidBuf);
         launchState.valid = true;
-        if (!aura_save_launch_state_atomic("sdmc:/_aura/state/launch.json", &launchState)) {
-            AuraLog(LogLevel::Warn, "DS1.state_failed");
-            outError = "Failed persisting /_aura/state/launch.json";
-            return false;
-        }
-
-        if (!aura_atomic_write_bytes("sdmc:/_aura/ds/pending.ini", ini.data(), ini.size())) {
+        // A request is usable only with the matching, recent launch record.
+        // The atomic pending write is followed by the session commit, never
+        // the reverse. libctru's deferred aptSetChainloader returns void.
+        const char* pending = "sdmc:/_aura/ds/pending.ini";
+        ini += ";AURA_SESSION=" + std::string(launchState.sessionId) + "\n";
+        if (!aura_atomic_write_bytes(pending, ini.data(), ini.size())) {
             AuraLog(LogLevel::Warn, "DS1.request_failed");
             outError = "Failed to prepare DS launch";
+            return false;
+        }
+        if (!aura_save_launch_state_atomic("sdmc:/_aura/state/launch.json", &launchState)) {
+            std::remove(pending);
+            AuraLog(LogLevel::Warn, "DS1.state_failed");
+            outError = "Failed persisting /_aura/state/launch.json";
             return false;
         }
         AuraLog(LogLevel::Info, "DS1.bridge_armed");

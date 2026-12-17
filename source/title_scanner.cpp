@@ -212,6 +212,10 @@ bool ScanNdsDir(
             std::fclose(f);
         }
 
+        if (out.size() >= 4096) {
+            closedir(dir);
+            return false;
+        }
         out.push_back(std::move(e));
     }
     closedir(dir);
@@ -309,6 +313,10 @@ bool Scan3dsxDir(
                 e.smdhIcon48.shrink_to_fit();
             }
         }
+        if (out.size() >= 4096) {
+            closedir(dir);
+            return false;
+        }
         out.push_back(std::move(e));
     }
     closedir(dir);
@@ -352,6 +360,11 @@ TitleScanResult ScanInstalledTitlesChecked(
         result.ok = false;
         result.amSdOk = false;
         result.error = "AM_GetTitleCount(MEDIATYPE_SD) failed";
+    } else if (count > 16384) {
+        result.ok = false;
+        result.amSdOk = false;
+        result.error = "Too many installed title records";
+        return result;
     } else if (count > 0) {
         std::vector<u64> ids(count);
         u32 read = 0;
@@ -370,6 +383,11 @@ TitleScanResult ScanInstalledTitlesChecked(
                 // Show full 3DS apps (0x00040000) and DSiWare/VC (0x00048004); skip updates/DLC/system.
                 if (high != 0x00040000u && high != 0x00048004u) continue;
 
+                if (out.size() >= 4096) {
+                    result.ok = false;
+                    result.error = "Library exceeds 4096 entries";
+                    return result;
+                }
                 ++scannedEligible;
                 if ((scannedEligible % 8u) == 0u) {
                     char progBuf[64]{};
@@ -417,38 +435,17 @@ TitleScanResult ScanInstalledTitlesChecked(
 
     // 2. Scan Game Card / Slot-1 Flashcart if inserted.
     emitProgress("Checking Game Card...");
-    bool cardInserted = false;
-    if (R_SUCCEEDED(FSUSER_CardSlotIsInserted(&cardInserted)) && cardInserted) {
-        FS_CardType cardType = CARD_CTR;
-        if (R_FAILED(FSUSER_GetCardType(&cardType))) cardType = CARD_CTR;
-        if (cardType == CARD_CTR) {
-            u32 cc = 0;
-            u64 ctid = 0;
-            if (R_SUCCEEDED(AM_GetTitleCount(MEDIATYPE_GAME_CARD, &cc)) && cc > 0 &&
-                R_SUCCEEDED(AM_GetTitleList(&cc, MEDIATYPE_GAME_CARD, 1, &ctid))) {
-                TitleEntry e;
-                e.titleId = ctid;
-                e.mediaType = MEDIATYPE_GAME_CARD;
-                e.platform = PlatformKind::Slot1Cart;
-                e.name = "Game Card";
-                e.publisher = "Slot-1 3DS Cart";
-                e.productCode = "CTR-CART";
-                e.coverAccent = aura::Rgb8(184, 146, 255);
-                TryReadTitleSmdh(ctid, MEDIATYPE_GAME_CARD, e.name, e.publisher, e.smdhIcon48, e.coverAccent);
-                if (!e.smdhIcon48.empty()) {
-                    if (usedInlineAssetBytes + e.smdhIcon48.size() <= maxInlineAssetBytes) {
-                        usedInlineAssetBytes += e.smdhIcon48.size();
-                    } else {
-                        e.smdhIcon48.clear();
-                        e.smdhIcon48.shrink_to_fit();
-                    }
-                }
-                out.push_back(std::move(e));
-            }
-        } else if (cardType == CARD_TWL) {
-            TitleEntry e;
-            if (TryScanInsertedCart(e)) out.push_back(std::move(e));
+    TitleEntry cart;
+    if (TryScanInsertedCart(cart)) {
+        if (out.size() >= 4096) {
+            result.ok = false;
+            result.error = "Library exceeds 4096 entries";
+            return result;
         }
+        if (usedInlineAssetBytes + cart.smdhIcon48.size() > maxInlineAssetBytes)
+            std::vector<uint8_t>().swap(cart.smdhIcon48);
+        usedInlineAssetBytes += cart.smdhIcon48.size();
+        out.push_back(std::move(cart));
     }
 
     // 3. Scan SD .nds ROMs and /3ds/*.3dsx homebrew executables.
@@ -701,24 +698,29 @@ void SaveFavorites(const std::vector<TitleEntry>& titles) {
 namespace {
 
 std::string TitlePersistenceKey(const TitleEntry& t) {
+    if (t.platform == PlatformKind::Slot1Cart && t.productCode.starts_with("NTR-SLOT1-")) return t.productCode;
+    if (!t.homebrewPath.empty()) return t.homebrewPath;
     return !t.ndsPath.empty() ? t.ndsPath : aura::FormatTitleIdHex(t.titleId);
 }
 
 }  // namespace
 
 bool LoadBacklogRibbons(std::vector<TitleEntry>& titles, const char* path) {
-    if (!RecoverBeforeLoad(path, aura_validate_json_object_file)) {
-        return false;
-    }
+    if (!RecoverBeforeLoad(path, aura_validate_json_object_file)) return false;
     FILE* f = std::fopen(path, "rb");
-    if (!f) return false;
+    if (!f) {
+        if (errno != ENOENT) return false;
+        for (auto& t : titles) t.ribbon = aura::BacklogRibbon::None;
+        return true;
+    }
     std::string text;
     char buf[1024];
     while (size_t n = std::fread(buf, 1, sizeof(buf), f)) {
         text.append(buf, n);
         if (text.size() > 256 * 1024) break;
     }
-    std::fclose(f);
+    const bool invalid = std::ferror(f) || text.size() > 256 * 1024;
+    if (std::fclose(f) != 0 || invalid) return false;
 
     std::vector<std::pair<std::string, aura::BacklogRibbon>> loaded;
     size_t pos = 0;
@@ -738,6 +740,7 @@ bool LoadBacklogRibbons(std::vector<TitleEntry>& titles, const char* path) {
     }
 
     for (auto& t : titles) {
+        t.ribbon = aura::BacklogRibbon::None;
         std::string key = TitlePersistenceKey(t);
         for (const auto& kv : loaded) {
             if (kv.first == key) {
@@ -770,6 +773,16 @@ bool SaveBacklogRibbons(const std::vector<TitleEntry>& titles, const char* path)
     return aura_atomic_write_bytes(path, json.data(), json.size());
 }
 
+bool LegacyCartIdentity(const uint8_t* header, size_t size, char* out, size_t capacity) {
+    if (!header || size < 0x160 || !out || capacity == 0) return false;
+    uint32_t code = 0;
+    for (unsigned i = 12; i < 16; ++i) code = (code << 8) | header[i];
+    if (code == 0 || code == UINT32_MAX) return false;
+    const unsigned crc = header[0x15E] | (header[0x15F] << 8);
+    const int n = std::snprintf(out, capacity, "NTR-SLOT1-%08X-%04X", static_cast<unsigned>(code), crc);
+    return n > 0 && static_cast<size_t>(n) < capacity;
+}
+
 bool TryScanInsertedCart(TitleEntry& outCart) {
 #ifdef __3DS__
     bool cardInserted = false;
@@ -782,7 +795,7 @@ bool TryScanInsertedCart(TitleEntry& outCart) {
         u32 cc = 0;
         u64 ctid = 0;
         if (R_SUCCEEDED(AM_GetTitleCount(MEDIATYPE_GAME_CARD, &cc)) && cc > 0 &&
-            R_SUCCEEDED(AM_GetTitleList(&cc, MEDIATYPE_GAME_CARD, 1, &ctid))) {
+            R_SUCCEEDED(AM_GetTitleList(&cc, MEDIATYPE_GAME_CARD, 1, &ctid)) && cc == 1 && ctid != 0) {
             outCart = TitleEntry{};
             outCart.titleId = ctid;
             outCart.mediaType = MEDIATYPE_GAME_CARD;
@@ -801,18 +814,19 @@ bool TryScanInsertedCart(TitleEntry& outCart) {
         }
     }
     if (cardType != CARD_TWL) return false;
+    // Keep the generic TWL jump target separate from the cartridge identity.
+    // Without a readable legacy header, do not offer a blind cart launch.
+    alignas(4) u8 header[0x3B4]{};
+    if (R_FAILED(FSUSER_GetLegacyRomHeader(MEDIATYPE_GAME_CARD, 0, header))) return false;
+    char identity[32]{};
+    if (!LegacyCartIdentity(header, sizeof(header), identity, sizeof(identity))) return false;
     outCart = TitleEntry{};
     outCart.titleId = 0x0004800000000000ULL;
-    u32 count = 0;
-    u64 program = 0;
-    if (R_SUCCEEDED(AM_GetTitleList(&count, MEDIATYPE_GAME_CARD, 1, &program)) &&
-        count == 1 && (program >> 32) == 0x00048000ULL)
-        outCart.titleId = program;
     outCart.mediaType = MEDIATYPE_GAME_CARD;
     outCart.platform = PlatformKind::Slot1Cart;
     outCart.name = "Slot-1 DS Cartridge";
     outCart.publisher = "Slot-1 DS / Flashcart";
-    outCart.productCode = "NTR-SLOT1";
+    outCart.productCode = identity;
     outCart.coverAccent = aura::Rgb8(184, 146, 255);
     return true;
 #else
@@ -939,6 +953,7 @@ void CollectSigFiles(
     int depth,
     std::vector<DirSigRecord>& out) {
 
+    if (out.size() > 4096) return;
     DIR* dir = opendir(dirPath.c_str());
     if (!dir) return;
     struct dirent* ent = nullptr;
@@ -955,6 +970,7 @@ void CollectSigFiles(
             continue;
         }
         if (!EndsWithCaseInsensitive(fname, ext)) continue;
+        if (out.size() > 4096) break;
         out.push_back(DirSigRecord{
             full,
             static_cast<uint64_t>(st.st_size),
@@ -1036,7 +1052,7 @@ uint32_t ComputeQuickLibrarySignature() {
 
 #ifdef __3DS__
     u32 sdCount = 0;
-    if (R_SUCCEEDED(AM_GetTitleCount(MEDIATYPE_SD, &sdCount)) && sdCount > 0) {
+    if (R_SUCCEEDED(AM_GetTitleCount(MEDIATYPE_SD, &sdCount)) && sdCount > 0 && sdCount <= 16384) {
         std::vector<u64> ids(sdCount);
         u32 read = 0;
         if (R_SUCCEEDED(AM_GetTitleList(&read, MEDIATYPE_SD, sdCount, ids.data()))) {
@@ -1056,11 +1072,13 @@ uint32_t ComputeQuickLibrarySignature() {
             u32 cc = 0;
             u64 ctid = 0;
             if (R_SUCCEEDED(AM_GetTitleCount(MEDIATYPE_GAME_CARD, &cc)) && cc > 0 &&
-                R_SUCCEEDED(AM_GetTitleList(&cc, MEDIATYPE_GAME_CARD, 1, &ctid))) {
+                R_SUCCEEDED(AM_GetTitleList(&cc, MEDIATYPE_GAME_CARD, 1, &ctid)) && cc == 1 && ctid != 0) {
                 slot1Tid = ctid;
             }
         } else {
-            slot1Tid = 0x0004800000000000ULL;
+            TitleEntry cart;
+            if (TryScanInsertedCart(cart))
+                slot1Tid = Fnv64Step(14695981039346656037ULL, cart.productCode.data(), cart.productCode.size());
         }
     }
 #endif
@@ -1079,6 +1097,7 @@ bool SaveLibraryIndex(
     uint32_t signature,
     const std::vector<TitleEntry>& titles,
     size_t maxInlineAssetBytes) {
+    if (titles.size() > 4096) return false;
 #ifdef __3DS__
     mkdir("sdmc:/_aura", 0777);
 #endif

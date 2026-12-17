@@ -1,3 +1,5 @@
+#include "aura3ds/archive_names.hpp"
+#include "aura3ds/title_scanner.hpp"
 #include "aura3ds/save_manager.hpp"
 #include "aura/aura_atomic_fs.h"
 #include "aura/aura_resolve_save.h"
@@ -28,24 +30,34 @@ std::string FormatLow32Hex(uint64_t titleId) {
     return std::string(buf);
 }
 
-void CountDirFilesRecursive(const std::string& dirPath, uint32_t& outFiles, uint64_t& outBytes) {
+bool CountDirFilesRecursive(const std::string& dirPath, uint32_t& outFiles, uint64_t& outBytes,
+                            size_t& remaining, unsigned depth = 0) {
+    if (depth > 24) return false;
     DIR* dir = opendir(dirPath.c_str());
-    if (!dir) return;
+    if (!dir) return false;
     struct dirent* ent = nullptr;
-    while ((ent = readdir(dir)) != nullptr) {
+    for (;;) {
+        errno = 0;
+        ent = readdir(dir);
+        if (!ent) {
+            const bool ok = errno == 0;
+            closedir(dir);
+            return ok;
+        }
+        if (!remaining) { closedir(dir); return false; }
+        --remaining;
         if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
         if (std::strncmp(ent->d_name, "._", 2) == 0) continue;
         std::string child = dirPath + "/" + ent->d_name;
         struct stat st{};
-        if (stat(child.c_str(), &st) != 0) continue;
+        if (lstat(child.c_str(), &st) != 0 || S_ISLNK(st.st_mode)) { closedir(dir); return false; }
         if (S_ISDIR(st.st_mode)) {
-            CountDirFilesRecursive(child, outFiles, outBytes);
+            if (!CountDirFilesRecursive(child, outFiles, outBytes, remaining, depth+1)) { closedir(dir); return false; }
         } else if (S_ISREG(st.st_mode)) {
             ++outFiles;
             outBytes += static_cast<uint64_t>(st.st_size);
         }
     }
-    closedir(dir);
 }
 
 std::string TitleSaveBaseDir(
@@ -424,16 +436,6 @@ bool CopyRawFile(const std::string& srcPath, const std::string& dstPath, std::st
 }
 
 #ifdef __3DS__
-std::string Utf16EntryName(const u16* name) {
-    std::string out;
-    for (int i = 0; i < 0x105; ++i) {
-        u16 ch = name[i];
-        if (ch == 0) break;
-        out.push_back((ch >= 32 && ch < 127) ? static_cast<char>(ch) : '_');
-    }
-    return out;
-}
-
 bool CopyArchiveDirToSd(
     FS_Archive arch,
     const std::string& archRelDir,
@@ -450,21 +452,34 @@ bool CopyArchiveDirToSd(
     }
     EnsureDirRecursive(sdDestDir);
     Handle dirHandle = 0;
-    Result rc = FSUSER_OpenDirectory(&dirHandle, arch, fsMakePath(PATH_ASCII, archRelDir.c_str()));
+    const auto dirPath = Utf8ToUtf16Z(archRelDir);
+    Result rc = FSUSER_OpenDirectory(&dirHandle, arch,
+        FS_Path{PATH_UTF16, static_cast<u32>(dirPath.size()*sizeof(u16)), dirPath.data()});
     if (R_FAILED(rc)) {
         outError = "FSUSER_OpenDirectory failed for archive save";
         return false;
     }
 
     std::vector<u8> copyBuf(32 * 1024);
-    FS_DirectoryEntry entries[16]{};
+    std::vector<FS_DirectoryEntry> entries(16);
     u32 readCount = 0;
     bool ok = true;
 
-    while (R_SUCCEEDED(FSDIR_Read(dirHandle, &readCount, 16, entries)) && readCount > 0) {
+    for (;;) {
+        if (R_FAILED(FSDIR_Read(dirHandle, &readCount, 16, entries.data()))) {
+            outError = "Failed listing save archive";
+            ok = false;
+            break;
+        }
+        if (!readCount) break;
         for (u32 i = 0; i < readCount; ++i) {
-            std::string ename = Utf16EntryName(entries[i].name);
-            if (ename.empty() || ename == "." || ename == "..") continue;
+            std::string ename = Utf16ZToUtf8(entries[i].name, std::size(entries[i].name));
+            if (ename == "." || ename == "..") continue;
+            if (ename.empty() || ename.find_first_of("/\\:") != std::string::npos) {
+                outError = "Cannot represent save entry name safely";
+                ok = false;
+                break;
+            }
             std::string childArch = (archRelDir == "/") ? ("/" + ename) : (archRelDir + "/" + ename);
             std::string childSd = sdDestDir + "/" + ename;
 
@@ -481,7 +496,9 @@ bool CopyArchiveDirToSd(
                     break;
                 }
                 Handle srcFile = 0;
-                rc = FSUSER_OpenFile(&srcFile, arch, fsMakePath(PATH_ASCII, childArch.c_str()), FS_OPEN_READ, 0);
+                const auto filePath = Utf8ToUtf16Z(childArch);
+                rc = FSUSER_OpenFile(&srcFile, arch,
+                    FS_Path{PATH_UTF16, static_cast<u32>(filePath.size()*sizeof(u16)), filePath.data()}, FS_OPEN_READ, 0);
                 if (R_FAILED(rc)) {
                     outError = "FSUSER_OpenFile failed reading save entry";
                     ok = false;
@@ -514,7 +531,11 @@ bool CopyArchiveDirToSd(
                     }
                     offset += got;
                 }
-                std::fclose(dst);
+                const bool synced = aura_fs_sync_file(dst);
+                if (std::fclose(dst) != 0 || !synced) {
+                    ok = false;
+                    outError = "Unable to finish SD save backup";
+                }
                 FSFILE_Close(srcFile);
                 if (!ok) {
                     std::remove(partFile.c_str());
@@ -607,7 +628,8 @@ std::vector<SaveBackupEntry> ListSaveBackupsForDir(const std::string& rootDir, b
         e.snapshotName = ent->d_name;
         e.fullPath = full;
         e.isExtData = isExtData;
-        CountDirFilesRecursive(full, e.fileCount, e.totalBytes);
+        size_t remaining = 16384;
+        if (!CountDirFilesRecursive(full, e.fileCount, e.totalBytes, remaining)) continue;
         list.push_back(std::move(e));
     }
     closedir(dir);
@@ -893,7 +915,18 @@ bool BackupTitleSaveAndExtData(
     std::string destDir = BuildCheckpointSaveDir(entry.titleId, entry.name, false, taggedSnap);
     std::string partDir = destDir + ".part";
     EnsureDirRecursive(BuildCheckpointSaveDir(entry.titleId, entry.name, false, ""));
-    EnsureDirRecursive(partDir);
+    if (entry.platform == PlatformKind::Slot1Cart) {
+        TitleEntry live;
+        if (!TryScanInsertedCart(live) || live.titleId != entry.titleId || live.productCode != entry.productCode) {
+            outError = "Game card changed. Select the inserted card again.";
+            return false;
+        }
+    }
+    struct stat destStat{};
+    if (lstat(destDir.c_str(), &destStat) == 0 || errno != ENOENT || mkdir(partDir.c_str(), 0777) != 0) {
+        outError = "Backup already exists or could not be started. Use another name.";
+        return false;
+    }
 
     FS_Archive saveArch = 0;
     Result rc = -1;
@@ -916,13 +949,16 @@ bool BackupTitleSaveAndExtData(
         bool ok = CopyArchiveDirToSd(saveArch, "/", partDir, files, bytes, outError);
         FSUSER_CloseArchive(saveArch);
         if (!ok) {
+            aura::swap_detail::RemoveDirRecursive(partDir);
             return false;
         }
         if (std::rename(partDir.c_str(), destDir.c_str()) != 0) {
+            aura::swap_detail::RemoveDirRecursive(partDir);
             outError = "Failed finalizing Checkpoint save folder";
             return false;
         }
     } else {
+        aura::swap_detail::RemoveDirRecursive(partDir);
         outError = "Title has no initialized User SaveData archive";
         return false;
     }

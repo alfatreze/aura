@@ -354,6 +354,7 @@ public:
 
     void ChooseDsRoute(bool card);
     bool RequestLaunchSelected();
+    void RecordPreparedLaunch(const TitleEntry& target);
     void RequestInstallSelectedCia(bool deleteAfter);
     bool StageReceivedCiaForConfirmation(
         const std::string& savedPath,

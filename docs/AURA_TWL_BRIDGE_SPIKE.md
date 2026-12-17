@@ -24,11 +24,17 @@ Lens → Profiles → Sync profiles pairs players. Select which main saves to co
 
 Aura verifies the mounted ROM and installed HAUL title and prepares a single-use request at /_aura/ds/pending.ini. The DSiWare bridge claims it, stages the global nds-bootstrap settings with a journal and starts the external release binary via Pico Loader in DSi SD mode. Aura restores the prior settings on its next start. Local bridge failures attempt immediate recovery. External edits are preserved.
 
-The release loader lives in /_nds/nds-bootstrap-release.nds. Pico Loader is private to /_aura/ds. Lens downloads the unmodified melonDS save-size table from DS-Homebrew/TWiLightMenu revision f40a056d1af930adbda52850f41ef9fd3f16a059 as a data file and checks its SHA-256. No menu code is linked into Aura. Unknown sizes require an existing save. Existing saves are never expanded automatically.
+The release loader lives in /_nds/nds-bootstrap-release.nds. Lens stages unmodified picoLoader7.bin and picoLoader9.bin in /_aura. The bridge checks both original loader paths in the ARM7 image and redirects them in RAM to the same-length /_aura/ prefix. Unknown layouts abort with recovery. The console SD must keep /_pico/ free for the dual-card distinction. Reinstall the updated bridge and stage the runtime with the corresponding Lens build before testing. Lens downloads the unmodified melonDS save-size table from DS-Homebrew/TWiLightMenu revision f40a056d1af930adbda52850f41ef9fd3f16a059 as a data file and checks its SHA-256. No menu code is linked into Aura. Unknown sizes require an existing save. Existing saves are never expanded automatically.
+
+## Launch records and statistics
+
+Each launch request carries a session ID and is claimed once. The bridge verifies the session, ROM and save paths against the latest launch record. Requests older than 90 seconds or from a future clock are rejected. The deferred libctru jump does not return a success result to Aura. Reopening Aura clears an unclaimed request. Holding X while opening the bridge bypasses the request and opens the read-only storage test. Reopen Aura to clear a pending request before using the bridge again.
+
+The per-profile launch count records accepted launch preparations. It cannot prove the game reached its title screen. Aura preserves imported play minutes and does not infer a session duration from the time until the next boot. That interval can include unrelated games or time with the console off.
 
 ## Hardware checks still required
 
-- Verify GodMode9 conversion, bridge installation and cold start from both Aura entry points.
+- Verify the CTR and TWL clocks agree, test an expired or aborted request, and confirm the flashcart probe still distinguishes the two volumes.\n- Verify GodMode9 conversion, bridge installation and cold start from both Aura entry points.
 - With no cartridge, launch twice and confirm progress in the same slot. Repeat under a second player and check owner data remains unchanged.
 - Start with a pre-existing global INI. Reopen Aura and compare its restored bytes. Repeat without an INI.
 - Insert a DS flashcart and check A, X, B, card removal, and the active player in Aura Lite. Repeat with a retail DS game and a 3DS game.

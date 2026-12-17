@@ -4,6 +4,9 @@
 // - RAM-staged DMA handoff to nds-bootstrap via Pico-Loader (no bytewise VRAM writes)
 
 #include "aura/aura_atomic_fs.h"
+#include "aura/aura_launch_state.h"
+#include "../../../include/aura3ds/bridge_runtime.hpp"
+#include <ctime>
 #include "aura/nds_bootstrap_tx.hpp"
 #include "picoLoader7.h"
 #include "../../../ds-probe/source/display.hpp"
@@ -135,15 +138,15 @@ bool BootTargetViaPicoLoader(const char* targetNdsPath, char* errOut, size_t err
 
     u8* buf9 = nullptr;
     size_t size9 = 0;
-    if (!ReadWholeAligned("/_aura/ds/picoLoader9.bin", buf9, size9, PLOAD_MIN_ARM9_SIZE)) {
-        std::snprintf(errOut, errLen, "Missing or invalid /_aura/ds/picoLoader9.bin");
+    if (!ReadWholeAligned("/_aura/picoLoader9.bin", buf9, size9, PLOAD_MIN_ARM9_SIZE)) {
+        std::snprintf(errOut, errLen, "Missing or invalid /_aura/picoLoader9.bin");
         return false;
     }
     u8* buf7 = nullptr;
     size_t size7 = 0;
-    if (!ReadWholeAligned("/_aura/ds/picoLoader7.bin", buf7, size7, offsetof(pload_header7_t, v2))) {
+    if (!ReadWholeAligned("/_aura/picoLoader7.bin", buf7, size7, offsetof(pload_header7_t, v2))) {
         std::free(buf9);
-        std::snprintf(errOut, errLen, "Missing or invalid /_aura/ds/picoLoader7.bin");
+        std::snprintf(errOut, errLen, "Missing or invalid /_aura/picoLoader7.bin");
         return false;
     }
 
@@ -154,15 +157,18 @@ bool BootTargetViaPicoLoader(const char* targetNdsPath, char* errOut, size_t err
         return false;
     }
     (void)hasSafePle1;
+    if (!aura_bridge::RouteLoaderFiles(buf7, size7)) {
+        std::free(buf9);
+        std::free(buf7);
+        std::snprintf(errOut, errLen, "Incompatible DS loader. Update DS support in Lens.");
+        return false;
+    }
 
     auto* hdrRam = reinterpret_cast<pload_header7_t*>(buf7);
     hdrRam->bootDrive = PLOAD_BOOT_DRIVE_DSI_SD;
     std::memset(&hdrRam->loadParams, 0, sizeof(hdrRam->loadParams));
     std::snprintf(hdrRam->loadParams.romPath, sizeof(hdrRam->loadParams.romPath), "%s", targetNdsPath);
-    // nds-bootstrap uses argv[0] to mount its own NitroFS on the right drive.
-    auto& params = hdrRam->loadParams;
-    std::snprintf(params.arguments, sizeof(params.arguments), "sd:%s", targetNdsPath);
-    params.argumentsLength = std::strlen(params.arguments) + 1;
+    // The loader provides argv[0]. Do not pass another copy as argv[1].
     if (hdrRam->apiVersion >= 2) {
         std::memset(&hdrRam->v2, 0, sizeof(hdrRam->v2));
     }
@@ -227,16 +233,34 @@ int Fail(const char* message) {
 
 int main() {
     const bool init = fatInitDefault();
+    swiWaitForVBlank();
     scanKeys();
     if (!isDSiMode() || !init || (keysHeld() & KEY_X)) return ShowStorageTest(true);
     // Consume a request once. Opening the bridge from HOME must never replay a
     // previous player's game or fall through to someone else's global INI.
     if (!FileExists(kPending)) return ShowStorageTest(true);
+    AppendBridgeLog("DS1.boot");
     AppendBridgeLog("DS1.request");
     std::remove(kConsumed);
     if (std::rename(kPending, kConsumed) != 0) {
         AppendBridgeLog("DS1.claim_failed");
         return Fail("Cannot claim launch request.");
+    }
+    AuraLaunchState request{};
+    const auto now = std::time(nullptr);
+    if (!aura_peek_launch_state("/_aura/state/launch.json", &request) ||
+        std::strcmp(request.loaderId, "nds-bootstrap") != 0 ||
+        now <= 0 || !aura_bridge::FreshRequest(request.launchedAtUtc, static_cast<uint64_t>(now))) {
+        AppendBridgeLog("DS1.request_expired");
+        return Fail("Launch request expired. Open your game again from Aura.");
+    }
+    std::string claimed;
+    if (!aura::swap_detail::ReadTextFileStrict(kConsumed, claimed, 2048) ||
+        claimed.find("\n;AURA_SESSION=" + std::string(request.sessionId) + "\n") == std::string::npos ||
+        claimed.find("\nNDS_PATH = sd:" + std::string(request.romPath) + "\n") == std::string::npos ||
+        claimed.find("\nSAV_PATH = sd:" + std::string(request.savePath) + "\n") == std::string::npos) {
+        AppendBridgeLog("DS1.request_invalid");
+        return Fail("Launch request changed. Open your game again from Aura.");
     }
     mkdir("/_aura/backups", 0777);
     mkdir("/_aura/logs", 0777);
@@ -253,6 +277,7 @@ int main() {
     std::string message;
     if (!aura::StageNdsBootstrapIniTx(kConsumed, kGlobal, kBackup, kJournal, "twlbridge", message)) {
         AppendBridgeLog("DS1.stage_failed");
+        aura::RestoreNdsBootstrapIniTx(kGlobal, kBackup, kJournal);
         return Fail(message.c_str());
     }
     std::remove(kConsumed);

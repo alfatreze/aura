@@ -13,6 +13,8 @@ namespace aura3ds {
 namespace {
 
 std::string TitleKey(const TitleEntry& t) {
+    if (t.platform == PlatformKind::Slot1Cart && t.productCode.starts_with("NTR-SLOT1-")) return t.productCode;
+    if (!t.homebrewPath.empty()) return t.homebrewPath;
     return !t.ndsPath.empty() ? t.ndsPath : aura::FormatTitleIdHex(t.titleId);
 }
 
@@ -269,7 +271,7 @@ bool LoadProfileFavorites(
     std::string cleanUid = aura::SanitizeProfileUid8(uid8);
     std::vector<std::string> keys;
     const OverlayReadStatus st = LoadFavoritesKeysInternal(sdRoot, cleanUid, isOwner, keys);
-    if (st == OverlayReadStatus::Ok) {
+    if (st != OverlayReadStatus::CorruptOrError) {
         for (auto& t : titles) {
             std::string tk = TitleKey(t);
             t.favorite = (std::find(keys.begin(), keys.end(), tk) != keys.end());
@@ -350,7 +352,7 @@ bool LoadProfilePlaytime(
     if (sdRoot.empty()) return false;
     std::string cleanUid = aura::SanitizeProfileUid8(uid8);
     aura::ProfilePlaytimeDoc doc;
-    if (LoadPlaytimeDocInternal(sdRoot, cleanUid, doc) != OverlayReadStatus::Ok) {
+    if (LoadPlaytimeDocInternal(sdRoot, cleanUid, doc) == OverlayReadStatus::CorruptOrError) {
         return false;
     }
 

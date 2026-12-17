@@ -7,7 +7,8 @@ PORTLIBS	:= $(DEVKITPRO)/portlibs/3ds
 CTRULIB		:= $(DEVKITPRO)/libctru
 TOOLS_BIN	:= $(DEVKITPRO)/tools/bin
 ARM_BIN		:= $(DEVKITARM)/bin
-ECO_TOOLS	:= ../.toolchain
+ECO_TOOLS	?= ../.toolchain
+AURA_CORE_DIR ?= ../aura-core
 
 CC			:= $(ARM_BIN)/arm-none-eabi-gcc
 CXX			:= $(ARM_BIN)/arm-none-eabi-g++
@@ -30,7 +31,7 @@ BANNER_WAV		:= assets/banner.wav
 RSF				:= aura.rsf
 
 ARCH		:= -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
-INCLUDES	:= -Iinclude -I../aura-core/include -Ithird_party/quirc -I$(PORTLIBS)/include -I$(CTRULIB)/include
+INCLUDES	:= -Iinclude -I"$(AURA_CORE_DIR)/include" -I$(BUILD) -Ithird_party/quirc -I$(PORTLIBS)/include -I$(CTRULIB)/include
 CFLAGS		:= -g -Wall -O2 -mword-relocations -ffunction-sections $(ARCH) $(INCLUDES) -D__3DS__
 CXXFLAGS	:= $(CFLAGS) -Wextra -Werror -fno-rtti -fno-exceptions -std=gnu++20
 LDFLAGS		:= -specs=3dsx.specs -g $(ARCH) -Wl,--gc-sections -L$(PORTLIBS)/lib -L$(CTRULIB)/lib
@@ -42,7 +43,7 @@ OBJS		:= $(patsubst source/%.cpp,$(BUILD)/%.o,$(CXX_SRCS)) \
 			   $(patsubst third_party/quirc/%.c,$(BUILD)/quirc_%.o,$(QUIRC_SRCS))
 DEPS		:= $(OBJS:.o=.d)
 
-.PHONY: all cia all-packages clean
+.PHONY: all cia all-packages clean version-check
 
 all: $(TARGET).3dsx
 
@@ -52,6 +53,15 @@ all-packages: $(TARGET).3dsx $(TARGET).cia
 
 $(BUILD):
 	@mkdir -p $(BUILD)
+
+# Refresh only when the source revision or dirty state changes.
+$(BUILD)/version.hpp: version-check | $(BUILD)
+	@rev=$$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown); \
+	if ! git diff --quiet HEAD -- source include Makefile twl-bridge/arm7 twl-bridge/arm9; then rev="$$rev-dirty"; fi; \
+	printf '#define AURA_BUILD_REVISION "%s"\n' "$$rev" > "$@.tmp"; \
+	if cmp -s "$@.tmp" "$@"; then rm -f "$@.tmp"; else mv -f "$@.tmp" "$@"; fi
+
+$(BUILD)/main.o: $(BUILD)/version.hpp
 
 $(BUILD)/%.o: source/%.cpp | $(BUILD)
 	@echo "  CXX.3DS $<"

@@ -1,3 +1,4 @@
+#include "aura3ds/archive_names.hpp"
 #include "aura3ds/save_profile_swap.hpp"
 #include "aura/aura_atomic_fs.h"
 #include "aura3ds/logger.hpp"
@@ -127,75 +128,6 @@ void FillUserSaveArchivePath(uint64_t titleId, u32 (&outData)[3]) {
     outData[2] = static_cast<u32>(titleId >> 32);
 }
 
-std::string Utf16ZToUtf8(const u16* src, size_t maxUnits) {
-    std::string out;
-    for (size_t i = 0; i < maxUnits; ++i) {
-        u32 cp = src[i];
-        if (cp == 0) break;
-        if (cp >= 0xD800u && cp <= 0xDBFFu && (i + 1) < maxUnits) {
-            u32 lo = src[i + 1];
-            if (lo >= 0xDC00u && lo <= 0xDFFFu) {
-                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
-                ++i;
-            }
-        }
-        if (cp < 0x80u) {
-            out.push_back(static_cast<char>(cp));
-        } else if (cp < 0x800u) {
-            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-        } else if (cp < 0x10000u) {
-            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-        } else {
-            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
-            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-        }
-    }
-    return out;
-}
-
-std::vector<u16> Utf8ToUtf16Z(std::string_view s) {
-    std::vector<u16> out;
-    out.reserve(s.size() + 1);
-    size_t i = 0;
-    while (i < s.size()) {
-        u32 cp = static_cast<unsigned char>(s[i]);
-        if (cp < 0x80u) {
-            ++i;
-        } else if ((cp & 0xE0u) == 0xC0u && i + 1 < s.size()) {
-            cp = ((cp & 0x1Fu) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3Fu);
-            i += 2;
-        } else if ((cp & 0xF0u) == 0xE0u && i + 2 < s.size()) {
-            cp = ((cp & 0x0Fu) << 12) |
-                 ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 6) |
-                 (static_cast<unsigned char>(s[i + 2]) & 0x3Fu);
-            i += 3;
-        } else if ((cp & 0xF8u) == 0xF0u && i + 3 < s.size()) {
-            cp = ((cp & 0x07u) << 18) |
-                 ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 12) |
-                 ((static_cast<unsigned char>(s[i + 2]) & 0x3Fu) << 6) |
-                 (static_cast<unsigned char>(s[i + 3]) & 0x3Fu);
-            i += 4;
-        } else {
-            cp = '?';
-            ++i;
-        }
-        if (cp <= 0xFFFFu) {
-            out.push_back(static_cast<u16>(cp));
-        } else {
-            cp -= 0x10000u;
-            out.push_back(static_cast<u16>(0xD800u + (cp >> 10)));
-            out.push_back(static_cast<u16>(0xDC00u + (cp & 0x3FFu)));
-        }
-    }
-    out.push_back(0);
-    return out;
-}
-
 bool ExportArchiveDirRecursive(
     FS_Archive arch,
     const std::string& archDir,
@@ -228,10 +160,10 @@ bool ExportArchiveDirRecursive(
 
     uint32_t nonIgnoredChildren = 0;
     std::vector<u8> chunk(32 * 1024);
-    FS_DirectoryEntry entries[16]{};
+    std::vector<FS_DirectoryEntry> entries(16);
     for (;;) {
         u32 readCount = 0;
-        rc = FSDIR_Read(dir.handle, &readCount, 16, entries);
+        rc = FSDIR_Read(dir.handle, &readCount, 16, entries.data());
         if (R_FAILED(rc)) {
             outError = "FSDIR_Read failed enumerating save archive";
             return false;
@@ -239,8 +171,12 @@ bool ExportArchiveDirRecursive(
         if (readCount == 0) break;
 
         for (u32 i = 0; i < readCount; ++i) {
-            std::string ename = Utf16ZToUtf8(entries[i].name, 0x106);
-            if (ename.empty() || ename == "." || ename == "..") continue;
+            std::string ename = Utf16ZToUtf8(entries[i].name, std::size(entries[i].name));
+            if (ename == "." || ename == "..") continue;
+            if (ename.empty() || ename.find_first_of("/\\:") != std::string::npos) {
+                outError = "Invalid entry name in save archive";
+                return false;
+            }
             ++nonIgnoredChildren;
             std::string childPath = (archDir == "/") ? ("/" + ename) : (archDir + "/" + ename);
 
@@ -322,18 +258,22 @@ bool ClearArchiveRootContents(FS_Archive arch, std::string& outError) {
         }
         dir.open = true;
 
-        FS_DirectoryEntry entries[16]{};
+        std::vector<FS_DirectoryEntry> entries(16);
         for (;;) {
             u32 readCount = 0;
-            rc = FSDIR_Read(dir.handle, &readCount, 16, entries);
+            rc = FSDIR_Read(dir.handle, &readCount, 16, entries.data());
             if (R_FAILED(rc)) {
                 outError = "FSDIR_Read failed clearing save archive";
                 return false;
             }
             if (readCount == 0) break;
             for (u32 i = 0; i < readCount; ++i) {
-                std::string ename = Utf16ZToUtf8(entries[i].name, 0x106);
-                if (ename.empty() || ename == "." || ename == "..") continue;
+                std::string ename = Utf16ZToUtf8(entries[i].name, std::size(entries[i].name));
+                if (ename == "." || ename == "..") continue;
+                if (ename.empty() || ename.find_first_of("/\\:") != std::string::npos) {
+                    outError = "Invalid entry name in save archive";
+                    return false;
+                }
                 toDelete.push_back({std::string("/") + ename, (entries[i].attributes & FS_ATTRIBUTE_DIRECTORY) != 0});
             }
         }
@@ -707,7 +647,7 @@ std::vector<QuarantinedSaveEntry> ScanQuarantinedSaves(const std::string& sdRoot
         if (std::strncmp(ent->d_name, "._", 2) == 0) continue;
 
         std::string name(ent->d_name);
-        if (name.size() < 16) continue;
+        if (name.size() < 16 || name.ends_with(".part") || name.ends_with(".bak")) continue;
         std::string rawHex = name.substr(0, 16);
         uint64_t tid = 0;
         if (!ParseHex16(rawHex, tid)) continue;
@@ -883,7 +823,7 @@ bool PrepareCtr3dsSaveBeforeLaunch(
             outNeedsSharedConsent = true;
             outSharedOwnerDisplay = ownerFallbackDisp;
             if (entry.platform == PlatformKind::Slot1Cart || entry.mediaType == 2) {
-                outSharedReason = entry.productCode == "NTR-SLOT1"
+                outSharedReason = entry.productCode.starts_with("NTR-SLOT1")
                     ? "Slot-1 uses its own saves. Choose your player on the flashcart."
                     : "Slot-1 cartridge save is stored on the cart and shared with " + ownerFallbackDisp + ".";
             } else if (entry.platform == PlatformKind::Homebrew) {

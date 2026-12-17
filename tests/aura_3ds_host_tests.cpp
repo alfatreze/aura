@@ -1,3 +1,5 @@
+#include "aura3ds/bridge_runtime.hpp"
+#include "aura3ds/archive_names.hpp"
 #include "../ds-probe/source/probe.hpp"
 #include "aura3ds/ds_launch.hpp"
 #include <filesystem>
@@ -105,6 +107,9 @@ void TestLayoutsDrawerTogglesAndNdsBootstrap() {
     CHECK(ini.find("NDS_PATH = sd:") != std::string::npos);
     CHECK(ini.find("SAV_PATH = sd:") != std::string::npos);
     CHECK(ini.find("SAVE_PATH") == std::string::npos);
+    CHECK(!wide && ini.find("WIDESCREEN") == std::string::npos);
+    CHECK(ini.find("BOOST_CPU = -1") != std::string::npos);
+    CHECK(ini.find("BOOST_VRAM = 0") != std::string::npos);
     CHECK(ini.find(".sav1") != std::string::npos);
 
     std::string iniP2 = AuraController::BuildNdsBootstrapIni(*ctrl.SelectedTitle(), false, false, "alice002");
@@ -573,8 +578,12 @@ void TestTactileAudioShelvesSpotlightDayNightAndMemories() {
     ctrl.OnCartSlotTransition(false, true, &cart);
     CHECK(ctrl.State().cartSpotlight.has_value());
     CHECK(ctrl.State().cartSpotlight->name == "Pokemon Omega Ruby");
+    ctrl.State().pendingSharedLaunchConsent = PendingSharedLaunchConsent{cart, "Owner", "Game Card"};
+    ctrl.State().pendingLaunch = cart;
     ctrl.OnCartSlotTransition(true, false, nullptr);
     CHECK(!ctrl.State().cartSpotlight.has_value());
+    CHECK(!ctrl.State().pendingSharedLaunchConsent && !ctrl.State().pendingLaunch);
+    for (const auto& game : ctrl.State().library) CHECK(game.platform != PlatformKind::Slot1Cart);
 
     // Custom shelves creation + toggling + filtering + crash-safe JSON persistence
     size_t beforeCount = ctrl.State().shelves.size();
@@ -1921,7 +1930,7 @@ void TestWave4SaveIdentityTransferAndBootstrapTx() {
         CHECK(ini.find("SAV_PATH = sd:/_aura/p/alice002/nds/AMCE_e96525d0.sav\n") != std::string::npos);
     }
 
-    // 2. P0-11: TransferSelectedDsSaveToNextProfile archives newer dst to .prev.sav, verifies dst before move removal,
+    // 2. P0-11: TransferSelectedDsSaveToNextProfile archives newer dst to .prev_<time>.sav, verifies dst before move removal,
     //    migrates legacy CRC-8 source saves, and PrepareLatestRestorePreview / BackupTitleSaveAndExtData honor activeUid
     {
         const std::string sdRoot = "/tmp/aura_test_wave4_p011_" + pidStr;
@@ -1952,32 +1961,41 @@ void TestWave4SaveIdentityTransferAndBootstrapTx() {
         CHECK(aura_resolve_effective_ds_sav_path(false, "alice002", "NTR-AMCE", mkds.ndsPath.c_str(), aliceRel, sizeof(aliceRel)));
         const std::string ownerFull = JoinProfileSdPath(sdRoot, ownerRel);
         const std::string aliceFull = JoinProfileSdPath(sdRoot, aliceRel);
-        const std::string alicePrev = aliceFull + ".prev.sav";
+        auto previousSaves = [&]() {
+            std::vector<std::string> backups;
+            const auto prefix = std::filesystem::path(aliceFull).stem().string() + ".prev_";
+            for (const auto& path : std::filesystem::directory_iterator(std::filesystem::path(aliceFull).parent_path())) {
+                if (path.path().filename().string().starts_with(prefix)) {
+                    backups.push_back(aura::swap_detail::ReadTextFile(path.path().string()));
+                }
+            }
+            std::sort(backups.begin(), backups.end());
+            return backups;
+        };
 
         aura::swap_detail::EnsureDirTree(ownerFull.substr(0, ownerFull.find_last_of('/')));
         aura::swap_detail::EnsureDirTree(aliceFull.substr(0, aliceFull.find_last_of('/')));
         CHECK(aura_atomic_write_bytes(ownerFull.c_str(), "OWNER_V1", 8));
         CHECK(aura_atomic_write_bytes(aliceFull.c_str(), "ALICE_NEWER_SAVE", 16));
 
-        // Copy: archives Alice's existing different .sav to <dst>.prev.sav before replacing
+        // Copy: archives Alice's existing different .sav to <dst>.prev_<time>.sav before replacing
         CHECK(ctrl.TransferSelectedDsSaveToNextProfile(false));
         CHECK(aura_fs_file_exists(ownerFull.c_str()));
         CHECK(aura::swap_detail::ReadTextFile(ownerFull) == "OWNER_V1");
         CHECK(aura::swap_detail::ReadTextFile(aliceFull) == "OWNER_V1");
-        CHECK(aura_fs_file_exists(alicePrev.c_str()));
-        CHECK(aura::swap_detail::ReadTextFile(alicePrev) == "ALICE_NEWER_SAVE");
+        CHECK(previousSaves() == std::vector<std::string>{"ALICE_NEWER_SAVE"});
 
-        // Move: archives Alice's existing .sav to .prev.sav, verifies destination, and removes source
+        // Move: archives Alice's existing .sav to .prev_<time>.sav, verifies destination, and removes source
         CHECK(aura_atomic_write_bytes(ownerFull.c_str(), "OWNER_V2_MOVE", 13));
         CHECK(aura_atomic_write_bytes(aliceFull.c_str(), "ALICE_PRE_MOVE", 14));
         CHECK(ctrl.TransferSelectedDsSaveToNextProfile(true));
         CHECK(!aura_fs_file_exists(ownerFull.c_str()));
         CHECK(aura::swap_detail::ReadTextFile(aliceFull) == "OWNER_V2_MOVE");
-        CHECK(aura::swap_detail::ReadTextFile(alicePrev) == "ALICE_PRE_MOVE");
+        CHECK((previousSaves() == std::vector<std::string>{"ALICE_NEWER_SAVE","ALICE_PRE_MOVE"}));
 
         // Legacy CRC-8 source migration when canonical FNV-32 source does not exist
         std::remove(aliceFull.c_str());
-        std::remove(alicePrev.c_str());
+
         char legacyRel[256]{};
         CHECK(aura_resolve_legacy_crc8_save("alice002", "NTR-AMCE", mkds.ndsPath.c_str(), legacyRel, sizeof(legacyRel)));
         const std::string legacyFull = JoinProfileSdPath(sdRoot, legacyRel);
@@ -3423,6 +3441,106 @@ void TestDualRead() {
     ++gPassed;
 }
 
+void TestAuditRegressions() {
+    using namespace aura3ds;
+    namespace fs = std::filesystem;
+    char pattern[] = "/tmp/aura-safety-XXXXXX";
+    const auto temp = mkdtemp(pattern);
+    CHECK(temp != nullptr);
+    if (!temp) return;
+    const std::string root(temp);
+    std::vector<TitleEntry> titles(1);
+    auto& t = titles[0];
+    t.titleId = 0x000400000011C500ULL;
+    for (const bool owner : {true,false}) {
+        const std::string uid = owner ? "owner001" : "test0001";
+        t.favorite = true;
+        t.playCount = 99;
+        t.playMinutes = 44;
+        CHECK(LoadProfileFavorites(root, uid, owner, titles));
+        CHECK(LoadProfilePlaytime(root, uid, titles));
+        CHECK(!t.favorite && !t.playMinutes && !t.playCount);
+        t.favorite = true;
+        t.playCount = 1;
+        CHECK(SaveProfileFavorites(root, uid, owner, titles));
+        CHECK(SaveProfilePlaytime(root, uid, titles));
+        t.favorite = false;
+        t.playCount = 0;
+        CHECK(LoadProfileFavorites(root, uid, owner, titles) && t.favorite);
+        CHECK(LoadProfilePlaytime(root, uid, titles) && t.playCount == 1);
+        std::ofstream(JoinProfileSdPath(root, aura::ProfilePaths::PlaytimePath(uid))) << "bad";
+        CHECK(!LoadProfilePlaytime(root, uid, titles));
+        CHECK(!SaveProfilePlaytime(root, uid, titles));
+    }
+    const auto ribbons = root+"/ribbons.json";
+    t.ribbon = aura::BacklogRibbon::Playing;
+    CHECK(LoadBacklogRibbons(titles, ribbons.c_str()) && t.ribbon == aura::BacklogRibbon::None);
+    t.ribbon = aura::BacklogRibbon::Playing;
+    CHECK(SaveBacklogRibbons(titles, ribbons.c_str()));
+    t.ribbon = aura::BacklogRibbon::None;
+    CHECK(LoadBacklogRibbons(titles, ribbons.c_str()) && t.ribbon == aura::BacklogRibbon::Playing);
+    AuraController ctrl;
+    ctrl.SetLibrary(titles);
+    CHECK(ctrl.RequestLaunchSelected());
+    CHECK(ctrl.SelectedTitle()->playCount == 1);
+    ctrl.RecordPreparedLaunch(t);
+    CHECK(ctrl.SelectedTitle()->playCount == 2);
+    CHECK(AuraController::FormatPlayHours(0) == "Time unavailable");
+    CHECK(AuraController::FormatPlayHours(17) == "17m");
+    CHECK(AuraController::FormatPlayHours(98) == "1h 38m");
+    ctrl.State().library.emplace_back();
+    CHECK(ctrl.GetRankedTitles().size() == 1);
+    ctrl.State().library.back().playMinutes = 90;
+    CHECK(ctrl.GetRankedTitles().size() == 2 && ctrl.GetRankedTitles()[0] == 1);
+    ctrl.State().libraryIsDemo = true;
+    CHECK(ctrl.GetRankedTitles().empty());
+    ctrl.State().libraryIsDemo = false;
+    ctrl.State().playtimeOverlayLoaded = false;
+    CHECK(ctrl.GetRankedTitles().empty());
+    uint8_t header[0x160]{};
+    char id1[32]{}, id2[32]{};
+    CHECK(!LegacyCartIdentity(header, sizeof(header), id1, sizeof(id1)));
+    std::memcpy(header+12, "ABCD", 4);
+    CHECK(LegacyCartIdentity(header, sizeof(header), id1, sizeof(id1)));
+    header[0x15e] = 4;
+    CHECK(LegacyCartIdentity(header, sizeof(header), id2, sizeof(id2)));
+    CHECK(std::strcmp(id1, id2) != 0);
+
+    const std::string live = root+"/config", backup = root+"/copy", journal = root+"/tx", pending = root+"/pending";
+    std::ofstream(live) << "";
+    std::ofstream(backup) << "";
+    CHECK(aura::RestoreNdsBootstrapIniTx(live,backup,journal) == aura::BootstrapRestoreStatus::Clean);
+    CHECK(!fs::exists(backup));
+    std::ofstream(backup) << "other";
+    CHECK(aura::RestoreNdsBootstrapIniTx(live,backup,journal) == aura::BootstrapRestoreStatus::FailedPreserveEvidence);
+    CHECK(fs::file_size(backup) == 5 && fs::file_size(live) == 0);
+    fs::remove(backup);
+    std::ofstream(pending) << "temporary";
+    std::string error;
+    CHECK(!aura::StageNdsBootstrapIniTx(pending,live,backup,root+"/missing/tx","test",error));
+    CHECK(!fs::exists(backup));
+    CHECK(aura::StageNdsBootstrapIniTx(pending,live,backup,journal,"test",error));
+    CHECK(aura::RestoreNdsBootstrapIniTx(live,backup,journal) == aura::BootstrapRestoreStatus::RestoredOriginal);
+    CHECK(fs::file_size(live) == 0);
+
+    unsigned char image[] = "sd:/_pico/picoLoader7.bin\0/_pico/picoLoader9.bin\0/_pico/other.bin";
+    CHECK(!aura_bridge::RouteLoaderFiles(image, 30) && std::strstr(reinterpret_cast<char*>(image), "/_pico/"));
+    CHECK(aura_bridge::RouteLoaderFiles(image, sizeof(image)));
+    const char expected[] = "sd:/_aura/picoLoader7.bin\0/_aura/picoLoader9.bin\0/_pico/other.bin";
+    CHECK(std::memcmp(image,expected,sizeof(expected))==0);
+    CHECK(aura_bridge::FreshRequest(100,190));
+    CHECK(!aura_bridge::FreshRequest(100,191) && !aura_bridge::FreshRequest(100,99));
+    const auto unicode = Utf8ToUtf16Z("保存é.bin");
+    CHECK(Utf16ZToUtf8(unicode.data(), unicode.size()) == "保存é.bin");
+    CHECK(!SaveLibraryIndex(root+"/oversize", 0, std::vector<TitleEntry>(4097)));
+    const auto save = root + "/demo.sav";
+    const auto longPath = "/" + std::string(220, 'a') + "/" + std::string(100, 'b') + ".nds";
+    CHECK(aura_check_or_bind_ds_save_rom(save.c_str(),longPath.c_str(),true)==AURA_BIND_OK_NEW);
+    CHECK(aura_check_or_bind_ds_save_rom(save.c_str(),longPath.c_str(),false)==AURA_BIND_OK_MATCH);
+    fs::remove_all(root);
+    ++gPassed;
+}
+
 void TestDirectDsLaunch() {
     using namespace aura3ds;
     namespace fs = std::filesystem;
@@ -3496,6 +3614,7 @@ void TestDirectDsLaunch() {
 int main() {
     TestDualRead();
     TestDirectDsLaunch();
+    TestAuditRegressions();
     TestOver300TitlesBypassAndFilters();
     TestLayoutsDrawerTogglesAndNdsBootstrap();
     TestGiftUnwrapThemesAnd3DDepth();

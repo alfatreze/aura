@@ -23,7 +23,9 @@ COMPDB		?= 0
 # -----------------
 
 SOURCEDIRS	?= arm9/source
-INCLUDEDIRS	?= arm9/source ../../lumen/common ../../aura-core/include
+AURA_CORE_DIR ?= ../../aura-core
+LUMEN_DIR ?= ../../lumen
+INCLUDEDIRS	?= arm9/source $(LUMEN_DIR)/common $(AURA_CORE_DIR)/include
 GFXDIRS		?=
 BINDIRS		?=
 AUDIODIRS	?=

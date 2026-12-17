@@ -3,6 +3,7 @@
 #include "aura/nds_bootstrap_tx.hpp"
 #include "aura3ds/cia_installer.hpp"
 #include "aura3ds/launcher.hpp"
+#include "version.hpp"
 #include "aura3ds/logger.hpp"
 #include "aura3ds/memories.hpp"
 #include "aura3ds/net_receiver.hpp"
@@ -165,6 +166,8 @@ int main(int, char**) {
         APT_SetAppCpuTimeLimit(30);
     }
 
+    aura3ds::AuraLog(aura3ds::LogLevel::Info, isNew3ds ? "AURA.boot_n3ds" : "AURA.boot_o3ds");
+    aura3ds::AuraLog(aura3ds::LogLevel::Info, "AURA.version_" AURA_BUILD_REVISION);
     const aura3ds::HardwareProfile hw = aura3ds::HardwareProfile::ForHardware(isNew3ds);
     aura3ds::AuraLog(
         aura3ds::LogLevel::Info,
@@ -1557,14 +1560,7 @@ int main(int, char**) {
                         }
                         std::string err;
                         if (aura3ds::PrepareLaunchTitle(target, controller.ActiveProfile(), err)) {
-                            if (target.platform == aura3ds::PlatformKind::NdsSd) {
-                                for (auto& game : controller.State().library) {
-                                    if (game.platform == target.platform && game.ndsPath == target.ndsPath) {
-                                        ++game.playCount;
-                                        break;
-                                    }
-                                }
-                            }
+                            controller.RecordPreparedLaunch(target);
                             controller.State().shouldExit = true;
                         } else {
                             aura::ClearAuraCtrLaunchSession("sdmc:");

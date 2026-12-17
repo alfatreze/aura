@@ -68,6 +68,7 @@ void ApplySavedFavorites(std::vector<TitleEntry>& titles);
 void SaveFavorites(const std::vector<TitleEntry>& titles);
 
 /// @brief Probes the currently inserted Slot-1 cartridge (if any) without a full library rescan.
+bool LegacyCartIdentity(const uint8_t* header, size_t size, char* out, size_t capacity);
 bool TryScanInsertedCart(TitleEntry& outCart);
 
 /// @brief Loads & saves /_aura/backlog.json atomically (.part -> rename) per backlog.schema.json.

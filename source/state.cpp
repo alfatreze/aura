@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <ctime>
 #include <cstdio>
 #include <sstream>
 #include <sys/stat.h>
@@ -138,8 +139,13 @@ bool AuraController::SwitchActiveProfile(const std::string& uid8, const std::str
     const bool changingUser = (oldActive.uid8 != target.uid8);
 
     if (changingUser && !_state.profileSdRoot.empty()) {
-        SaveProfileFavorites(_state.profileSdRoot, oldActive.uid8, oldActive.isOwner, _state.library);
-        SaveProfilePlaytime(_state.profileSdRoot, oldActive.uid8, _state.library);
+        if ((_state.favoritesOverlayLoaded && !SaveProfileFavorites(
+                _state.profileSdRoot, oldActive.uid8, oldActive.isOwner, _state.library)) ||
+            (_state.playtimeOverlayLoaded && !SaveProfilePlaytime(
+                _state.profileSdRoot, oldActive.uid8, _state.library))) {
+            ShowToast("Could not save your profile. Check the SD card.");
+            return false;
+        }
     }
 
     _state.profilesManifest.activeUid = target.uid8;
@@ -158,10 +164,12 @@ bool AuraController::SwitchActiveProfile(const std::string& uid8, const std::str
     }
 
     if (changingUser && !_state.profileSdRoot.empty()) {
-        if (!LoadProfileFavorites(_state.profileSdRoot, target.uid8, target.isOwner, _state.library)) {
+        _state.favoritesOverlayLoaded = LoadProfileFavorites(_state.profileSdRoot, target.uid8, target.isOwner, _state.library);
+        if (!_state.favoritesOverlayLoaded) {
             for (auto& t : _state.library) t.favorite = false;
         }
-        if (!LoadProfilePlaytime(_state.profileSdRoot, target.uid8, _state.library)) {
+        _state.playtimeOverlayLoaded = LoadProfilePlaytime(_state.profileSdRoot, target.uid8, _state.library);
+        if (!_state.playtimeOverlayLoaded) {
             for (auto& t : _state.library) {
                 t.playCount = 0;
                 t.playMinutes = 0;
@@ -450,14 +458,29 @@ bool AuraController::CopyOrMoveDsSaveBetweenProfiles(
     if (aura_fs_file_exists(dstFull.c_str())) {
         std::string dstSha;
         const bool haveDstSha = aura::ComputeFileSha256Hex(dstFull, dstSha);
-        if (!haveDstSha || dstSha != srcSha) {
-            const std::string prevPath = dstFull + ".prev.sav";
-            if (!aura_atomic_copy_file(dstFull.c_str(), prevPath.c_str())) {
-                outError = "Failed archiving existing destination .sav to .prev.sav";
+        if (!haveDstSha) {
+            outError = "Cannot verify the existing destination save";
+            return false;
+        }
+        if (dstSha != srcSha) {
+            const auto stem = dstFull.ends_with(".sav") ? dstFull.substr(0, dstFull.size() - 4) : dstFull;
+            const auto base = stem + ".prev_" + std::to_string(std::time(nullptr));
+            std::string prevPath;
+            for (unsigned attempt = 0; attempt < 1024; ++attempt) {
+                const auto next = base + (attempt ? "_" + std::to_string(attempt) : "") + ".sav";
+                if (aura_fs_probe_file(next.c_str()) == AURA_PROBE_ABSENT &&
+                    aura_fs_probe_file((next + ".part").c_str()) == AURA_PROBE_ABSENT &&
+                    aura_fs_probe_file((next + ".bak").c_str()) == AURA_PROBE_ABSENT) {
+                    prevPath = next;
+                    break;
+                }
+            }
+            if (prevPath.empty() || !aura_atomic_copy_file(dstFull.c_str(), prevPath.c_str())) {
+                outError = "Failed archiving existing destination save";
                 return false;
             }
             std::string prevSha;
-            if (haveDstSha && (!aura::ComputeFileSha256Hex(prevPath, prevSha) || prevSha != dstSha)) {
+            if (!aura::ComputeFileSha256Hex(prevPath, prevSha) || prevSha != dstSha) {
                 outError = "Archived .prev.sav verification mismatch";
                 return false;
             }
@@ -485,6 +508,13 @@ bool AuraController::CopyOrMoveDsSaveBetweenProfiles(
         if (std::remove(srcFull.c_str()) != 0) {
             outError = "Copied save, but failed removing source .sav";
             return false;
+        }
+        if (!fromProf->isOwner) {
+            const auto meta = srcFull + ".meta";
+            if (aura_fs_file_exists(meta.c_str()) && std::remove(meta.c_str()) != 0) {
+                outError = "Save moved. The old ROM binding could not be removed.";
+                return false;
+            }
         }
     }
 
@@ -1028,6 +1058,14 @@ void AuraController::OnCartSlotTransition(bool prevInserted, bool nowInserted, c
     } else if (prevInserted && !nowInserted) {
         _state.dsChoice.reset();
         _state.cartSpotlight.reset();
+        if (_state.pendingLaunch && _state.pendingLaunch->platform == PlatformKind::Slot1Cart)
+            _state.pendingLaunch.reset();
+        if (_state.pendingSharedLaunchConsent && _state.pendingSharedLaunchConsent->target.platform == PlatformKind::Slot1Cart)
+            _state.pendingSharedLaunchConsent.reset();
+        _state.sharedLaunchConsented = false;
+        _state.freshSaveConsented = false;
+        std::erase_if(_state.library, [](const auto& e) { return e.platform == PlatformKind::Slot1Cart; });
+        RebuildFilter();
         ShowToast("Cartridge ejected");
     }
 }
@@ -1098,9 +1136,9 @@ void AuraController::ToggleAudioMute() {
 bool AuraController::TogglePatchOrWide() {
     TitleEntry* t = SelectedTitleMutable();
     if (!t) return false;
+    if (t->platform == PlatformKind::NdsSd || t->platform == PlatformKind::Slot1Cart) return false;
     t->lumaPatchOrWide = !t->lumaPatchOrWide;
-    bool isDs = (t->platform == PlatformKind::NdsSd || t->platform == PlatformKind::Slot1Cart);
-    ShowToast((isDs ? "nds-bootstrap Widescreen: " : "Luma Game Patch: ") + std::string(t->lumaPatchOrWide ? "On" : "Off"));
+    ShowToast("Luma Game Patch: " + std::string(t->lumaPatchOrWide ? "On" : "Off"));
     return t->lumaPatchOrWide;
 }
 
@@ -1271,8 +1309,10 @@ void AuraController::SetPenColor(uint8_t colorIdx) {
 }
 
 std::vector<size_t> AuraController::GetRankedTitles() const {
-    std::vector<size_t> indices(_state.library.size());
-    for (size_t i = 0; i < _state.library.size(); ++i) indices[i] = i;
+    std::vector<size_t> indices;
+    if (!_state.playtimeOverlayLoaded || _state.libraryIsDemo) return indices;
+    for (size_t i = 0; i < _state.library.size(); ++i)
+        if (_state.library[i].playCount || _state.library[i].playMinutes) indices.push_back(i);
     std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
         const auto& ta = _state.library[a];
         const auto& tb = _state.library[b];
@@ -1386,16 +1426,25 @@ bool AuraController::RequestLaunchSelected() {
     if (t->platform == PlatformKind::NdsSd) {
         auto route = ReadDsRoute(_state.profileSdRoot);
         TitleEntry card;
-        if (route != DsRoute::Aura && TryScanInsertedCart(card) && card.productCode == "NTR-SLOT1") {
+        if (route != DsRoute::Aura && TryScanInsertedCart(card) && card.productCode.starts_with("NTR-SLOT1-")) {
             _state.dsChoice = DsChoice{*t, card, route == DsRoute::Card};
             return true;
         }
-    } else {
-        t->playCount += 1;
     }
     _state.pendingLaunch = *t;
     ShowToast("Launching " + t->name + "...");
     return true;
+}
+
+void AuraController::RecordPreparedLaunch(const TitleEntry& target) {
+    for (auto& game : _state.library) {
+        if (game.platform == target.platform && game.mediaType == target.mediaType &&
+            game.titleId == target.titleId && game.ndsPath == target.ndsPath &&
+            game.homebrewPath == target.homebrewPath && game.productCode == target.productCode) {
+            if (game.playCount < UINT32_MAX) ++game.playCount;
+            return;
+        }
+    }
 }
 
 void AuraController::RequestInstallSelectedCia(bool deleteAfter) {
@@ -1563,9 +1612,9 @@ std::string AuraController::BuildNdsBootstrapIniWithSavePath(
         << "LANGUAGE = -1\n"
         << "CONSOLE_MODEL = 2\n"
         << "DSI_MODE = 0\n"
-        << "BOOST_CPU = 1\n"
-        << "BOOST_VRAM = 1\n"
-        << "WIDESCREEN = " << (widescreen ? 1 : 0) << "\n";
+        << "BOOST_CPU = -1\n"
+        << "BOOST_VRAM = 0\n";
+    (void)widescreen; // Preserved for older callers, unsupported without patch files.
     return oss.str();
 }
 
@@ -1612,6 +1661,8 @@ std::string AuraController::FormatBytesHuman(uint64_t bytes) {
 }
 
 std::string AuraController::FormatPlayHours(uint32_t minutes) {
+    if (!minutes) return "Time unavailable";
+    if (minutes < 60) return std::to_string(minutes) + "m";
     char buf[32];
     uint32_t h = minutes / 60;
     uint32_t m = minutes % 60;

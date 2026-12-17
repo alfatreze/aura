@@ -876,7 +876,9 @@ void DrawTopScreenForEye(
         }
         if (sel) {
             DrawTextC2DFit(buf, font, 200, 168, 360.0f, 0.56f, ToC2D(txt), C2D_AlignCenter, sel->name.c_str());
-            std::string subLine = sel->publisher + " · " + AuraController::FormatPlayHours(sel->playMinutes);
+            std::string subLine = sel->publisher;
+            if (st.playtimeOverlayLoaded && !st.libraryIsDemo)
+                subLine += " · " + AuraController::FormatPlayHours(sel->playMinutes);
             DrawTextC2DFit(buf, font, 200, 192, 360.0f, 0.44f, ToC2D(sub), C2D_AlignCenter, subLine.c_str());
         }
     } else if (st.view == AppView::AuraInstaller) {
@@ -980,32 +982,39 @@ void DrawTopScreenForEye(
             DrawTextC2D(buf, font, cx + 54, 174, 0.42f, ToC2D(sub), C2D_AlignCenter, cards[i].label);
         }
     } else if (st.view == AppView::ActivityLog) {
-        // Glowing 14-day play chart + 3 summary stat cards
+        // A profile records cumulative counts, with minutes only where available.
+        // Date buckets cannot be reconstructed from these totals.
+        const bool available = st.playtimeOverlayLoaded && !st.libraryIsDemo;
+        uint64_t launches = 0, minutes = 0;
+        size_t activeTitles = 0, timedTitles = 0;
+        if (available) {
+            for (const auto& game : st.library) {
+                launches += game.playCount;
+                minutes += game.playMinutes;
+                if (game.playCount || game.playMinutes) ++activeTitles;
+                if (game.playMinutes) ++timedTitles;
+            }
+        }
         DrawRoundedRect(24, 40, 352, 110, 14, cardBg);
         DrawRoundedOutline(24, 40, 352, 110, 14, 1.2f, cardBorder);
-        DrawTextC2D(buf, font, 38, 48, 0.48f, ToC2D(txt), C2D_AlignLeft, "14-Day Activity Chart");
+        const auto heading = controller.ActiveProfile().displayName + " · This library";
+        DrawTextC2DFit(buf, font, 200, 49, 318, 0.46f, ToC2D(sub), C2D_AlignCenter, heading.c_str());
+        const std::string headline = !available ? "Activity unavailable" :
+            !activeTitles ? "No recorded activity" : launches ?
+                std::to_string(launches) + (launches == 1 ? " launch" : " launches") : "No recorded launches";
+        DrawTextC2DFit(buf, font, 200, 74, 320, 0.76f, ToC2D(accInk), C2D_AlignCenter, headline.c_str());
+        const auto caption = !available ? "Check the profile and SD card." :
+            !minutes ? "Play time unavailable" : "Only reported play time is included.";
+        DrawTextC2DFit(buf, font, 200, 117, 320, 0.43f, ToC2D(sub), C2D_AlignCenter, caption);
 
-        uint32_t totalMins = 0;
-        size_t favCount = 0;
-        for (const auto& t : st.library) {
-            totalMins += t.playMinutes;
-            if (t.favorite) ++favCount;
-        }
-        static constexpr float kBars[14] = {0.22f, 0.45f, 0.18f, 0.68f, 0.85f, 0.40f, 0.55f, 0.92f, 0.62f, 0.35f, 0.78f, 1.0f, 0.64f, 0.48f};
-        for (int b = 0; b < 14; ++b) {
-            float bh = std::max(8.0f, 58.0f * kBars[b]);
-            float bx = 42.0f + b * 23.0f;
-            float by = 138.0f - bh;
-            DrawRoundedRect(bx, by, 14.0f, bh, 4.0f, (b >= 11) ? ToC2D(accInk) : ToC2D(st.theme.primaryColor, 165));
-        }
-
-        char totH[32];
-        std::snprintf(totH, sizeof(totH), "%u hrs", static_cast<unsigned>(totalMins / 60));
         struct SCard { const char* lbl; std::string v; };
+        const auto duration = !minutes ? std::string("Unavailable") :
+            minutes < 60 ? std::to_string(minutes) + "m" :
+            std::to_string(minutes / 60) + "h " + std::to_string(minutes % 60) + "m";
         SCard cards[3] = {
-            {"Total Time", totH},
-            {"Library", std::to_string(st.library.size())},
-            {"Favorites", std::to_string(favCount)},
+            {"Recorded time", duration},
+            {"Active titles", available ? std::to_string(activeTitles) : "—"},
+            {"Titles timed", available ? std::to_string(timedTitles) : "—"},
         };
         for (int i = 0; i < 3; ++i) {
             float cx = 24.0f + i * 120.0f;
@@ -1140,10 +1149,10 @@ void DrawTopScreenForEye(
         DrawTextC2DFit(buf, font, 92, 175, 274.0f, 0.42f, ToC2D(sub), C2D_AlignLeft, linePub.c_str());
 
         char stats[96];
-        std::snprintf(stats, sizeof(stats), "%u× · %s · %s",
-            static_cast<unsigned>(sel->playCount),
-            AuraController::FormatPlayHours(sel->playMinutes).c_str(),
-            FormatSaveSlotLabel(sel->saveSlot).c_str());
+        const std::string activity = st.playtimeOverlayLoaded && !st.libraryIsDemo
+            ? std::to_string(sel->playCount) + "× · " + AuraController::FormatPlayHours(sel->playMinutes)
+            : "Activity unavailable";
+        std::snprintf(stats, sizeof(stats), "%s · %s", activity.c_str(), FormatSaveSlotLabel(sel->saveSlot).c_str());
         const float statsW = (sel->ribbon != aura::BacklogRibbon::None) ? 182.0f : 276.0f;
         DrawRoundedRect(92, 197, statsW, 20, 10, pillBg);
         DrawTextInBox(buf, font, 92, 197, statsW, 20, 0.40f, ToC2D(sub), C2D_AlignLeft, stats, 8.0f);
@@ -1414,8 +1423,9 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
                 sel->favorite ? "Favorite: Pinned (X)" : "Favorite: Off (X)",
                 ribLine,
                 shelfRow.c_str(),
+                sel->platform == PlatformKind::Slot1Cart ? "Launch from Slot-1" :
                 (sel->platform == PlatformKind::NdsSd)
-                    ? (sel->lumaPatchOrWide ? "nds-bootstrap Wide: On" : "nds-bootstrap Wide: Off")
+                    ? "DS loader: nds-bootstrap"
                     : (sel->lumaPatchOrWide ? "Luma Game Patch: On" : "Luma Game Patch: Off"),
                 "(i) Saves, IDs & Uninstall >",
             };
@@ -1677,11 +1687,16 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             DrawTextC2DFit(buf, font, cx, cy + 16, 82.0f, 0.43f, ToC2D(txt), C2D_AlignCenter, kTiles[i].title);
         }
     } else if (st.view == AppView::ActivityLog) {
-        DrawTextC2D(buf, font, 14, 9, 0.50f, ToC2D(txt), C2D_AlignLeft, "Top Ranked Titles");
+        DrawTextC2D(buf, font, 14, 9, 0.50f, ToC2D(txt), C2D_AlignLeft, "Recorded activity");
         DrawRoundedRect(250, 6, 60, 24, 12, pillBg);
         DrawTextInBox(buf, font, 250, 6, 60, 24, 0.42f, ToC2D(sub), C2D_AlignCenter, "Back", 4.0f);
 
         auto ranked = controller.GetRankedTitles();
+        if (ranked.empty()) {
+            const bool available = st.playtimeOverlayLoaded && !st.libraryIsDemo;
+            DrawTextC2DFit(buf, font, 160, 102, 280, 0.46f, ToC2D(sub), C2D_AlignCenter,
+                available ? "No activity for this profile yet." : "Activity unavailable for this profile.");
+        }
         for (size_t r = 0; r < 4 && r < ranked.size(); ++r) {
             const auto& item = st.library[ranked[r]];
             float ry = 36.0f + r * 42.0f;
@@ -1690,7 +1705,8 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             DrawIconTileContent(item, 18, ry + 5.5f, 28, iconCache, buf, font, st.floatTimeSec);
             DrawTextC2DFit(buf, font, 54, ry + 3, 210.0f, 0.45f, ToC2D(txt), C2D_AlignLeft, item.name.c_str());
             DrawTextC2DFit(buf, font, 54, ry + 21, 210.0f, 0.39f, ToC2D(sub), C2D_AlignLeft,
-                (AuraController::FormatPlayHours(item.playMinutes) + " · " + std::to_string(item.playCount) + "x").c_str());
+                (AuraController::FormatPlayHours(item.playMinutes) + " · " + std::to_string(item.playCount) +
+                 (item.playCount == 1 ? " launch" : " launches")).c_str());
             DrawTextC2D(buf, font, 298, ry + 12, 0.40f, ToC2D(accInk), C2D_AlignRight, ">");
         }
         DrawRoundedRect(12, 206, 296, 26, 13, pillBg);

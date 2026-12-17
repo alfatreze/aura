@@ -1,10 +1,11 @@
+AURA_CORE_DIR ?= ../aura-core
 CXX ?= clang++
-CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude -I../aura-core/include
+CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude -I"$(AURA_CORE_DIR)/include"
 
 SRCS := source/ds_launch.cpp source/state.cpp source/renderer.cpp source/profile_store.cpp source/qr_scanner.cpp source/net_receiver.cpp source/icon_cache.cpp source/cia_installer.cpp source/title_scanner.cpp source/logger.cpp source/save_manager.cpp source/save_profile_swap.cpp source/audio_engine.cpp source/swkbd_helper.cpp source/memories.cpp source/backdrop_fx_loader.cpp tests/aura_3ds_host_tests.cpp
 OBJS := $(patsubst %.cpp,tests/build/obj/%.o,$(SRCS))
 DEPS := $(OBJS:.o=.d)
-CORE_HDRS := $(wildcard ../aura-core/include/aura/*.h ../aura-core/include/aura/*.hpp)
+CORE_HDRS := $(wildcard $(AURA_CORE_DIR)/include/aura/*.h $(AURA_CORE_DIR)/include/aura/*.hpp)
 APP_HDRS := $(wildcard include/aura3ds/*.hpp)
 
 .PHONY: all test clean
