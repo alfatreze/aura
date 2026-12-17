@@ -142,6 +142,7 @@ int main(int, char**) {
 
     aura3ds::AuraLog(aura3ds::LogLevel::Info, !modelKnown ? "AURA.boot_unknown" : isNew3ds ? "AURA.boot_n3ds" : "AURA.boot_o3ds");
     aura3ds::AuraLog(aura3ds::LogLevel::Info, "AURA.version_" AURA_BUILD_REVISION);
+    aura3ds::AuraLog(aura3ds::LogLevel::Info, "AURA.release_" AURA_RELEASE_VERSION);
     const aura3ds::HardwareProfile hw = aura3ds::HardwareProfile::ForHardware(isNew3ds);
     aura3ds::AuraLog(
         aura3ds::LogLevel::Info,
