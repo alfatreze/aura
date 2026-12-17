@@ -38,7 +38,8 @@ The per-profile launch count records accepted launch preparations. It cannot pro
 
 ## Hardware checks still required
 
-- Verify the CTR and TWL clocks agree, test an expired or aborted request, and confirm the flashcart probe still distinguishes the two volumes.\n- Verify GodMode9 conversion, bridge installation and cold start from both Aura entry points.
+- Verify the CTR and TWL clocks agree, test an expired or aborted request, and confirm the flashcart probe still distinguishes the two volumes.
+- Verify GodMode9 conversion, bridge installation and cold start from both Aura entry points.
 - With no cartridge, launch twice and confirm progress in the same slot. Repeat under a second player and check owner data remains unchanged.
 - Start with a pre-existing global INI. Reopen Aura and compare its restored bytes. Repeat without an INI.
 - Insert a DS flashcart and check A, X, B, card removal, and the active player in Aura Lite. Repeat with a retail DS game and a 3DS game.
@@ -48,7 +49,7 @@ The per-profile launch count records accepted launch preparations. It cannot pro
 
 Build with make -C ds-probe and make -C twl-bridge. The two binaries share one reader. A standalone launch from the flashcart can inherit a DLDI driver. A console launch from an installed bridge usually lacks one. This test deliberately measures what the launch environment exposes. It does not initialize a cold cartridge with a private driver or perform raw bus commands. A failed console test alone cannot establish that a dedicated adapter would fail.
 
-With both cards in the same 3DS, run AuraProbe.nds from the flashcart, then run the installed updated bridge directly from HOME with X held down. Start with no pending launch request. The test only checks directories and boot markers. It prints a code and creates no files. The first path needs DSi mode to see the console SD. Enter both codes in Lens DEV under Help & diagnostics. A missing driver or DS-only mode is a useful result.
+With both cards in the same 3DS, run AuraProbe.nds from the flashcart, then run the installed updated bridge directly from HOME with X held down. Start with no pending launch request. The first test checks directories and boot markers. Press A after a stable, distinct DSpico result in TWL mode to compare games and main saves. The scan covers the top level of /roms/nds and /nds. It uses unique matching DS headers including revision, skips guest, legacy and ambiguous paths and checks adjacent main saves only. Press B to cancel. A change to the roots invalidates the result. It prints a code and creates no files. The first path needs DSi mode to see the console SD. Enter both codes in Lens DEV under Help & diagnostics. A missing driver or DS-only mode is a useful result.
 
 D1 codes contain flags and CRC-8 with seed D1 and polynomial 07, high byte first. Bits 0 to 9 mean bridge entry, TWL mode, readable Slot-1 driver, PICO driver ID, console root, cart root, console FIRM marker, cart loader marker, distinct volumes and repeatable read. No byte values from the media are exported. The checksum catches transcription mistakes and does not authenticate a device.
 

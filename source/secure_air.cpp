@@ -4,6 +4,9 @@
 #include "aura3ds/homebrew_link.hpp"
 #include "aura3ds/backup_link.hpp"
 #include "aura/aura_atomic_fs.h"
+#include "aura/nds_banner.hpp"
+#include "aura/portrait.hpp"
+#include "aura/profiles.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -177,8 +180,37 @@ bool player(View path,View& rest){
     rest=path.size()>id.size()?path.substr(id.size()+1):View{};
     return true;
 }
+// Do not treat a portrait as a generic picture path. Only an exact canonical
+// UID plus the fixed profile filename (and one transaction suffix) qualifies.
+View portraitOwner(View path) {
+    path=bare(path);
+    if(path.size()!=8+8+13 || !path.starts_with("_aura/p/") ||
+       !path.ends_with("/portrait.bin"))return {};
+    auto id=path.substr(8,8);
+    return id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789")==View::npos ? id : View{};
+}
+bool validPortraitFile(const std::string& path,View id){
+    // Lens publishes the manifest before its optional portraits. Consult disk
+    // because the renderer intentionally keeps its previous snapshot until close.
+    const std::string manifest=root+"_aura/profiles/profiles.json";
+    struct stat st{};
+    if(stat(manifest.c_str(),&st) || !S_ISREG(st.st_mode) || st.st_size<=0 || st.st_size>65536)return false;
+    FILE* f=std::fopen(manifest.c_str(),"rb");
+    if(!f)return false;
+    std::string json(size_t(st.st_size),'\0');
+    bool ok=std::fread(json.data(),1,json.size(),f)==json.size() &&
+        std::fgetc(f)==EOF && !std::ferror(f);
+    aura::ProfilesManifest profiles;
+    if(std::fclose(f) || !ok || !aura::ParseProfilesManifestJson(json,profiles))return false;
+    aura::Portrait decoded;
+    for(const auto& profile:profiles.profiles)
+        if(profile.uid8==id)
+            return aura::LoadPortrait(path.c_str(),profile.uid8.c_str(),profile.avatarId,decoded);
+    return false;
+}
 bool allow(View path,bool dir,bool write) {
     if(!safePath(path))return false;
+    if(!dir && !portraitOwner(path).empty())return true;
     if(!write && AllowBackupLink(path,dir))return true;
     path=bare(path);
     if(AllowHomebrewLink(path,dir,write))return true;
@@ -205,26 +237,95 @@ bool regular(const std::string& path){
 }
 bool absent(const std::string& path){
     struct stat s{};
+#ifdef __3DS__
     return stat(path.c_str(),&s)!=0 && errno==ENOENT;
+#else
+    return lstat(path.c_str(),&s)!=0 && errno==ENOENT;
+#endif
 }
 bool makeDirs(const std::string& rel){
     for(auto at=rel.find('/');at!=std::string::npos;at=rel.find('/',at+1)){
         auto dir=root+rel.substr(0,at);
-        if(mkdir(dir.c_str(),0755)!=0&&errno!=EEXIST)return false;
+        if(mkdir(dir.c_str(),0755)!=0){
+            if(errno!=EEXIST)return false;
+            struct stat st{};
+#ifdef __3DS__
+            if(stat(dir.c_str(),&st) || !S_ISDIR(st.st_mode))return false;
+#else
+            if(lstat(dir.c_str(),&st) || !S_ISDIR(st.st_mode))return false;
+#endif
+        }
     }
     return true;
 }
+
+// Transfer destinations are derived locally. Do not expose a general file write
+// operation or let an asset name change the meaning of its parent directory.
+bool transferName(PushKind kind,View raw,uint64_t size,std::string& name){
+    if (!size || size > kPushMaxPayloadBytes || !SanitizePushFilename(raw,name) ||
+        name.front()==' ' || name.find(" .")!=std::string::npos) return false;
+    switch(kind){
+        case PushKind::Cia: return size>=0x20 && EndsWithAsciiInsensitive(name,".cia");
+        case PushKind::NdsRom: return size>=512 && size<=(512ULL<<20) && EndsWithAsciiInsensitive(name,".nds");
+        case PushKind::ThemeJson: return size<=(1ULL<<20) && EndsWithAsciiInsensitive(name,".json");
+        case PushKind::CoverBmp: return size<=(8ULL<<20) && EndsWithAsciiInsensitive(name,".bmp");
+        case PushKind::EffectJson: return size<=(32ULL<<10);
+        case PushKind::EffectSprite: return size<=(64ULL<<10);
+        default: return false;
+    }
+}
+
+// Independently enforce the same game header and title-class checks as Lens.
+bool validGameHeader(PushKind kind,const uint8_t* h,uint64_t size){
+    auto word=[h](size_t i)->uint64_t{
+        return h[i] | uint32_t(h[i+1])<<8 | uint32_t(h[i+2])<<16 | uint32_t(h[i+3])<<24;
+    };
+    if(kind==PushKind::Cia)
+        return size>=32 && word(0)==0x2020 && !h[4] && !h[5] && word(8) && word(12)
+            && word(24) && !word(28);
+    if(kind!=PushKind::NdsRom)return true;
+    if(size<0x160 || (h[18]!=0&&h[18]!=2&&h[18]!=3) ||
+       aura::NdsBannerCrc16(h,0x15e)!=(h[0x15e]|h[0x15f]<<8))return false;
+    for(size_t p:{0x20,0x30})
+        if(word(p)<0x160 || !word(p+12) || word(p)+word(p+12)>size)return false;
+    return true;
+}
+
+struct PendingPart {
+    std::string path;
+    FILE* file=nullptr;
+    bool owned=false;
+    bool openNew(){
+        int f=open(path.c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);
+        if(f<0)return false;
+        owned=true;
+        file=fdopen(f,"wb");
+        if(!file)close(f);
+        return file!=nullptr;
+    }
+    bool syncClose(){
+        bool ok=aura_fs_sync_file(file);
+        if(std::fclose(file)!=0)ok=false;
+        file=nullptr;
+        return ok;
+    }
+    ~PendingPart(){
+        if(file)std::fclose(file);
+        if(owned)std::remove(path.c_str());
+    }
+};
 
 struct Session {
     int fd;
     std::atomic<bool>& stop;
     uint64_t deadline;
     uint8_t model;
+    AirInbox& inbox;
     Direction sendKey,receiveKey;
     std::array<uint8_t,chunk+20> frame{};
     std::string rollback;
-    Session(int socket,std::atomic<bool>& stopping,uint64_t until,uint8_t hw)
-        :fd(socket),stop(stopping),deadline(until),model(hw){}
+    Session(int socket,std::atomic<bool>& stopping,uint64_t until,uint8_t hw,AirInbox& ui)
+        :fd(socket),stop(stopping),deadline(until),model(hw),inbox(ui){}
     ~Session(){
         // Disconnect between the two rename operations must not strand the
         // live file under its temporary backup name.
@@ -306,7 +407,8 @@ struct Session {
         struct stat st{};
         if(stat(full.c_str(),&st)!=0||!S_ISREG(st.st_mode))return status(1);
         uint64_t left=header?352:uint64_t(st.st_size);
-        if(left>maxFile||left>uint64_t(st.st_size))return status(1);
+        if(left>maxFile||left>uint64_t(st.st_size) ||
+            (!portraitOwner(path).empty() && left>aura::kPortraitBytes))return status(1);
         FILE* f=std::fopen(full.c_str(),"rb");
         if(!f)return status(1);
         bool ok=value(left);
@@ -320,6 +422,8 @@ struct Session {
     }
     bool stage(const std::string& path,uint64_t n) {
         if(!n||n>maxFile||!path.ends_with(part)||!allow(path,false,true))return status(1);
+        const View owner=portraitOwner(path);
+        if(!owner.empty() && n!=aura::kPortraitBytes)return status(1);
         uint64_t space=0;
         if(!available(space)||space<n+(128ULL<<20))return status(2);
         if(!makeDirs(path))return status(1);
@@ -337,6 +441,10 @@ struct Session {
         if(ok)ok=aura_fs_sync_file(f);
         if(std::fclose(f)!=0)ok=false;
         if(!ok){std::remove(full.c_str());return false;}
+        if(!owner.empty()&&!validPortraitFile(full,owner)){
+            std::remove(full.c_str());
+            return status(1);
+        }
         return status();
     }
     bool move(const std::string& path,const std::string& to){
@@ -346,16 +454,171 @@ struct Session {
         bool restore=path.ends_with(backup)&&to==bare(to);
         if(!(stash||promote||restore)||(!rollback.empty()&&rollback!=root+to))return status(1);
         const std::string src=root+path,dest=root+to;
+        const View owner=portraitOwner(to);
+        if(promote&&!owner.empty()&&!validPortraitFile(src,owner))return status(1);
         if(!regular(src)||!absent(dest)||std::rename(src.c_str(),dest.c_str())!=0)return status(1);
         if(stash)rollback=src;
         else rollback.clear();
         return status();
+    }
+    bool approve(const PendingIncomingPush& request,bool& eraseCia){
+        const auto limit=std::min(deadline,clockMs()+60000);
+        {
+            std::lock_guard<AirInbox> guard(inbox);
+            ++inbox.ticket;
+            inbox.pending=request;
+            inbox.answer=0;
+        }
+#ifdef AURA_SECURE_HOST
+        inbox.Decide(inbox.ticket,!regular(root+".decline"),false);
+#endif
+        for(;;){
+            {
+                std::lock_guard<AirInbox> guard(inbox);
+                const bool expired=stop.load()||clockMs()>=limit;
+                if(expired||inbox.answer){
+                    const bool allow=!expired&&inbox.answer==1;
+                    eraseCia=inbox.eraseCia;
+                    inbox.pending.reset();
+                    inbox.message=allow?"Receiving "+request.filename:"Transfer declined";
+                    return allow;
+                }
+            }
+            pauseIO();
+        }
+    }
+    bool receiveFile(View body){
+        if(body.size()<=41 || body.size()>41+128 || !rollback.empty())return status(1);
+        const auto* b=reinterpret_cast<const uint8_t*>(body.data());
+        PendingIncomingPush request;
+        request.kind=static_cast<PushKind>(b[0]);
+        request.payloadSize=number(b+1,8);
+        std::memcpy(request.expectedSha256.data(),b+9,32);
+        const auto kind=request.kind;
+        const auto size=request.payloadSize;
+        if(!transferName(kind,body.substr(41),size,request.filename))return status(1);
+        if(kind==PushKind::Cia && inbox.installers.size()>=64)return status(6);
+        const bool effect=kind==PushKind::EffectJson||kind==PushKind::EffectSprite;
+        const std::string effects=root+"_aura/effects";
+        std::string leaf;
+        auto dest=ResolvePushDestination(kind,request.filename);
+        if(!dest.starts_with("sdmc:/")||!safePath(View(dest).substr(6)))return status(1);
+        request.destPath=root+dest.substr(6);
+        if(effect){
+            if(!ParseEffectWireFilename(kind,request.filename,request.effectId,leaf))return status(1);
+            const auto live=effects+"/"+request.effectId;
+            if(!absent(live)||!absent(live+".bak"))return status(3);
+            if(!inbox.fxId.empty()&&inbox.fxId!=request.effectId)return status(6);
+            if(kind==PushKind::EffectSprite&&inbox.sprites.size()>=32)return status(6);
+            if(!inbox.fxDir.empty()&&!absent(inbox.fxDir+"/"+leaf))return status(3);
+        }else if(!absent(request.destPath)||!absent(request.destPath+std::string(part)))return status(3);
+        uint64_t space=0;
+        if(!available(space)||space<size+(16ULL<<20))return status(2);
+        bool eraseCia=false;
+        if(!approve(request,eraseCia))return status(4);
+        // Only this approved file can outlive the pairing window. Never admit a
+        // new operation after the original deadline, even on this connection.
+        struct Guard {
+            AirInbox& inbox;
+            uint64_t& until;
+            uint64_t saved;
+            Guard(AirInbox& ui,uint64_t& end):inbox(ui),until(end),saved(end){
+                inbox.inFlight.store(true);
+                until=clockMs()+6ULL*60*60*1000;
+            }
+            ~Guard(){until=saved;inbox.inFlight.store(false);}
+        } guard(inbox,deadline);
+        auto fail=[this](uint8_t code){
+            inbox.Notify("Transfer failed. Check Aura Lens.");
+            return status(code);
+        };
+        if(!available(space)||space<size+(16ULL<<20))return fail(2);
+        if(effect){
+            if(inbox.fxDir.empty()){
+                uint8_t id[8]{};
+                if(!randomBytes(id,sizeof(id)))return fail(5);
+                auto dir="_aura/effects/.staging/air-"+std::to_string(number(id,8));
+                if(!makeDirs(dir)||mkdir((root+dir).c_str(),0755)!=0)return fail(5);
+                inbox.fxDir=root+dir;
+                inbox.fxId=request.effectId;
+            }
+            request.destPath=inbox.fxDir+"/"+leaf;
+        }
+        const auto& full=request.destPath;
+        if(!makeDirs(full.substr(root.size())))return fail(5);
+        PendingPart temp{full+std::string(part)};
+        if(!absent(full)||!absent(temp.path))return fail(3);
+        if(!temp.openNew())return fail(5);
+        if(!status())return false;
+        uint64_t received=0;
+        auto next=clockMs()+500;
+        while(received<size){
+            const auto n=read();
+            if(!n||n>size-received||std::fwrite(frame.data()+4,1,n,temp.file)!=n){
+                inbox.Notify("Transfer interrupted. File discarded.");
+                return false;
+            }
+            received+=n;
+            if(clockMs()>=next){
+                inbox.Notify("Receiving "+std::to_string(received*100/size)+"%  "+request.filename);
+                next=clockMs()+500;
+            }
+        }
+        if(!temp.syncClose())return fail(5);
+        inbox.Notify("Checking "+request.filename);
+        // Verify bytes read back from storage, not merely the incoming stream.
+        std::unique_ptr<FILE,decltype(&std::fclose)> verify(std::fopen(temp.path.c_str(),"rb"),&std::fclose);
+        if(!verify)return fail(5);
+        Sha256 hash;
+        auto heartbeat=clockMs()+3000;
+        for(uint64_t left=size;left;){
+            auto n=static_cast<size_t>(std::min<uint64_t>(left,chunk));
+            if(stop.load()||clockMs()>=deadline||std::fread(frame.data()+4,1,n,verify.get())!=n)return fail(5);
+            if(left==size&&!validGameHeader(kind,frame.data()+4,size))return fail(5);
+            hash.Update(frame.data()+4,n);
+            left-=n;
+            if(clockMs()>=heartbeat){
+                if(!status(7))return false;
+                inbox.Notify("Checking "+std::to_string((size-left)*100/size)+"%  "+request.filename);
+                heartbeat=clockMs()+3000;
+            }
+        }
+        if(std::fgetc(verify.get())!=EOF||std::ferror(verify.get()))return fail(5);
+        if(std::fclose(verify.release())!=0)return fail(5);
+        const auto digest=hash.Final();
+        if(digest!=request.expectedSha256)return fail(5);
+        std::string error;
+        CiaMetadata metadata{};
+        if(kind==PushKind::Cia&&(!InspectCiaFileMetadata(temp.path,metadata,error) ||
+            (metadata.titleId>>32)!=0x00040000 || !uint32_t(metadata.titleId)))return fail(5);
+        if(stop.load()||!absent(full)||!SafeCommitPartFile(temp.path,full,error,false))return fail(5);
+        temp.owned=false;
+        if(kind==PushKind::EffectSprite){
+            inbox.sprites.push_back({leaf,Sha256ToHex(digest)});
+        }else if(kind==PushKind::EffectJson){
+            const auto live=effects+"/"+request.effectId;
+            if(!absent(live)||!absent(live+".bak")||
+                !CommitStagedEffectBundleGen(effects,request.effectId,inbox.fxDir,inbox.sprites,error)){
+                inbox.ClearStaging();
+                return fail(5);
+            }
+            inbox.fxDir.clear();
+            inbox.ClearStaging();
+            inbox.reloadEffects=true;
+        }else if(kind==PushKind::Cia){
+            inbox.installers.push_back({{kind,request.filename,full,metadata.titleId,size,Sha256ToHex(digest)},eraseCia});
+        }else inbox.reloadLibrary=true;
+        inbox.Notify(kind==PushKind::Cia?"CIA saved. Close to review installs.":"Verified "+request.filename);
+        uint8_t receipt[33]={};
+        std::memcpy(receipt+1,digest.data(),digest.size());
+        return transmit(receipt,sizeof(receipt));
     }
     bool process(){
         auto n=read();
         if(!n||n>1050)return false;
         uint8_t op=frame[4];
         View body(reinterpret_cast<const char*>(frame.data()+5),n-1);
+        if(op==10)return receiveFile(body);
         auto split=body.find('\0');
         const std::string path(body.substr(0,split));
         View extra=split==View::npos?View{}:body.substr(split+1);
@@ -379,6 +642,9 @@ struct Session {
                 View test=path;
                 if(test.ends_with(".bak"))test.remove_suffix(4);
                 else if(test.ends_with(".part"))test.remove_suffix(5);
+                // Lens also checks local recovery markers before replacing a
+                // portrait. These two bare suffixes are existence-only probes.
+                if(test!=path && !portraitOwner(test).empty() && !test.ends_with("/portrait.bin"))return status(1);
                 if(path!="luma/config.bin"&&!allow(test,false,false)&&!allow(test,true,false))return status(1);
                 struct stat st{};
                 int r=stat((root+path).c_str(),&st);
@@ -408,6 +674,14 @@ struct Session {
     }
 };
 }
+void AirInbox::ClearStaging(){
+    if(!fxDir.empty()){
+        for(const auto& item:sprites)std::remove((fxDir+"/"+item.filename).c_str());
+        std::remove((fxDir+"/effect.json").c_str());
+        rmdir(fxDir.c_str());
+    }
+    sprites.clear();fxDir.clear();fxId.clear();
+}
 #ifdef __3DS__
 void SecureAir::Run(void* instance){
     auto* self=static_cast<SecureAir*>(instance);
@@ -418,7 +692,7 @@ void SecureAir::Run(void* instance){
             svcSleepThread(25000000);
             continue;
         }
-        Session(fd,self->stop,self->deadline,self->model).run(self->key);
+        Session(fd,self->stop,self->deadline,self->model,self->inbox).run(self->key);
         close(fd);
     }
     self->stop.store(true);
@@ -439,6 +713,7 @@ bool SecureAir::Start(bool isNew,std::string& ip,std::string& shown){
        bind(listener,reinterpret_cast<sockaddr*>(&local),sizeof(local))!=0||listen(listener,1)!=0){
         Stop();return false;
     }
+    inbox.message.clear();
     deadline=clockMs()+15*60*1000;
     stop.store(false);
     model=isNew?2:1;
@@ -452,6 +727,7 @@ void SecureAir::Stop(){
     if(thread){threadJoin(thread,U64_MAX);threadFree(thread);thread=nullptr;}
     if(listener>=0){close(listener);listener=-1;}
     erase(key.data(),key.size());
+    inbox.ClearStaging();
 }
 #endif
 }

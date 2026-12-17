@@ -808,6 +808,16 @@ void DrawBackdropFxForEye(
     }
 }
 
+bool DrawProfilePortrait(const PortraitCache& portraits, GpuIconCache* cache,
+                         size_t i, const aura::UserProfile& p, float cx, float cy, float size) {
+    const auto* portrait = portraits.Find(i,p);
+    C2D_Image image{};
+    if (!cache || !portrait || !cache->GetOrUploadRgb565_32(
+            portrait->key, portrait->rgb565.data(), image)) return false;
+    const float scale = size / 32.0f;
+    return C2D_DrawImageAt(image, cx-size/2, cy-size/2, 0.5f, nullptr, scale, scale);
+}
+
 void DrawTopScreenForEye(
     const AuraController& controller,
     float eyeSign,  // -1.0 left eye, +1.0 right eye, 0.0 2D
@@ -938,7 +948,7 @@ void DrawTopScreenForEye(
             DrawRoundedOutline(34, 52, 332, 138, 16, 1.2f, cardBorder);
             const char* modeTitle = (st.installerTab == InstallerTab::SdCia)
                 ? "Aura Installer (.cia)"
-                : (st.installerTab == InstallerTab::QrUrl ? "Pinned HTTPS QR Installer" : "Aura Lens · Receive");
+                : (st.installerTab == InstallerTab::QrUrl ? "Pinned HTTPS QR Installer" : "Aura Lens · Air Sync");
             DrawTextC2DFit(buf, font, 200, 72, 304.0f, 0.56f, ToC2D(txt), C2D_AlignCenter, modeTitle);
             std::string line2;
             if (st.installerTab == InstallerTab::MacPush) {
@@ -946,12 +956,9 @@ void DrawTopScreenForEye(
                     line2 = "Incoming: " + st.pendingPushConfirm->filename + " (" +
                             AuraController::FormatBytesHuman(st.pendingPushConfirm->payloadSize) + ")";
                 } else if (!st.secureKey.empty()) {
-                    line2 = "Secure Air Sync · Encrypted · Up to 15 min";
-                } else if (st.receiveSheetOpen) {
-                    line2 = "Listening " + st.localIp + ":" + std::to_string(st.macPushPort) +
-                            " · Code " + st.pairingCode;
+                    line2 = st.airMessage.empty() ? "Encrypted · Pair for 15 minutes" : st.airMessage;
                 } else {
-                    line2 = "Select a transfer below";
+                    line2 = "Pair with Aura Lens";
                 }
             } else if (st.installerTab == InstallerTab::QrUrl && st.pendingQrConfirm.has_value()) {
                 line2 = "HTTPS: " + st.pendingQrConfirm->displayHost + " / " + st.pendingQrConfirm->filename;
@@ -1210,9 +1217,11 @@ void DrawTopScreenForEye(
             size_t idx = std::min(st.profilePickerCursor, st.profilesManifest.profiles.size() - 1);
             const auto& prof = st.profilesManifest.profiles[idx];
             DrawRadialGlow(86, 136, 34, prof.accentColor, 95);
-            C2D_DrawCircleSolid(86, 136, 0.5f, 24, ToC2D(prof.accentColor, 255));
-            char initStr[2] = { prof.displayName.empty() ? 'P' : prof.displayName[0], '\0' };
-            DrawTextC2D(buf, font, 86, 124, 0.62f, ToC2D(aura::ContrastOnAccentFill(prof.accentColor)), C2D_AlignCenter, initStr);
+            if (!DrawProfilePortrait(st.portraits, iconCache, idx, prof, 86, 136, 52)) {
+                C2D_DrawCircleSolid(86, 136, 0.5f, 24, ToC2D(prof.accentColor, 255));
+                char initStr[2] = { prof.displayName.empty() ? 'P' : prof.displayName[0], '\0' };
+                DrawTextC2D(buf, font, 86, 124, 0.62f, ToC2D(aura::ContrastOnAccentFill(prof.accentColor)), C2D_AlignCenter, initStr);
+            }
 
             std::string roleTag = prof.displayName + (prof.isOwner ? " (Owner)" : " (Player)");
             DrawTextC2DFit(buf, font, 124, 106, 232.0f, 0.50f, ToC2D(txt), C2D_AlignLeft, roleTag.c_str());
@@ -1533,7 +1542,7 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             }
         }
     } else if (st.view == AppView::AuraInstaller) {
-        const char* tabs[3] = {"SD .cia", "QR & URL", "Receive"};
+        const char* tabs[3] = {"SD .cia", "QR & URL", "Air Sync"};
         for (int i = 0; i < 3; ++i) {
             bool on = static_cast<int>(st.installerTab) == i;
             float tx = 10.0f + i * 80.0f;
@@ -1602,28 +1611,14 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
                 DrawTextC2DFit(buf, font, 160, 142, 275, 0.39f, ToC2D(sub), C2D_AlignCenter, "Keep open until all transfers finish.");
                 DrawRoundedRect(40, 170, 240, 36, 16, pillBg);
                 DrawTextInBox(buf,font,40,170,240,36,0.44f,ToC2D(txt),C2D_AlignCenter,"B   Close Secure Air Sync",5.0f);
-            } else if (!st.receiveSheetOpen) {
-                DrawRoundedRect(14, 42, 292, 176, 14, cardBg);
-                DrawRoundedRect(35, 54, 250, 35, 16, ToC2D(accInk));
-                DrawTextInBox(buf,font,35,54,250,35,0.46f,ToC2D(onAcc),C2D_AlignCenter,"Open Secure Air Sync",6.0f);
-                DrawTextC2DFit(buf,font,160,95,274,0.39f,ToC2D(sub),C2D_AlignCenter,"Back up saves. Allow profile, DS save and");
-                DrawTextC2DFit(buf,font,160,113,274,0.39f,ToC2D(sub),C2D_AlignCenter,"homebrew changes using a private key.");
-                DrawRoundedRect(35, 144, 250, 35, 16, pillBg);
-                DrawTextInBox(buf,font,35,144,250,35,0.46f,ToC2D(txt),C2D_AlignCenter,"Receive games and artwork",6.0f);
-                DrawTextC2DFit(buf,font,160,186,274,0.39f,ToC2D(sub),C2D_AlignCenter,"Confirm each file with a six-digit code.");
             } else {
                 DrawRoundedRect(14, 42, 292, 176, 14, cardBg);
-                DrawRoundedOutline(14, 42, 292, 176, 14, 1.0f, cardBorder);
-                DrawTextC2D(buf, font, 160, 52, 0.50f, ToC2D(txt), C2D_AlignCenter, "Receive Sheet Active (v2)");
-                std::string addr = st.localIp + ":" + std::to_string(st.macPushPort) + " (UDP ON)";
-                DrawTextC2DFit(buf, font, 160, 80, 268.0f, 0.42f, ToC2D(sub), C2D_AlignCenter, addr.c_str());
-                std::string codeSpaced = st.pairingCode.size() == 6
-                    ? (st.pairingCode.substr(0, 3) + " " + st.pairingCode.substr(3, 3))
-                    : st.pairingCode;
-                DrawRoundedRect(60, 106, 200, 38, 12, ToC2D(accInk, 48));
-                DrawTextInBox(buf, font, 60, 106, 200, 38, 0.60f, ToC2D(accInk), C2D_AlignCenter, codeSpaced.c_str(), 4.0f);
-                DrawRoundedRect(54, 160, 212, 34, 17, pillBg);
-                DrawTextInBox(buf, font, 54, 160, 212, 34, 0.45f, ToC2D(txt), C2D_AlignCenter, "Close Receiver", 6.0f);
+                DrawTextC2D(buf,font,160,52,0.49f,ToC2D(txt),C2D_AlignCenter,"Secure Air Sync");
+                DrawTextC2DFit(buf,font,160,79,274,0.40f,ToC2D(sub),C2D_AlignCenter,"Back up saves. Sync profiles and homebrew.");
+                DrawTextC2DFit(buf,font,160,99,274,0.40f,ToC2D(sub),C2D_AlignCenter,"Review incoming games and artwork here.");
+                DrawTextC2DFit(buf,font,160,121,274,0.40f,ToC2D(sub),C2D_AlignCenter,"Keep your private key in Aura Lens.");
+                DrawRoundedRect(35, 155, 250, 36, 16, ToC2D(accInk));
+                DrawTextInBox(buf,font,35,155,250,36,0.46f,ToC2D(onAcc),C2D_AlignCenter,"Open Secure Air Sync",6.0f);
             }
         }
     } else if (st.view == AppView::LibraryManager) {
@@ -1937,10 +1932,12 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             DrawRoundedOutline(px, py, 148, 36, 10, selected ? 1.8f : 1.0f,
                 selected ? ToC2D(p.accentColor, 240) : cardBorder);
 
-            C2D_DrawCircleSolid(px + 18, py + 18, 0.5f, 10.5f, ToC2D(p.accentColor, 255));
-            char initCh[2] = { p.displayName.empty() ? 'P' : p.displayName[0], '\0' };
-            DrawTextInBox(buf, font, px + 8, py + 8, 20, 20, 0.42f,
-                ToC2D(aura::ContrastOnAccentFill(p.accentColor)), C2D_AlignCenter, initCh, 1.0f);
+            if (!DrawProfilePortrait(st.portraits, iconCache, i, p, px+18, py+18, 26)) {
+                C2D_DrawCircleSolid(px + 18, py + 18, 0.5f, 10.5f, ToC2D(p.accentColor, 255));
+                char initCh[2] = { p.displayName.empty() ? 'P' : p.displayName[0], '\0' };
+                DrawTextInBox(buf, font, px + 8, py + 8, 20, 20, 0.42f,
+                    ToC2D(aura::ContrastOnAccentFill(p.accentColor)), C2D_AlignCenter, initCh, 1.0f);
+            }
 
             DrawTextC2DFit(buf, font, px + 34, py + 3, 108.0f, 0.42f, ToC2D(txt), C2D_AlignLeft, p.displayName.c_str());
 
@@ -2227,7 +2224,7 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             DrawRoundedRect(14, 38, 292, 190, 14, cardBg);
             DrawRoundedOutline(14, 38, 292, 190, 14, 1.5f, ToC2D(accInk));
             DrawTextC2D(buf, font, 160, 48, 0.49f, ToC2D(txt), C2D_AlignCenter,
-                p.replacesExisting ? "Replace Existing FX?" : "Tap-to-Accept Push v2");
+                "Receive this file?");
             DrawTextC2DFit(buf, font, 26, 76, 268.0f, 0.44f, ToC2D(txt), C2D_AlignLeft, p.filename.c_str());
             std::string meta = (p.titleId != 0 ? ("TID " + aura::FormatTitleIdHex(p.titleId) + " · ") : "") +
                                AuraController::FormatBytesHuman(p.payloadSize) +
@@ -2235,7 +2232,7 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             DrawTextC2DFit(buf, font, 26, 100, 268.0f, 0.40f, ToC2D(sub), C2D_AlignLeft, meta.c_str());
             DrawRoundedRect(26, 128, 268, 28, 12, pillBg);
             DrawTextInBox(buf, font, 26, 128, 268, 28, 0.40f, ToC2D(txt), C2D_AlignCenter,
-                st.receiverDeleteCiaAfterInstall ? "Delete .cia after install: ON (Tap)" : "Delete .cia after install: OFF (Tap)", 6.0f);
+                p.kind != PushKind::Cia ? p.destPath.c_str() : (st.receiverDeleteCiaAfterInstall ? "Delete CIA after install · On" : "Delete CIA after install · Off"), 6.0f);
             DrawRoundedRect(26, 174, 126, 34, 14, ToC2D(accInk));
             DrawTextInBox(buf, font, 26, 174, 126, 34, 0.44f, ToC2D(onAcc), C2D_AlignCenter, "Accept (A)", 4.0f);
             DrawRoundedRect(168, 174, 126, 34, 14, C2D_Color32(205, 68, 92, 220));
@@ -2577,7 +2574,7 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
             }
             return;
         case ActiveModalKind::PushConfirm:
-            if (ty >= 122 && ty <= 156 && tx >= 24 && tx <= 296) {
+            if (st.pendingPushConfirm->kind == PushKind::Cia && ty >= 122 && ty <= 156 && tx >= 24 && tx <= 296) {
                 controller.State().receiverDeleteCiaAfterInstall = !controller.State().receiverDeleteCiaAfterInstall;
                 return;
             }
@@ -2835,10 +2832,10 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
         }
     } else if (st.view == AppView::AuraInstaller) {
         if (ty <= 32) {
-            if (tx >= 8 && tx <= 88) { controller.State().installerTab = InstallerTab::SdCia; controller.State().requestStopQr = st.qrCameraActive; controller.State().receiveSheetOpen = false; return; }
-            if (tx > 88 && tx <= 170) { controller.State().installerTab = InstallerTab::QrUrl; controller.State().receiveSheetOpen = false; return; }
+            if (tx >= 8 && tx <= 88) { controller.State().installerTab = InstallerTab::SdCia; controller.State().requestStopQr = st.qrCameraActive; return; }
+            if (tx > 88 && tx <= 170) { controller.State().installerTab = InstallerTab::QrUrl; return; }
             if (tx > 170 && tx <= 252) { controller.State().installerTab = InstallerTab::MacPush; controller.State().requestStopQr = st.qrCameraActive; return; }
-            if (tx > 252) { controller.State().receiveSheetOpen = false; controller.GoBack(); return; }
+            if (tx > 252) { controller.GoBack(); return; }
         }
         if (st.installerTab == InstallerTab::SdCia) {
             const bool hasRec = !st.pendingRecoveryTitles.empty();
@@ -2874,17 +2871,8 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
                 return;
             }
         } else {
-            if (!st.receiveSheetOpen) {
-                if (ty >= 50 && ty <= 91 && tx >= 35 && tx <= 285) {
-                    controller.State().requestSecureAir = true;
-                    return;
-                }
-                if (ty >= 140 && ty <= 181 && tx >= 35 && tx <= 285) {
-                    controller.State().receiveSheetOpen = true;
-                    return;
-                }
-            } else if (ty >= 154 && ty <= 198 && tx >= 50 && tx <= 270) {
-                controller.State().receiveSheetOpen = false;
+            if (st.secureKey.empty() && ty >= 152 && ty <= 195 && tx >= 35 && tx <= 285) {
+                controller.State().requestSecureAir = true;
                 return;
             }
         }

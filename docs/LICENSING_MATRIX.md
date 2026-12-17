@@ -9,7 +9,7 @@
 | Repository | Role | License | Upstream Attribution / Notes |
 | --- | --- | --- | --- |
 | `aura-core` | Shared pure-C++20 theme tokens, kinetic physics, metadata, NDS banner decoder, i18n | **Apache-2.0** | Original work by Abel Santos |
-| `aura` | Native Nintendo 3DS / 2DS launcher, hardened `.cia` / QR / Push v2 installer, Aura TWL Bridge | **Apache-2.0** | Original work by Abel Santos (links permissive homebrew SDK libs below) |
+| `aura` | Native Nintendo 3DS / 2DS launcher, hardened `.cia` / QR / Air Sync installer, Aura TWL Bridge | **Apache-2.0** | Original work by Abel Santos (links permissive homebrew SDK libs below) |
 | `aura-lite` | DS / DSi flashcart launcher (Sakura UI + Pico-Loader / `nds-bootstrap` backends) | **Apache-2.0** / Upstream **Zlib / MIT** | Forked from `LNH-team/pico-launcher` (permissive Zlib/MIT compatible with Apache-2.0 distribution) |
 | `lumen` | Minimal Slot-1 multi-shell bootloader switcher | **Apache-2.0** | Original work + permissive BlocksDS/libnds |
 | `aura-lens` | macOS desktop & CLI companion (Rust + Tauri 2 + Svelte 5) | **Apache-2.0** | Original work (`#![forbid(unsafe_code)]`) |

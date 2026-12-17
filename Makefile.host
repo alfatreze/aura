@@ -24,10 +24,15 @@ tests/build/%_link_test: tests/%_link_test.cpp include/aura3ds/%_link.hpp Makefi
 	@mkdir -p tests/build
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-test: tests/build/aura_3ds_tests tests/build/homebrew_link_test tests/build/backup_link_test
+tests/build/dual_inventory_test: tests/dual_inventory_test.cpp ds-probe/source/inventory.hpp ds-probe/source/probe.hpp $(AURA_CORE_DIR)/include/aura/nds_banner.hpp
+	@mkdir -p tests/build
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test: tests/build/aura_3ds_tests tests/build/homebrew_link_test tests/build/backup_link_test tests/build/dual_inventory_test
 	./tests/build/aura_3ds_tests
 	./tests/build/homebrew_link_test
 	./tests/build/backup_link_test
+	./tests/build/dual_inventory_test
 
 clean:
 	rm -rf tests/build

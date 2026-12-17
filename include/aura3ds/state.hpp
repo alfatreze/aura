@@ -12,6 +12,7 @@
 #include "aura3ds/memories.hpp"
 #include "aura3ds/net_receiver.hpp"
 #include "aura3ds/qr_scanner.hpp"
+#include "aura3ds/portrait_cache.hpp"
 #include "aura3ds/save_manager.hpp"
 #include "aura3ds/save_profile_swap.hpp"
 #include "aura3ds/types.hpp"
@@ -120,11 +121,10 @@ struct AuraAppState {
     std::string pendingCiaInstallPath;
     std::optional<ApprovedCiaInstall> pendingApprovedCiaInstall;
 
-    // Hardened Push v2 & QR Pinning confirmation sheets
-    bool receiveSheetOpen = false;
+    // Air Sync and QR confirmation sheets
+    std::string airMessage;
     bool requestSecureAir = false;
     std::string secureKey;
-    std::string pairingCode = "000000";
     bool receiverDeleteCiaAfterInstall = false;
     std::optional<PendingIncomingPush> pendingPushConfirm;
     bool requestApprovePush = false;
@@ -201,7 +201,6 @@ struct AuraAppState {
     float tiltX = 0.0f;
     float tiltY = 0.0f;
     std::string localIp = "192.168.1.42";
-    int macPushPort = 5000;
 
     // Multi-Profile ("Who's playing?") & Kid-Lock PIN state
     aura::ProfilesManifest profilesManifest = []() {
@@ -209,6 +208,7 @@ struct AuraAppState {
         m.profiles.push_back(aura::DefaultOwnerProfile());
         return m;
     }();
+    PortraitCache portraits;
     size_t profilePickerCursor = 0;
     std::string pendingPinUid8;
     std::string pinEntryBuffer;

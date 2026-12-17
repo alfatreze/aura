@@ -87,34 +87,6 @@ void LoadActiveMemoryPair(aura3ds::AuraAppState& st) {
     }
 }
 
-bool GenerateSixDigitPairingCode(std::string& outCode) {
-    outCode.clear();
-    u32 code = 0;
-    bool ok = false;
-    if (R_SUCCEEDED(sslcInit(0))) {
-        constexpr u32 kLimit = std::numeric_limits<u32>::max() - (std::numeric_limits<u32>::max() % 1000000u);
-        for (int attempt = 0; attempt < 32; ++attempt) {
-            u32 raw = 0;
-            if (R_FAILED(sslcGenerateRandomData(reinterpret_cast<u8*>(&raw), sizeof(raw)))) {
-                break;
-            }
-            if (raw < kLimit) {
-                code = raw % 1000000u;
-                ok = true;
-                break;
-            }
-        }
-        sslcExit();
-    }
-    if (!ok) {
-        return false;
-    }
-    char buf[8]{};
-    std::snprintf(buf, sizeof(buf), "%06u", static_cast<unsigned>(code));
-    outCode = buf;
-    return true;
-}
-
 void ApplyActiveProfileTitleState(aura3ds::AuraController& controller) {
     controller.State().backlogOverlayLoaded =
         aura3ds::LoadBacklogRibbons(controller.State().library);
@@ -262,6 +234,8 @@ int main(int, char**) {
         bootProfiles.profiles[0].backdropFxId = controller.State().settings.backdropFxId;
     }
     controller.LoadProfiles(bootProfiles);
+    if (profilesLoadStatus == aura::ManifestLoadStatus::Loaded)
+        controller.State().portraits.Refresh("sdmc:", controller.State().profilesManifest);
 
     aura3ds::LoadCustomShelves(controller.State().shelves);
     controller.LoadNotesFromSd();
@@ -357,9 +331,6 @@ int main(int, char**) {
         controller.ShowToast(swapRecoverNote, 160);
     }
 
-    // Push v2 receiver and SOC sockets stay OFF at boot and initialize lazily only on user opt-in.
-    auto pushServerPtr = std::make_unique<aura3ds::AuraLensPushServer>();
-    auto& pushServer = *pushServerPtr;
     auto qrScannerPtr = std::make_unique<aura3ds::QrCameraScanner>();
     auto& qrScanner = *qrScannerPtr;
     auto installWorkerPtr = std::make_unique<aura3ds::CiaInstallWorker>();
@@ -405,6 +376,7 @@ int main(int, char**) {
     u64 prevTick = svcGetSystemTick();
 
     aura3ds::SecureAir link;
+    unsigned shownTicket = 0;
     aptHookCookie linkHook{};
     aptHook(&linkHook, [](APT_HookType event, void* ctx) {
         if (event == APTHOOK_ONSUSPEND || event == APTHOOK_ONSLEEP || event == APTHOOK_ONEXIT)
@@ -416,11 +388,20 @@ int main(int, char**) {
         if (st.secureKey.empty()) return;
         std::fill(st.secureKey.begin(), st.secureKey.end(), 0);
         st.secureKey.clear();
+        st.airMessage.clear();
+        st.pendingPushConfirm.reset();
+        st.requestApprovePush = st.requestDeclinePush = false;
+        shownTicket = 0;
+        if (link.inbox.reloadLibrary) st.requestReloadLibrary = true;
+        if (link.inbox.reloadEffects) st.requestReloadEffects = true;
+        link.inbox.reloadLibrary = link.inbox.reloadEffects = false;
         // Never let a cached pre-sync manifest overwrite the received version.
         aura::ProfilesManifest refreshed;
         if (aura3ds::LoadProfilesManifest("sdmc:", refreshed) == aura::ManifestLoadStatus::Loaded) {
             controller.LoadProfiles(refreshed);
+            st.portraits.Refresh("sdmc:", st.profilesManifest);
         } else {
+            st.portraits.Clear();
             st.profilesManifestCorrupt = true;
             controller.ShowToast("Profile recovery required. Changes blocked.",180);
         }
@@ -440,7 +421,7 @@ int main(int, char**) {
             linkState.requestSecureAir = false;
             if (linkState.view != aura3ds::AppView::AuraInstaller ||
                 linkState.installerTab != aura3ds::InstallerTab::MacPush ||
-                linkState.HasBlockingModal() || linkState.receiveSheetOpen || pushServer.IsListening() ||
+                linkState.HasBlockingModal() || !link.inbox.installers.empty() ||
                 linkState.profilesManifestCorrupt || linkState.swapRecoveryBlocked ||
                 linkState.libraryScanFailed || linkState.libraryIsDemo || installWorker.IsRunning() ||
                 !linkState.pendingRecoveryTitles.empty()) {
@@ -455,12 +436,31 @@ int main(int, char**) {
         }
         // While paired, no other menu operation may alter profiles or launch a game.
         if (!linkState.secureKey.empty()) {
-            bool close = link.Expired() || (kDown & KEY_B);
-            if (kDown & KEY_TOUCH) {
-                touchPosition tap{};
-                hidTouchRead(&tap);
-                close = close || (tap.py >= 169 && tap.py <= 210 && tap.px >= 38 && tap.px <= 282);
+            unsigned ticket = 0;
+            {
+                std::lock_guard<aura3ds::AirInbox> guard(link.inbox);
+                linkState.pendingPushConfirm = link.inbox.pending;
+                if (linkState.pendingPushConfirm) ticket = link.inbox.ticket;
+                linkState.airMessage = link.inbox.message;
             }
+            touchPosition tap{};
+            if (kDown & KEY_TOUCH) hidTouchRead(&tap);
+            bool close = link.Expired();
+            if (linkState.pendingPushConfirm) {
+                // A key press before the first rendered frame cannot approve a file.
+                if (shownTicket == ticket && !close) {
+                    if (kDown & KEY_TOUCH) renderer.HandleBottomTap(controller, tap.px, tap.py);
+                    const bool decline = (kDown & KEY_B) || linkState.requestDeclinePush;
+                    if (decline || (kDown & KEY_A) || linkState.requestApprovePush) {
+                        link.inbox.Decide(ticket, !decline, linkState.receiverDeleteCiaAfterInstall);
+                        linkState.requestApprovePush = linkState.requestDeclinePush = false;
+                    }
+                }
+            } else if (shownTicket == 0) {
+                close = close || (kDown & KEY_B) ||
+                    ((kDown & KEY_TOUCH) && tap.py >= 169 && tap.py <= 210 && tap.px >= 38 && tap.px <= 282);
+            }
+            shownTicket = ticket;
             if (close) closeLink();
             renderer.RenderFrame(controller);
             continue;
@@ -929,104 +929,18 @@ int main(int, char**) {
             }
         }
 
-        // Opt-in Push v2 Receive Sheet lifecycle (active ONLY while Receive Sheet is open)
-        bool wantReceiveOpen =
-            (controller.State().view == aura3ds::AppView::AuraInstaller) &&
-            (controller.State().installerTab == aura3ds::InstallerTab::MacPush) &&
-            controller.State().receiveSheetOpen;
-        if (wantReceiveOpen && !socOk) {
-            if (!ensureSocInit()) {
-                controller.State().receiveSheetOpen = false;
-                controller.ShowToast("Network socket unavailable");
-                wantReceiveOpen = false;
-            }
-        }
-        bool wantPushServer = socOk && wantReceiveOpen;
-
-        if (wantPushServer && !pushServer.IsListening()) {
-            std::string code;
-            const char* modelStr = !modelKnown ? "Nintendo 3DS" : isNew3ds ? "New 3DS" : "Old 3DS";
-            if (!GenerateSixDigitPairingCode(code)) {
-                controller.State().receiveSheetOpen = false;
-                controller.State().pairingCode = "000000";
-                controller.ShowToast("Hardware RNG unavailable — Receive disabled", 180);
-            } else if (pushServer.Start(5000, code, modelStr, hw.socRecvBufBytes)) {
-                controller.State().localIp = pushServer.LocalIpAddress();
-                controller.State().pairingCode = pushServer.PairingCode();
-            } else {
-                controller.State().receiveSheetOpen = false;
-                controller.ShowToast("Could not bind Push v2 socket");
-            }
-        } else if (!wantPushServer && pushServer.IsListening()) {
-            pushServer.Stop();
-            controller.State().receiveSheetOpen = false;
-            controller.State().pairingCode = "000000";
-            controller.State().pendingPushConfirm.reset();
-        }
-
-        if (pushServer.IsListening()) {
-            if (controller.State().requestApprovePush) {
-                controller.State().requestApprovePush = false;
-                if (!pushServer.ApprovePendingPush()) {
-                    controller.ShowToast("Push declined or file already exists");
-                }
-                controller.State().pendingPushConfirm.reset();
-            } else if (controller.State().requestDeclinePush) {
-                controller.State().requestDeclinePush = false;
-                pushServer.DeclinePendingPush();
-                controller.State().pendingPushConfirm.reset();
-                controller.ShowToast("Declined incoming transfer");
-            }
-
-            aura3ds::ReceivedPush rxPush;
-            const bool pauseNewPush = controller.State().pendingCiaConfirm.has_value();
-            if (pushServer.PollIncomingPush(rxPush, controller.State().installProgress, pauseNewPush)) {
-                controller.State().pendingPushConfirm.reset();
-                if (rxPush.kind == aura3ds::PushKind::Cia) {
-                    controller.State().installProgress.active = false;
-                    controller.State().installProgress.done = true;
-                    std::string stageErr;
-                    if (!controller.StageReceivedCiaForConfirmation(
-                            rxPush.savedPath,
-                            rxPush.filename,
-                            "Push v2",
-                            "",
-                            rxPush.titleId,
-                            rxPush.sha256Hex,
-                            controller.State().receiverDeleteCiaAfterInstall,
-                            stageErr)) {
-                        aura3ds::AuraLog(
-                            aura3ds::LogLevel::Error,
-                            "Rejected received Push v2 CIA (" + rxPush.filename + "): " + stageErr);
-                    }
-                } else if (rxPush.kind == aura3ds::PushKind::EffectJson ||
-                           rxPush.kind == aura3ds::PushKind::EffectSprite) {
-                    controller.State().requestReloadEffects = true;
-                    controller.ShowToast(rxPush.kind == aura3ds::PushKind::EffectJson
-                        ? ("Installed Backdrop FX: " + rxPush.filename)
-                        : ("Staged FX sprite: " + rxPush.filename));
-                    controller.State().installProgress.active = false;
-                    controller.State().installProgress.done = true;
-                } else {
-                    ReloadLibraryAndIndex(controller);
-                    renderer.InvalidateCoverMisses();
-                    controller.ShowToast("Received " + rxPush.filename + " (SHA-256 OK)");
-                    controller.State().installProgress.active = false;
-                    controller.State().installProgress.done = true;
-                }
-            } else if (!pushServer.IsListening()) {
-                controller.State().receiveSheetOpen = false;
-                controller.State().pairingCode = "000000";
-                controller.State().pendingPushConfirm.reset();
-                if (pushServer.IsLockedOut()) {
-                    controller.ShowToast("Push locked (5 failed attempts) — reopen Receive", 180);
-                } else if (pushServer.IsSessionExpired()) {
-                    controller.ShowToast("Push session expired (5m) — reopen Receive", 180);
-                }
-            } else if (pushServer.HasPendingApproval() && !controller.State().pendingPushConfirm.has_value()) {
-                controller.State().pendingPushConfirm = pushServer.PendingPush();
-            } else if (!pushServer.HasPendingApproval()) {
-                controller.State().pendingPushConfirm.reset();
+        // Queue only verified SD packages. The existing installer reviews each
+        // title after Air Sync closes. A transfer receipt never grants install.
+        if (!link.inbox.installers.empty() && !installWorker.IsRunning() &&
+            !linkState.HasBlockingModal() && !linkState.pendingApprovedCiaInstall &&
+            linkState.pendingCiaInstallPath.empty()) {
+            auto next = std::move(link.inbox.installers.front());
+            link.inbox.installers.pop_front();
+            std::string error;
+            if (!controller.StageReceivedCiaForConfirmation(next.file.savedPath,
+                    next.file.filename, "Air Sync", "", next.file.titleId, next.file.sha256Hex,
+                    next.erase, error)) {
+                controller.ShowToast(error.empty() ? "Check the CIA on your SD." : error, 180);
             }
         }
 
@@ -1662,7 +1576,6 @@ int main(int, char**) {
     closeLink();
     installWorker.JoinAndCleanup();
     qrScanner.Stop();
-    pushServer.Stop();
     aura3ds::SaveAuraSettings(controller.State().settings);
     const bool allowProfileWrites =
         !controller.State().profilesManifestCorrupt &&

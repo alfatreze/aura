@@ -15,27 +15,19 @@
 
 #ifdef __3DS__
 #include <3ds.h>
-#include <arpa/inet.h>
 #include <curl/curl.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
 #endif
 
 namespace aura3ds {
 namespace {
 
+#ifndef __3DS__
 uint64_t MonotonicNowMs() {
-#ifdef __3DS__
-    const u64 ticks = svcGetSystemTick();
-    return static_cast<uint64_t>(
-        (ticks / SYSCLOCK_ARM11) * 1000ULL +
-        ((ticks % SYSCLOCK_ARM11) * 1000ULL) / SYSCLOCK_ARM11);
-#else
     using namespace std::chrono;
     return static_cast<uint64_t>(
         duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
-#endif
 }
+#endif
 
 void EnsureDirSingle(const std::string& p) {
     if (p.empty()) return;
@@ -61,21 +53,6 @@ void EnsureDirTreePush(const std::string& path) {
 }
 
 #ifdef __3DS__
-void EnsurePushParentDirs(PushKind kind, const std::string& destPath, const std::string& effectsRoot) {
-    EnsureDirTreePush("sdmc:/cias");
-    EnsureDirTreePush("sdmc:/roms/nds");
-    EnsureDirTreePush("sdmc:/_aura/themes");
-    EnsureDirTreePush(effectsRoot);
-    EnsureDirTreePush("sdmc:/_aura/covers/nds");
-    if (kind == PushKind::EffectJson || kind == PushKind::EffectSprite) {
-        EnsureDirTreePush(effectsRoot + "/.staging");
-    }
-    size_t slash = destPath.find_last_of('/');
-    if (slash != std::string::npos) {
-        EnsureDirTreePush(destPath.substr(0, slash));
-    }
-}
-
 bool QuerySdFreeBytes(uint64_t& outBytes) {
     outBytes = 0;
     FS_ArchiveResource res{};
@@ -86,55 +63,18 @@ bool QuerySdFreeBytes(uint64_t& outBytes) {
     return true;
 }
 
-bool SendAllNonBlocking(int fd, const char* data, size_t len) {
-    if (fd < 0 || !data) return false;
-    size_t sent = 0;
-    uint32_t stallCount = 0;
-    while (sent < len) {
-        ssize_t n = send(fd, data + sent, len - sent, 0);
-        if (n > 0) {
-            sent += static_cast<size_t>(n);
-            stallCount = 0;
-            continue;
-        }
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-            if (++stallCount > 40u) {
-                return false;
-            }
-            svcSleepThread(2000000ULL);
-            continue;
-        }
-        return false;
-    }
-    return true;
-}
 #endif
 
 }  // namespace
 
+#ifndef __3DS__
+// Retain the former framing and finalization tests without a live listener.
 AuraLensPushServer::~AuraLensPushServer() {
     Stop();
 }
 
 void AuraLensPushServer::CloseClient(const char* replyLine) {
-#ifdef __3DS__
-    if (_outFile) {
-        std::fclose(static_cast<FILE*>(_outFile));
-        _outFile = nullptr;
-    }
-    if (_ownsPartFile && !_partPath.empty()) {
-        std::remove(_partPath.c_str());
-    }
-    if (_clientFd >= 0) {
-        if (replyLine && replyLine[0] != '\0') {
-            (void)SendAllNonBlocking(_clientFd, replyLine, std::strlen(replyLine));
-        }
-        close(_clientFd);
-        _clientFd = -1;
-    }
-#else
     (void)replyLine;
-#endif
     _stage = RxStage::Idle;
     _hdrRead = 0;
     _nameRead = 0;
@@ -149,70 +89,6 @@ void AuraLensPushServer::CloseClient(const char* replyLine) {
 
 bool AuraLensPushServer::Start(uint16_t port, std::string pairingCode, std::string modelLabel, uint32_t recvBufBytes) {
     if (!IsValidPairingCode(pairingCode)) return false;
-#ifdef __3DS__
-    if (_listenFd >= 0) return true;
-
-    _tcpPort = port;
-    _pairingCode = std::move(pairingCode);
-    _modelLabel = modelLabel.empty() ? "Nintendo 3DS" : std::move(modelLabel);
-    _recvBufBytes = std::max<uint32_t>(recvBufBytes, 64 * 1024);
-    _effectsRoot = "sdmc:/_aura/effects";
-    _nonceGuard.Reset();
-    _authFailures = 0;
-    _sessionExpired = false;
-    _lockedOut = false;
-    _sessionStartMs = MonotonicNowMs();
-
-    int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
-    if (fd < 0) return false;
-
-    int flags = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    int yes = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    int rcvSz = static_cast<int>(_recvBufBytes);
-    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvSz, sizeof(rcvSz));
-
-    struct sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    addr.sin_addr.s_addr = INADDR_ANY;
-
-    if (bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0 ||
-        listen(fd, 1) != 0) {
-        close(fd);
-        return false;
-    }
-
-    // Bind non-blocking UDP discovery responder on port 5001 (pairing code is NEVER broadcast).
-    int ufd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (ufd >= 0) {
-        int uflags = fcntl(ufd, F_GETFL, 0);
-        fcntl(ufd, F_SETFL, uflags | O_NONBLOCK);
-        setsockopt(ufd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-        struct sockaddr_in uaddr{};
-        uaddr.sin_family = AF_INET;
-        uaddr.sin_port = htons(kPushUdpDiscoveryPort);
-        uaddr.sin_addr.s_addr = INADDR_ANY;
-        if (bind(ufd, reinterpret_cast<struct sockaddr*>(&uaddr), sizeof(uaddr)) != 0) {
-            close(ufd);
-            ufd = -1;
-        }
-    }
-
-    _listenFd = fd;
-    _udpFd = ufd;
-    _rxBuf.resize(32768);
-
-    u32 ip = static_cast<u32>(gethostid());
-    struct in_addr ina{};
-    ina.s_addr = ip;
-    char ipBuf[32] = {};
-    if (inet_ntop(AF_INET, &ina, ipBuf, sizeof(ipBuf))) {
-        _localIp = ipBuf;
-    }
-    return true;
-#else
     (void)port; (void)modelLabel; (void)recvBufBytes;
     _pairingCode = std::move(pairingCode);
     _sessionStartMs = MonotonicNowMs();
@@ -220,37 +96,15 @@ bool AuraLensPushServer::Start(uint16_t port, std::string pairingCode, std::stri
     _sessionExpired = false;
     _lockedOut = false;
     return false;
-#endif
 }
 
 void AuraLensPushServer::Stop() {
     CloseClient(nullptr);
-#ifdef __3DS__
-    if (_listenFd >= 0) {
-        close(_listenFd);
-        _listenFd = -1;
-    }
-    if (_udpFd >= 0) {
-        close(_udpFd);
-        _udpFd = -1;
-    }
-#endif
     _rxBuf.clear();
     _rxBuf.shrink_to_fit();
 }
 
 void AuraLensPushServer::PollUdpDiscovery() {
-#ifdef __3DS__
-    if (_udpFd < 0) return;
-    u8 probeBuf[64]{};
-    struct sockaddr_in sender{};
-    socklen_t slen = sizeof(sender);
-    ssize_t n = recvfrom(_udpFd, probeBuf, sizeof(probeBuf), 0, reinterpret_cast<struct sockaddr*>(&sender), &slen);
-    if (n > 0 && ParseDiscoveryProbe(probeBuf, static_cast<size_t>(n))) {
-        std::string reply = FormatDiscoveryReply(_localIp, _tcpPort, _modelLabel);
-        sendto(_udpFd, reply.data(), reply.size(), 0, reinterpret_cast<const struct sockaddr*>(&sender), slen);
-    }
-#endif
 }
 
 void AuraLensPushServer::BeginHostTestSession(std::string pairingCode, std::string effectsRoot, uint64_t nowMs) {
@@ -489,43 +343,7 @@ bool AuraLensPushServer::FinalizeClosedPartPayload(
 }
 
 bool AuraLensPushServer::ApprovePendingPush() {
-#ifdef __3DS__
-    if (_stage != RxStage::AwaitingApproval || _clientFd < 0) return false;
-    EnsurePushParentDirs(_pending.kind, _pending.destPath, _effectsRoot);
-    _activeDestPath = _pending.destPath;
-
-    const bool allowReplace = (_pending.kind == PushKind::EffectJson || _pending.kind == PushKind::EffectSprite);
-    if (!allowReplace) {
-        const AuraProbeStatus probe = aura_fs_probe_file(_activeDestPath.c_str());
-        if (probe != AURA_PROBE_ABSENT) {
-            CloseClient(probe == AURA_PROBE_REGULAR ? "ERR:File already exists\n" : "ERR:Failed probing destination\n");
-            return false;
-        }
-    }
-
-    FILE* fp = nullptr;
-    std::string partErr;
-    if (!OpenExclusiveTempPartFile(_activeDestPath, _partPath, fp, _ownsPartFile, partErr)) {
-        CloseClient("ERR:Failed creating unique .part file\n");
-        return false;
-    }
-    _outFile = fp;
-
-    const std::string acceptLine =
-        FormatAuthenticatedPushAccept(_header.nonce, _header.payloadSha256, _pairingCode);
-    if (acceptLine.empty() || !SendAllNonBlocking(_clientFd, acceptLine.data(), acceptLine.size())) {
-        CloseClient(nullptr);
-        return false;
-    }
-
-    _sha256.Init();
-    _bytesWritten = 0;
-    _lastProgressMs = MonotonicNowMs();
-    _stage = RxStage::ReadingPayload;
-    return true;
-#else
     return false;
-#endif
 }
 
 void AuraLensPushServer::DeclinePendingPush() {
@@ -535,204 +353,11 @@ void AuraLensPushServer::DeclinePendingPush() {
 }
 
 bool AuraLensPushServer::PollIncomingPush(ReceivedPush& outPush, InstallProgress& outProgress, bool pauseAcceptNew) {
-#ifdef __3DS__
-    if (_listenFd < 0) return false;
-
-    const uint64_t nowMs = MonotonicNowMs();
-    std::string deadlineReply;
-    if (!CheckSessionAndDeadlines(nowMs, &deadlineReply)) {
-        if (_sessionExpired || _lockedOut) {
-            CloseClient(deadlineReply.empty() ? nullptr : deadlineReply.c_str());
-            Stop();
-            return false;
-        }
-        CloseClient(deadlineReply.empty() ? nullptr : deadlineReply.c_str());
-        return false;
-    }
-
-    PollUdpDiscovery();
-
-    if (_clientFd < 0) {
-        if (pauseAcceptNew) {
-            return false;
-        }
-        int cfd = accept(_listenFd, nullptr, nullptr);
-        if (cfd >= 0) {
-            int flags = fcntl(cfd, F_GETFL, 0);
-            fcntl(cfd, F_SETFL, flags | O_NONBLOCK);
-            int rcvSz = static_cast<int>(_recvBufBytes);
-            setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &rcvSz, sizeof(rcvSz));
-
-            _clientFd = cfd;
-            _stage = RxStage::ReadingHeader;
-            _hdrRead = 0;
-            _nameRead = 0;
-            _bytesWritten = 0;
-            _clientConnectedMs = nowMs;
-            _lastProgressMs = nowMs;
-            outProgress = InstallProgress{};
-            outProgress.active = true;
-            outProgress.title = "Aura Lens Push v2";
-            outProgress.statusLine = "Authenticating...";
-        }
-        return false;
-    }
-
-    if (_stage == RxStage::ReadingHeader) {
-        ssize_t n = recv(_clientFd, _hdrBuf + _hdrRead, kPushV2HeaderSize - _hdrRead, 0);
-        if (n > 0) {
-            _hdrRead += static_cast<size_t>(n);
-            if (_hdrRead == kPushV2HeaderSize) {
-                if (!DecodePushV2Header(_hdrBuf, _header)) {
-                    CloseClient("ERR:Push v2 header invalid or unsupported version\n");
-                    return false;
-                }
-                _stage = RxStage::ReadingName;
-                _nameRead = 0;
-            }
-        } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
-            CloseClient(nullptr);
-        }
-        return false;
-    }
-
-    if (_stage == RxStage::ReadingName) {
-        ssize_t n = recv(_clientFd, _nameBuf + _nameRead, _header.nameLen - _nameRead, 0);
-        if (n > 0) {
-            _nameRead += static_cast<size_t>(n);
-            if (_nameRead == _header.nameLen) {
-                _nameBuf[_header.nameLen] = '\0';
-                std::string errReply;
-                uint64_t freeBytes = 0;
-                const bool freeOk = QuerySdFreeBytes(freeBytes);
-                if (!ProcessReceivedHeaderAndName(
-                        _hdrBuf,
-                        std::string_view(_nameBuf, _header.nameLen),
-                        freeOk,
-                        freeBytes,
-                        errReply)) {
-                    CloseClient(errReply.c_str());
-                    if (_lockedOut) {
-                        Stop();
-                    }
-                    return false;
-                }
-
-                outProgress.active = true;
-                outProgress.title = _pending.filename;
-                outProgress.bytesTotal = _header.payloadSize;
-                outProgress.statusLine = _pending.replacesExisting
-                    ? "Replaces existing FX — tap Accept"
-                    : "Tap Accept on 3DS to receive...";
-            }
-        } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
-            CloseClient(nullptr);
-        }
-        return false;
-    }
-
-    if (_stage == RxStage::AwaitingApproval) {
-        return false;
-    }
-
-    if (_stage == RxStage::ReadingPayload) {
-        if (_rxBuf.size() < 32768) _rxBuf.resize(32768);
-        size_t toRead = static_cast<size_t>(std::min<uint64_t>(_rxBuf.size(), _header.payloadSize - _bytesWritten));
-        ssize_t n = recv(_clientFd, _rxBuf.data(), toRead, 0);
-        if (n > 0) {
-            _lastProgressMs = nowMs;
-            size_t want = static_cast<size_t>(n);
-            size_t wrote = std::fwrite(_rxBuf.data(), 1, want, static_cast<FILE*>(_outFile));
-            if (wrote != want) {
-                CloseClient("ERR:SD write error during transfer\n");
-                outProgress.active = false;
-                outProgress.failed = true;
-                outProgress.statusLine = "SD write error";
-                return false;
-            }
-            _sha256.Update(_rxBuf.data(), want);
-            _bytesWritten += static_cast<uint64_t>(want);
-
-            outProgress.active = true;
-            outProgress.bytesDone = _bytesWritten;
-            outProgress.bytesTotal = _header.payloadSize;
-            outProgress.percent = static_cast<uint8_t>((_bytesWritten * 100ULL) / _header.payloadSize);
-            outProgress.statusLine = "Receiving Push v2...";
-
-            if (_bytesWritten == _header.payloadSize) {
-                FILE* outFp = static_cast<FILE*>(_outFile);
-                _outFile = nullptr;
-                bool syncOk = aura_fs_sync_file(outFp);
-                bool closeOk = (std::fclose(outFp) == 0);
-                if (!syncOk || !closeOk) {
-                    CloseClient("ERR:SD sync/close error\n");
-                    outProgress.active = false;
-                    outProgress.failed = true;
-                    outProgress.statusLine = "SD sync/close error";
-                    return false;
-                }
-                aura_fs_sync_parent_dir(_partPath.c_str());
-
-                auto computed = _sha256.Final();
-                if (!ConstantTimeEquals(computed.data(), _header.payloadSha256.data(), 32)) {
-                    CloseClient("ERR:SHA256 mismatch\n");
-                    outProgress.active = false;
-                    outProgress.failed = true;
-                    outProgress.statusLine = "Transfer SHA-256 mismatch";
-                    return false;
-                }
-
-                std::string ackOrErr;
-                std::string shaHex;
-                std::string finErr;
-                auto heartbeat = [this]() {
-                    static constexpr const char kVerifying[] = "VERIFYING\n";
-                    if (_clientFd >= 0) {
-                        (void)SendAllNonBlocking(_clientFd, kVerifying, sizeof(kVerifying) - 1);
-                    }
-                };
-                if (!FinalizeClosedPartPayload(
-                        _partPath,
-                        _activeDestPath,
-                        _pending.kind,
-                        _pending.effectId,
-                        _header.nonce,
-                        _header.payloadSha256,
-                        _header.payloadSize,
-                        ackOrErr,
-                        shaHex,
-                        finErr,
-                        heartbeat)) {
-                    CloseClient(ackOrErr.c_str());
-                    outProgress.active = false;
-                    outProgress.failed = true;
-                    outProgress.statusLine = finErr.empty() ? "Finalize failed" : finErr;
-                    return false;
-                }
-
-                _partPath.clear();
-                _ownsPartFile = false;
-                outPush.kind = _header.kind;
-                outPush.filename = _pending.filename;
-                outPush.savedPath = (_pending.kind == PushKind::EffectJson)
-                    ? (_effectsRoot + "/" + _pending.effectId + "/effect.json")
-                    : _activeDestPath;
-                outPush.titleId = _header.titleId;
-                outPush.bytesWritten = _bytesWritten;
-                outPush.sha256Hex = shaHex;
-                CloseClient(ackOrErr.c_str());
-                return true;
-            }
-        } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
-            CloseClient("ERR:Truncated transfer\n");
-        }
-    }
-    return false;
-#else
     (void)outPush; (void)outProgress; (void)pauseAcceptNew;
     return false;
-#endif
 }
+
+#endif
 
 bool OpenExclusiveTempPartFile(
     const std::string& basePath,

@@ -2,7 +2,7 @@
 
 # Aura (Calm & Safe · Multi-Profile & Save Engine)
 
-**Native Nintendo 3DS launcher & hardened `.cia` / QR / Push v2 installer powered by `citro2d`, stereoscopic 3D depth, and [`aura-core`](https://github.com/alfatreze/aura-core).**
+**Native Nintendo 3DS launcher & hardened `.cia` / QR / Air Sync installer powered by `citro2d`, stereoscopic 3D depth, and [`aura-core`](https://github.com/alfatreze/aura-core).**
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-ff8db8.svg)](LICENSE)
 [![Platform: Nintendo 3DS / 2DS (Luma3DS)](https://img.shields.io/badge/Platform-3DS%20%2F%202DS%20(Luma3DS)-ff6fa8.svg)](#building--running)
@@ -21,7 +21,7 @@
 - **Cover-Tinted Glass Prism & Stereoscopic 3D**: Fixed `400×240` per-eye stereo pipeline with dominant icon accent extraction, Z-plane parallax, and drifting sakura petals.
 - **Hardened Aura Installer (Calm & Safe)**:
   - **Worker-Thread CIA Installer**: Runs off the main UI loop with RAII sleep lock (`aptSetSleepAllowed(false)`), low-battery/charger preflight gate (`ptm:u`), SD free-space check (`FSUSER_GetArchiveResource`), single end-of-install `FSFILE_Flush`, and boot-time interrupted import recovery (`AM_GetPendingTitleList`).
-  - **Push Protocol v2 (`port 5000` + UDP `5001`)**: Listener is **off by default** and binds only while the Receive sheet is open; requires `sslc` hardware CSPRNG for the 6-digit pairing code (fails closed if unavailable); uses `HMAC-SHA256` authentication over all 6 supported payload kinds (`.cia`, `.nds`, theme `.json`, cover `.bmp`, effect `.json`, effect sprite `.png`/`.bmp`), LAN UDP discovery, Tap-to-Accept sheet (`ACCEPT:<hmac>`), exclusive `.part` staging, `VERIFYING` heartbeat during closed-file `SHA-256` rehash, authenticated `OK:<hmac>` ACK, per-generation staged Backdrop FX commits, and a separate explicit **Confirm CIA Install** modal before AM installation ([Wire Spec & Threat Model](docs/PUSH_V2_SPEC_AND_THREAT_MODEL.md)).
+  - **[Secure Air Sync](docs/SECURE_AIR_SYNC.md)** uses an opt-in encrypted connection on TCP port 5002 for games, artwork, backups, profiles and homebrew. Approve incoming files on the console. The receiver verifies SHA-256 from storage before publishing and refuses to overwrite existing files. Close Air Sync to review each CIA installation separately.
   - **HTTPS + SHA-256 Pinned QR Downloads**: Validates TLS certificates against bundled `romfs:/cacert.pem`, blocks insecure HTTP / unpinned URLs, displays effective origin + TMD Title ID in a separate **Confirm CIA Install** modal with a keep/delete toggle, and supports `B` cancellation.
   - **Read-Only Orphan Ticket Audit**: Inspects orphaned user application tickets cleanly without deleting tickets.
 - **Built-In Activity Log, 8-Page Game Notes & 10-Theme Studio**: Interactive dot-grid stylus notes (`/_aura/notes/notes.txt`), 14-day Activity Log, and 10 Aura 2.0 themes.
@@ -35,16 +35,16 @@
 
 | Status | Capabilities | Notes / Verification Basis |
 | --- | --- | --- |
-| **Integrated & Host-Verified (Hardware Pending)** | Clean-room User SaveData (`ARCHIVE_USER_SAVEDATA`) + partitioned DS `.sav` backup/restore (ExtData excluded); 6-step crash-safe 3DS save swap + fresh-save consent + quarantine recovery; Push v2 (OS `sslc` CSPRNG pairing, `HMAC-SHA256` header, authenticated `ACCEPT:` & `OK:` HMAC, `VERIFYING` heartbeat, 6 payload kinds, separate CIA confirm); HTTPS-only SHA-256 pinned QR downloads (`romfs:/cacert.pem` + `quirc`); fail-closed CIA worker (streamed install SHA-256) + Aura-owned pending import recovery; O3DS/N3DS memory/LRU budgets; `AIDX` v3 binary cache; Backdrop FX per-generation loader & runtime; Guest Lock & Kid-Lock PIN convenience controls | Verified on macOS host with `make -f Makefile.host test` (ASan + UBSan) and compiled for 3DS with `make all-packages -j8`; real-hardware behavior remains subject to the hardware gates below |
+| **Integrated & Host-Verified (Hardware Pending)** | Clean-room User SaveData (`ARCHIVE_USER_SAVEDATA`) + partitioned DS `.sav` backup/restore (ExtData excluded); 6-step crash-safe 3DS save swap + fresh-save consent + quarantine recovery; Secure Air Sync (encrypted records, six payload kinds, separate CIA review); HTTPS-only SHA-256 pinned QR downloads (`romfs:/cacert.pem` + `quirc`); fail-closed CIA worker (streamed install SHA-256) + Aura-owned pending import recovery; O3DS/N3DS memory/LRU budgets; `AIDX` v3 binary cache; Backdrop FX per-generation loader & runtime; Guest Lock & Kid-Lock PIN convenience controls | Verified on macOS host with `make -f Makefile.host test` (ASan + UBSan) and compiled for 3DS with `make all-packages -j8`; real-hardware behavior remains subject to the hardware gates below |
 | **Staged / External Handoff** | SD game launch uses a one-shot request and installed Aura DS bridge; `.3dsx` launch via Luma3DS `hb:ldr` IPC; Rosalina `Memories` screenshot viewer (`/luma/screenshots`) | Requires user-supplied external `nds-bootstrap` binary on SD for DS ROMs and Luma3DS `hb:ldr` at runtime for `.3dsx` titles |
-| **Pending Real-Hardware Gates** | Old 3DS `< 40 MB` peak heap verification; `.3dsx` vs `.cia` OS service permissions (`am:net`, `ptm:u`, `cam:u`, `ir:rst`, `fs:USER`); physical power-cut recovery during 6-step save swaps & CIA staging; 100-cycle `cam:u` QR camera + Push v2 receiver endurance | Not yet signed off on physical Old 3DS / New 3DS hardware |
+| **Pending Real-Hardware Gates** | Old 3DS `< 40 MB` peak heap verification; `.3dsx` vs `.cia` OS service permissions (`am:net`, `ptm:u`, `cam:u`, `ir:rst`, `fs:USER`); physical power-cut recovery during 6-step save swaps & CIA staging; 100-cycle `cam:u` QR camera + Secure Air Sync endurance | Not yet signed off on physical Old 3DS / New 3DS hardware |
 
 ---
 
 ## Building & Running
 
 ```bash
-# Run native macOS C++20 host tests (ASan + UBSan: Push v2 fuzzing, QR pinning, AM error paths, binary index)
+# Run native macOS C++20 host tests (ASan + UBSan: legacy protocol regression tests, QR pinning, AM error paths, binary index)
 make -f Makefile.host test
 
 # Build Aura.3dsx, Aura.smdh, RomFS CA bundle, and Aura.cia

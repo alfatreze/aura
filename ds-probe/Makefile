@@ -3,6 +3,8 @@ ifneq ($(wildcard /opt/wonderful/thirdparty/blocksds/core),)
 else
     export BLOCKSDS ?= /opt/blocksds/core
 endif
+AURA_CORE_DIR ?= ../../aura-core
+INCLUDEDIRS := $(AURA_CORE_DIR)/include
 NAME := AuraProbe
 GAME_TITLE := Aura storage test
 GAME_SUBTITLE := Read-only DS and DSi check

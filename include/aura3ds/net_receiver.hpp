@@ -33,7 +33,8 @@ struct ReceivedPush {
     std::string sha256Hex;
 };
 
-/// @brief Opt-in Push v2 TCP + UDP discovery receiver (off by default, HMAC-SHA256 authenticated).
+#ifndef __3DS__
+/// @brief Compatibility fixture for legacy Push v2 parsing and disk checks.
 class AuraLensPushServer {
 public:
     static constexpr uint64_t kSessionTtlMs = 300000ULL;
@@ -133,6 +134,8 @@ private:
     void PollUdpDiscovery();
     void CloseClient(const char* replyLine = nullptr);
 };
+
+#endif
 
 /// @brief Exclusively creates a unique `.part` temp file (`O_CREAT | O_EXCL | O_WRONLY`) so pre-existing `.part` files are never truncated (`R2-10`).
 bool OpenExclusiveTempPartFile(
