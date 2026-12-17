@@ -217,6 +217,7 @@ int main(int, char**) {
     recoverValidated("sdmc:/_aura/settings.json", aura_validate_json_object_file);
     recoverValidated("sdmc:/_aura/shelves.json", aura_validate_json_object_file);
     recoverValidated("sdmc:/_aura/backlog.json", aura_validate_json_object_file);
+    std::remove("sdmc:/_aura/ds/pending.ini");
     const aura::BootstrapRestoreStatus bootstrapTxStatus = aura::RestoreNdsBootstrapIniTx(
         "sdmc:/_nds/nds-bootstrap.ini",
         "sdmc:/_aura/backups/nds-bootstrap.ini.bak",
@@ -552,6 +553,11 @@ int main(int, char**) {
                         st.pendingUninstallConfirm.reset();
                         controller.ShowToast("Uninstall cancelled");
                     }
+                    break;
+                case aura3ds::ActiveModalKind::DsChoice:
+                    if (kDown & KEY_B) controller.GoBack();
+                    else if (kDown & (KEY_A | KEY_X))
+                        controller.ChooseDsRoute((kDown & KEY_A) ? st.dsChoice->preferCard : !st.dsChoice->preferCard);
                     break;
                 case aura3ds::ActiveModalKind::SharedLaunchConsent:
                     if (kDown & KEY_A) {
@@ -1551,6 +1557,14 @@ int main(int, char**) {
                         }
                         std::string err;
                         if (aura3ds::PrepareLaunchTitle(target, controller.ActiveProfile(), err)) {
+                            if (target.platform == aura3ds::PlatformKind::NdsSd) {
+                                for (auto& game : controller.State().library) {
+                                    if (game.platform == target.platform && game.ndsPath == target.ndsPath) {
+                                        ++game.playCount;
+                                        break;
+                                    }
+                                }
+                            }
                             controller.State().shouldExit = true;
                         } else {
                             aura::ClearAuraCtrLaunchSession("sdmc:");

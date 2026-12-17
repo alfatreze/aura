@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Headless Aura TWL Bridge starter ([N8]/[N9]):
 // - Crash-safe atomic .bak backup & restore of /_nds/nds-bootstrap.ini
-// - RAM-staged DMA handoff to nds-bootstrap or Aura Lite via Pico-Loader (no bytewise VRAM writes)
+// - RAM-staged DMA handoff to nds-bootstrap via Pico-Loader (no bytewise VRAM writes)
 
 #include "aura/aura_atomic_fs.h"
 #include "aura/nds_bootstrap_tx.hpp"
@@ -128,15 +128,15 @@ bool BootTargetViaPicoLoader(const char* targetNdsPath, char* errOut, size_t err
 
     u8* buf9 = nullptr;
     size_t size9 = 0;
-    if (!ReadWholeAligned("/_pico/picoLoader9.bin", buf9, size9, PLOAD_MIN_ARM9_SIZE)) {
-        std::snprintf(errOut, errLen, "Missing or invalid /_pico/picoLoader9.bin");
+    if (!ReadWholeAligned("/_aura/ds/picoLoader9.bin", buf9, size9, PLOAD_MIN_ARM9_SIZE)) {
+        std::snprintf(errOut, errLen, "Missing or invalid /_aura/ds/picoLoader9.bin");
         return false;
     }
     u8* buf7 = nullptr;
     size_t size7 = 0;
-    if (!ReadWholeAligned("/_pico/picoLoader7.bin", buf7, size7, offsetof(pload_header7_t, v2))) {
+    if (!ReadWholeAligned("/_aura/ds/picoLoader7.bin", buf7, size7, offsetof(pload_header7_t, v2))) {
         std::free(buf9);
-        std::snprintf(errOut, errLen, "Missing or invalid /_pico/picoLoader7.bin");
+        std::snprintf(errOut, errLen, "Missing or invalid /_aura/ds/picoLoader7.bin");
         return false;
     }
 
@@ -152,9 +152,12 @@ bool BootTargetViaPicoLoader(const char* targetNdsPath, char* errOut, size_t err
     hdrRam->bootDrive = PLOAD_BOOT_DRIVE_DSI_SD;
     std::memset(&hdrRam->loadParams, 0, sizeof(hdrRam->loadParams));
     std::snprintf(hdrRam->loadParams.romPath, sizeof(hdrRam->loadParams.romPath), "%s", targetNdsPath);
+    // nds-bootstrap uses argv[0] to mount its own NitroFS on the right drive.
+    auto& params = hdrRam->loadParams;
+    std::snprintf(params.arguments, sizeof(params.arguments), "sd:%s", targetNdsPath);
+    params.argumentsLength = std::strlen(params.arguments) + 1;
     if (hdrRam->apiVersion >= 2) {
         std::memset(&hdrRam->v2, 0, sizeof(hdrRam->v2));
-        std::snprintf(hdrRam->v2.launcherPath, sizeof(hdrRam->v2.launcherPath), "/_aura/lite_3ds.nds");
     }
     if (hdrRam->apiVersion >= 3) {
         hdrRam->v3.cheats = nullptr;
@@ -200,107 +203,42 @@ bool BootTargetViaPicoLoader(const char* targetNdsPath, char* errOut, size_t err
     return true;
 }
 
-const char* LocateBootstrapOrFallback() {
-    static constexpr const char* kCandidates[] = {
-        "/_nds/nds-bootstrap-release.nds",
-        "/_nds/nds-bootstrap.nds",
-        "/_aura/lite_3ds.nds",
-        "/_picoboot.nds",
-    };
-    for (const char* p : kCandidates) {
-        if (FileExists(p)) return p;
-    }
-    return nullptr;
-}
+constexpr const char* kBootstrap = "/_nds/nds-bootstrap-release.nds";
+constexpr const char* kPending = "/_aura/ds/pending.ini";
+constexpr const char* kConsumed = "/_aura/ds/consumed.ini";
+constexpr const char* kGlobal = "/_nds/nds-bootstrap.ini";
+constexpr const char* kBackup = "/_aura/backups/nds-bootstrap.ini.bak";
+constexpr const char* kJournal = "/_aura/backups/nds-bootstrap.tx.json";
 
+int Fail(const char* message) {
+    consoleDemoInit();
+    std::printf("Aura DS\n\n%s\n", message);
+    WaitForStartExit();
+    return 1;
+}
 }  // namespace
 
-int main(void) {
-    consoleDemoInit();
-    std::printf("Aura TWL Bridge v0.3\n");
-    std::printf("Mode: %s\n\n", isDSiMode() ? "TWL / DSi" : "NTR");
-
-    if (!fatInitDefault()) {
-        std::printf("FAT init failed.\n");
-        WaitForStartExit();
-        return 1;
-    }
-
-    mkdir("/_aura", 0777);
+int main() {
+    if (!isDSiMode() || !fatInitDefault()) return Fail("Console SD unavailable.");
+    // Consume a request once. Opening the bridge from HOME must never replay a
+    // previous player's game or fall through to someone else's global INI.
+    if (!FileExists(kPending)) return Fail("Choose a DS game in Aura.");
+    std::remove(kConsumed);
+    if (std::rename(kPending, kConsumed) != 0) return Fail("Cannot claim launch request.");
     mkdir("/_aura/backups", 0777);
     mkdir("/_aura/logs", 0777);
-    mkdir("/_nds", 0777);
-
-    static constexpr const char* kAuraIni = "/_aura/nds-bootstrap.ini";
-    static constexpr const char* kGlobalIni = "/_nds/nds-bootstrap.ini";
-    static constexpr const char* kBackupIni = "/_aura/backups/nds-bootstrap.ini.bak";
-    static constexpr const char* kTxJson = "/_aura/backups/nds-bootstrap.tx.json";
-
-    if (FileExists(kAuraIni)) {
-        if (aura::RestoreNdsBootstrapIniTx(kGlobalIni, kBackupIni, kTxJson) ==
-            aura::BootstrapRestoreStatus::FailedPreserveEvidence) {
-            AppendBridgeLog("ABORT: Corrupt nds-bootstrap tx state before staging");
-            std::printf("Error: corrupt nds-bootstrap tx state.\nLaunch aborted to protect saves.\n");
-            WaitForStartExit();
-            return 1;
-        }
-        std::string txErr;
-        if (!aura::StageNdsBootstrapIniTx(kAuraIni, kGlobalIni, kBackupIni, kTxJson, "twlbridge", txErr)) {
-            AppendBridgeLog(txErr.empty() ? "ABORT: StageNdsBootstrapIniTx failed" : txErr.c_str());
-            std::printf(
-                "Error staging nds-bootstrap.ini:\n%s\nLaunch aborted.\n",
-                txErr.empty() ? "Unknown staging error" : txErr.c_str());
-            WaitForStartExit();
-            return 1;
-        }
-        AppendBridgeLog("Staged Aura ini transactionally to /_nds/nds-bootstrap.ini");
-    } else {
-        const aura::BootstrapRestoreStatus rst =
-            aura::RestoreNdsBootstrapIniTx(kGlobalIni, kBackupIni, kTxJson);
-        switch (rst) {
-            case aura::BootstrapRestoreStatus::RestoredOriginal:
-                AppendBridgeLog("Restored /_nds/nds-bootstrap.ini from tx backup");
-                std::printf("Restored original /_nds/nds-bootstrap.ini.\n");
-                break;
-            case aura::BootstrapRestoreStatus::RemovedStagedOriginalAbsent:
-                AppendBridgeLog("Removed temporary /_nds/nds-bootstrap.ini (no original)");
-                std::printf("Removed temporary /_nds/nds-bootstrap.ini.\n");
-                break;
-            case aura::BootstrapRestoreStatus::SkippedExternalModification:
-                AppendBridgeLog("Preserved externally edited /_nds/nds-bootstrap.ini");
-                std::printf("Preserved edited /_nds/nds-bootstrap.ini.\n");
-                break;
-            case aura::BootstrapRestoreStatus::FailedPreserveEvidence:
-                AppendBridgeLog("ABORT: Failed restoring /_nds/nds-bootstrap.ini (evidence kept)");
-                std::printf("Error restoring /_nds/nds-bootstrap.ini\n(evidence kept in /_aura/backups).\nLaunch aborted to protect saves.\n");
-                WaitForStartExit();
-                return 1;
-            case aura::BootstrapRestoreStatus::Clean:
-                if (!FileExists(kGlobalIni) && FileExists(kBackupIni)) {
-                    if (aura_atomic_copy_file(kBackupIni, kGlobalIni)) {
-                        std::remove(kBackupIni);
-                        AppendBridgeLog("Restored legacy /_nds/nds-bootstrap.ini from backup");
-                        std::printf("Restored original /_nds/nds-bootstrap.ini.\n");
-                    }
-                }
-                break;
-        }
-    }
-
-    const char* target = LocateBootstrapOrFallback();
-    if (target) {
-        char bootErr[128]{};
-        AppendBridgeLog(target);
-        std::printf("Booting %s...\n", target);
-        if (!BootTargetViaPicoLoader(target, bootErr, sizeof(bootErr))) {
-            AppendBridgeLog(bootErr);
-            std::printf("Boot error: %s\n", bootErr);
-        }
-    } else {
-        AppendBridgeLog("No nds-bootstrap or Aura Lite binary found on SD");
-        std::printf("Missing nds-bootstrap / Aura Lite on SD.\nCopy /_nds/nds-bootstrap.nds or /_aura/lite_3ds.nds.\n");
-    }
-
-    WaitForStartExit();
-    return 0;
+    char err[160]{};
+    if (!ValidateNdsRomHeader(kBootstrap, err, sizeof(err))) return Fail(err);
+    if (aura::RestoreNdsBootstrapIniTx(kGlobal, kBackup, kJournal) ==
+        aura::BootstrapRestoreStatus::FailedPreserveEvidence)
+        return Fail("Check the previous DS settings backup in Aura.");
+    std::string message;
+    if (!aura::StageNdsBootstrapIniTx(kConsumed, kGlobal, kBackup, kJournal, "twlbridge", message))
+        return Fail(message.c_str());
+    std::remove(kConsumed);
+    BootTargetViaPicoLoader(kBootstrap, err, sizeof(err));
+    // A successful handoff never returns. Restore immediately on local failure.
+    AppendBridgeLog(err);
+    aura::RestoreNdsBootstrapIniTx(kGlobal, kBackup, kJournal);
+    return Fail(err);
 }

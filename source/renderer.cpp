@@ -2084,6 +2084,25 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             DrawTextInBox(buf, font, 166, 174, 122, 32, 0.44f, ToC2D(txt), C2D_AlignCenter, "Cancel (B)", 4.0f);
             break;
         }
+        case ActiveModalKind::DsChoice: {
+            const auto& choice = *st.dsChoice;
+            C2D_DrawRectSolid(0, 0, 0.5f, 320, 240, C2D_Color32(8, 6, 16, 175));
+            DrawRoundedRect(12, 12, 296, 216, 14, cardBg);
+            DrawTextC2D(buf, font, 160, 23, 0.50f, ToC2D(txt), C2D_AlignCenter, "Where to play?");
+            DrawTextC2DFit(buf, font, 24, 50, 272, 0.45f, ToC2D(txt), C2D_AlignLeft, choice.game.name.c_str());
+            const auto profile = "Aura · " + controller.ActiveProfile().displayName + " · Console SD · " +
+                FormatSaveSlotLabel(choice.game.saveSlot);
+            DrawTextC2DFit(buf, font, 24, 74, 272, 0.42f, ToC2D(accInk), C2D_AlignLeft, profile.c_str());
+            DrawTextC2DFit(buf, font, 24, 98, 272, 0.41f, ToC2D(sub), C2D_AlignLeft, "Slot-1 starts the inserted DS card.");
+            DrawTextC2DFit(buf, font, 24, 116, 272, 0.41f, ToC2D(sub), C2D_AlignLeft, "On a flashcart, choose the player and game");
+            DrawTextC2DFit(buf, font, 24, 134, 272, 0.41f, ToC2D(sub), C2D_AlignLeft, "there. Saves stay separate until synced.");
+            DrawRoundedRect(24, 158, 132, 32, 12, ToC2D(accInk));
+            DrawTextInBox(buf,font,24,158,132,32,0.44f,ToC2D(onAcc),C2D_AlignCenter,choice.preferCard?"Slot-1 (A)":"Aura (A)",4);
+            DrawRoundedRect(164, 158, 132, 32, 12, pillBg);
+            DrawTextInBox(buf,font,164,158,132,32,0.44f,ToC2D(txt),C2D_AlignCenter,choice.preferCard?"Aura (X)":"Slot-1 (X)",4);
+            DrawTextC2D(buf,font,160,197,0.40f,ToC2D(sub),C2D_AlignCenter,"Cancel (B)");
+            break;
+        }
         case ActiveModalKind::SharedLaunchConsent: {
             const auto& c = *st.pendingSharedLaunchConsent;
             C2D_DrawRectSolid(0, 0, 0.5f, 320, 240, C2D_Color32(8, 6, 16, 175));
@@ -2418,6 +2437,12 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
                     return;
                 }
             }
+            return;
+        case ActiveModalKind::DsChoice:
+            if (ty >= 158 && ty <= 190) {
+                if (tx >= 24 && tx <= 156) controller.ChooseDsRoute(st.dsChoice->preferCard);
+                else if (tx >= 164 && tx <= 296) controller.ChooseDsRoute(!st.dsChoice->preferCard);
+            } else if (ty >= 195 && ty <= 226) controller.GoBack();
             return;
         case ActiveModalKind::SharedLaunchConsent:
             if (ty >= 174 && ty <= 212) {

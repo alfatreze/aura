@@ -29,12 +29,18 @@ enum class ActiveModalKind : uint8_t {
     CiaConfirm,
     RestoreConfirm,
     UninstallConfirm,
+    DsChoice,
     SharedLaunchConsent,
     FreshSaveConfirm,
     ExternalImportConfirm,
     CartSpotlight,
     PushConfirm,
     QrConfirm,
+};
+
+struct DsChoice {
+    TitleEntry game, card;
+    bool preferCard;
 };
 
 struct PendingFreshSaveConfirm {
@@ -161,6 +167,7 @@ struct AuraAppState {
     bool requestConfirmRestore = false;
     std::optional<PendingUninstallTarget> pendingUninstallConfirm;
     bool requestUninstallSelected = false;
+    std::optional<DsChoice> dsChoice;
     std::optional<PendingSharedLaunchConsent> pendingSharedLaunchConsent;
     bool sharedLaunchConsented = false;
     std::optional<PendingFreshSaveConfirm> pendingFreshSaveConfirm;
@@ -233,6 +240,7 @@ struct AuraAppState {
         if (pendingCiaConfirm.has_value()) return ActiveModalKind::CiaConfirm;
         if (pendingRestoreConfirm.has_value()) return ActiveModalKind::RestoreConfirm;
         if (pendingUninstallConfirm.has_value()) return ActiveModalKind::UninstallConfirm;
+        if (dsChoice) return ActiveModalKind::DsChoice;
         if (pendingSharedLaunchConsent.has_value()) return ActiveModalKind::SharedLaunchConsent;
         if (pendingFreshSaveConfirm.has_value()) return ActiveModalKind::FreshSaveConfirm;
         if (pendingExternalImportConfirm.has_value()) return ActiveModalKind::ExternalImportConfirm;
@@ -344,6 +352,7 @@ public:
     bool SaveNotesToSd() const;
     void LoadNotesFromSd();
 
+    void ChooseDsRoute(bool card);
     bool RequestLaunchSelected();
     void RequestInstallSelectedCia(bool deleteAfter);
     bool StageReceivedCiaForConfirmation(

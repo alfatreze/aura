@@ -1,3 +1,5 @@
+#include "aura3ds/ds_launch.hpp"
+#include <filesystem>
 #include "aura/aura_atomic_fs.h"
 #include "aura/aura_launch_state.h"
 #include "aura/aura_resolve_save.h"
@@ -3400,9 +3402,78 @@ void TestMenuTouchHitboxes() {
     ++gPassed;
 }
 
+void TestDirectDsLaunch() {
+    using namespace aura3ds;
+    namespace fs = std::filesystem;
+    char pattern[] = "/tmp/aura-ds-XXXXXX";
+    const auto temp = mkdtemp(pattern);
+    CHECK(temp != nullptr);
+    if (!temp) return;
+    const std::string root(temp);
+    fs::create_directories(root+"/_aura/ds");
+    fs::create_directories(root+"/roms/nds/saves");
+    auto pref = root+"/_aura/ds/route.txt";
+    CHECK(ReadDsRoute(root) == DsRoute::Ask);
+    std::ofstream(pref) << "card\n";
+    CHECK(ReadDsRoute(root) == DsRoute::Card);
+    std::ofstream(pref) << "aura\n";
+    CHECK(ReadDsRoute(root) == DsRoute::Aura);
+    std::ofstream(pref) << "aura\ncard\n";
+    CHECK(ReadDsRoute(root) == DsRoute::Ask);
+    TitleEntry game, card;
+    game.platform = PlatformKind::NdsSd;
+    game.ndsPath = "/roms/nds/Game.nds";
+    game.productCode = "NTR-ABCD";
+    game.sizeBytes = 1024;
+    card.platform = PlatformKind::Slot1Cart;
+    AuraController ctrl;
+    ctrl.State().dsChoice = DsChoice{game,card,false};
+    CHECK(ctrl.State().HasBlockingModal());
+    ctrl.GoBack();
+    CHECK(!ctrl.State().pendingLaunch && !ctrl.State().dsChoice);
+    ctrl.State().dsChoice = DsChoice{game,card,true};
+    ctrl.ChooseDsRoute(true);
+    CHECK(ctrl.State().pendingLaunch->platform == PlatformKind::Slot1Cart);
+    ctrl.State().dsChoice = DsChoice{game,card,false};
+    ctrl.ChooseDsRoute(false);
+    CHECK(ctrl.State().pendingLaunch->ndsPath == game.ndsPath);
+    std::string error;
+    CHECK(!CheckDsGame(root,game,error));
+    std::string rom(1024, '\0');
+    rom.replace(12,4,"ABCD");
+    rom[0x21]=rom[0x31]=2;
+    rom[0x2c]=rom[0x3c]=16;
+    std::ofstream(root+game.ndsPath) << rom;
+    CHECK(CheckDsGame(root,game,error));
+    auto other=game;
+    other.productCode="NTR-DIIF";
+    CHECK(!CheckDsGame(root,other,error));
+    other.ndsPath="/roms/nds/a\nSAV_PATH=bad.nds";
+    CHECK(AuraController::BuildNdsBootstrapIni(other,false).empty());
+    const std::string sav="/roms/nds/Game.sav";
+    CHECK(!PrepareDsSave(root,game,true,sav,error));
+    std::ofstream(root+"/_aura/ds/ROMList.h") << "\t{0x44434241, 0x00000002},\n";
+    std::ofstream(root+"/roms/nds/saves/Game.sav") << "existing";
+    CHECK(!PrepareDsSave(root,game,true,sav,error));
+    CHECK(!fs::exists(root+sav));
+    fs::remove(root+"/roms/nds/saves/Game.sav");
+    CHECK(PrepareDsSave(root,game,true,sav,error));
+    CHECK(fs::file_size(root+sav)==8192);
+    std::ofstream(root+sav) << "short";
+    CHECK(!PrepareDsSave(root,game,true,sav,error));
+    CHECK(fs::file_size(root+sav)==5);
+    fs::remove(root+sav);
+    std::ofstream(root+sav+".bak") << "backup";
+    CHECK(!PrepareDsSave(root,game,true,sav,error));
+    CHECK(!fs::exists(root+sav));
+    fs::remove_all(root);
+    ++gPassed;
+}
+
 }  // namespace
 
 int main() {
+    TestDirectDsLaunch();
     TestOver300TitlesBypassAndFilters();
     TestLayoutsDrawerTogglesAndNdsBootstrap();
     TestGiftUnwrapThemesAnd3DDepth();

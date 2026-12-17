@@ -420,7 +420,7 @@ TitleScanResult ScanInstalledTitlesChecked(
     bool cardInserted = false;
     if (R_SUCCEEDED(FSUSER_CardSlotIsInserted(&cardInserted)) && cardInserted) {
         FS_CardType cardType = CARD_CTR;
-        FSUSER_GetCardType(&cardType);
+        if (R_FAILED(FSUSER_GetCardType(&cardType))) cardType = CARD_CTR;
         if (cardType == CARD_CTR) {
             u32 cc = 0;
             u64 ctid = 0;
@@ -445,16 +445,9 @@ TitleScanResult ScanInstalledTitlesChecked(
                 }
                 out.push_back(std::move(e));
             }
-        } else {
+        } else if (cardType == CARD_TWL) {
             TitleEntry e;
-            e.titleId = 0x0004800000000000ULL;
-            e.mediaType = MEDIATYPE_GAME_CARD;
-            e.platform = PlatformKind::Slot1Cart;
-            e.name = "Lumen / DS Game Card";
-            e.publisher = "Slot-1 DS Flashcart";
-            e.productCode = "NTR-SLOT1";
-            e.coverAccent = aura::Rgb8(184, 146, 255);
-            out.push_back(std::move(e));
+            if (TryScanInsertedCart(e)) out.push_back(std::move(e));
         }
     }
 
@@ -784,7 +777,7 @@ bool TryScanInsertedCart(TitleEntry& outCart) {
         return false;
     }
     FS_CardType cardType = CARD_CTR;
-    FSUSER_GetCardType(&cardType);
+    if (R_FAILED(FSUSER_GetCardType(&cardType))) return false;
     if (cardType == CARD_CTR) {
         u32 cc = 0;
         u64 ctid = 0;
@@ -807,8 +800,14 @@ bool TryScanInsertedCart(TitleEntry& outCart) {
             return true;
         }
     }
+    if (cardType != CARD_TWL) return false;
     outCart = TitleEntry{};
     outCart.titleId = 0x0004800000000000ULL;
+    u32 count = 0;
+    u64 program = 0;
+    if (R_SUCCEEDED(AM_GetTitleList(&count, MEDIATYPE_GAME_CARD, 1, &program)) &&
+        count == 1 && (program >> 32) == 0x00048000ULL)
+        outCart.titleId = program;
     outCart.mediaType = MEDIATYPE_GAME_CARD;
     outCart.platform = PlatformKind::Slot1Cart;
     outCart.name = "Slot-1 DS Cartridge";

@@ -1,3 +1,5 @@
+#include "aura3ds/ds_launch.hpp"
+#include "aura3ds/title_scanner.hpp"
 #include "aura3ds/state.hpp"
 #include "aura/aura_atomic_fs.h"
 #include "aura/aura_resolve_save.h"
@@ -833,6 +835,9 @@ void AuraController::GoBack() {
         case ActiveModalKind::UninstallConfirm:
             _state.pendingUninstallConfirm.reset();
             return;
+        case ActiveModalKind::DsChoice:
+            _state.dsChoice.reset();
+            return;
         case ActiveModalKind::SharedLaunchConsent:
             _state.pendingSharedLaunchConsent.reset();
             _state.sharedLaunchConsented = false;
@@ -1021,6 +1026,7 @@ void AuraController::OnCartSlotTransition(bool prevInserted, bool nowInserted, c
         }
         ShowToast("Cartridge clicked in: " + cartEntry->name);
     } else if (prevInserted && !nowInserted) {
+        _state.dsChoice.reset();
         _state.cartSpotlight.reset();
         ShowToast("Cartridge ejected");
     }
@@ -1356,6 +1362,12 @@ const TitleEntry* AuraController::SurpriseMe(uint32_t seedOverride) {
     return t;
 }
 
+void AuraController::ChooseDsRoute(bool card) {
+    if (!_state.dsChoice) return;
+    _state.pendingLaunch = card ? _state.dsChoice->card : _state.dsChoice->game;
+    _state.dsChoice.reset();
+}
+
 bool AuraController::RequestLaunchSelected() {
     if (_state.HasBlockingModal()) return false;
     if (_state.profilesManifestCorrupt) {
@@ -1369,9 +1381,18 @@ bool AuraController::RequestLaunchSelected() {
         TriggerGiftUnwrap();
         return false;
     }
-    t->playCount += 1;
     _state.sharedLaunchConsented = false;
     _state.freshSaveConsented = false;
+    if (t->platform == PlatformKind::NdsSd) {
+        auto route = ReadDsRoute(_state.profileSdRoot);
+        TitleEntry card;
+        if (route != DsRoute::Aura && TryScanInsertedCart(card) && card.productCode == "NTR-SLOT1") {
+            _state.dsChoice = DsChoice{*t, card, route == DsRoute::Card};
+            return true;
+        }
+    } else {
+        t->playCount += 1;
+    }
     _state.pendingLaunch = *t;
     ShowToast("Launching " + t->name + "...");
     return true;
@@ -1509,6 +1530,9 @@ std::string AuraController::BuildNdsBootstrapIniWithSavePath(
     const std::string& resolvedSavePath) {
 
     if (entry.ndsPath.empty() || resolvedSavePath.empty()) return {};
+    for (const auto* path : {&entry.ndsPath, &resolvedSavePath})
+        for (unsigned char ch : *path)
+            if (ch < 32 || ch == 127) return {};
 
     char canonRom[AURA_MAX_SAVE_PATH]{};
     if (!aura_canonicalize_rom_path(entry.ndsPath.c_str(), canonRom, sizeof(canonRom))) {
@@ -1537,6 +1561,7 @@ std::string AuraController::BuildNdsBootstrapIniWithSavePath(
         << "NDS_PATH = sd:" << ndsRel << "\n"
         << "SAV_PATH = sd:" << cleanSav << "\n"
         << "LANGUAGE = -1\n"
+        << "CONSOLE_MODEL = 2\n"
         << "DSI_MODE = 0\n"
         << "BOOST_CPU = 1\n"
         << "BOOST_VRAM = 1\n"

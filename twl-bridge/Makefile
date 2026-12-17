@@ -40,5 +40,5 @@ arm7:
 $(ROM): arm9 arm7
 	@echo "  NDSTOOL $@"
 	$(V)$(BLOCKSDS)/tools/ndstool/ndstool -c $@ \
-		-7 build/arm7.elf -9 build/arm9.elf \
+		-7 build/arm7.elf -9 build/arm9.elf -g HAUL 01 AURADS -uc 3 -u 00030004 \
 		-b $(GAME_ICON) "$(GAME_TITLE);$(GAME_SUBTITLE);$(GAME_AUTHOR)"

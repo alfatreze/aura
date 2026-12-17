@@ -1,56 +1,35 @@
-# Week-1 Real-Hardware Spike: Aura TWL Bridge & Aura Lite `nds-bootstrap` Backend
+# DS launch preview
 
-**Status:** Scoped for Week 1 (replaces hard-coded TWiLight Menu++ chainloading removed in v0.1).  
-**Owner:** Aura / Aura Lite Ecosystem  
-**Applies to:** `ds-ecosystem/aura` (3DS host launcher) & `ds-ecosystem/aura-lite` (DS/TWL shell)
+This experimental build needs a physical console test. Use a backed-up card and a spare game save for the first run.
 
----
+## One-time setup
 
-## 1. Why TWiLight Chainloading Was Removed in v0.1
+1. On a 3DS already running Luma3DS, connect the console SD to Lens DEV. Select Software → DS game support. Select a route, then prepare the SD.
+2. On the console, open GodMode9. Select 0:/_aura/AURA_TWL_BRIDGE.nds and use NDS image options → Build CIA from file. This is the Aura helper, never the game file.
+3. In FBI, check that the resulting CIA in /gm9/out has the expected title ID 000480044841554C before installing it. Stop if that ID already belongs to another title.
+4. Install /cias/Aura.cia to update the HOME Menu app or run the updated /3ds/Aura/Aura.3dsx from Homebrew Launcher.
+5. Copy a supported DS game to /roms/nds via Lens or Air Sync. Launch the game from Aura. TWiLight Menu++ is unnecessary.
 
-In early drafts, launching an SD `.nds` ROM from Aura overwrote global `/_nds/nds-bootstrap.ini` in place and attempted to APT-chainload TWiLight Menu++ (`0004800554574C44`). That created two unacceptable failure modes:
-1. Destructive clobbering of any existing TWiLight Menu++ / `nds-bootstrap` settings on the user's SD card without backup/restore.
-2. Broken UX when TWiLight Menu++ is not installed — violating Aura's goal of being a clean, self-contained launcher.
+## Routing and player data
 
-In **v0.1**, Aura writes only its own isolated config (`/\_aura/nds-bootstrap.ini`) cleanly and refuses destructive global writes. **Week 1** validates the native handoff architecture on real Old 3DS / New 3DS / 2DS hardware before coding v0.2.
+The console preference is stored in /_aura/ds/route.txt. When Slot-1 holds a DS card, ask offers Aura on A and the inserted card on X. Card preference reverses these actions. Aura preference skips the prompt. B cancels. Without a DS card, the SD game is the only route.
 
----
+Slot-1 can be a retail game. Aura opens the inserted card and cannot see its filesystem or forward a game selection to arbitrary flashcart firmware. On a flashcart running Aura Lite, choose the player and game there.
 
-## 2. Architecture Under Validation
+Aura resolves the SD save using the active player and slot. The owner uses a sibling .sav, .sav1, .sav2 or .sav3. Other players use their own /_aura/p/<uid>/nds directory and a game code plus the canonical ROM path hash. Moving a ROM can therefore change which save is found. Back up before moving games. For an existing saves/Game.sav, close the game, back up the original and copy it beside Game.nds only if the owner has no save there already.
 
-```text
-  [Aura (CTR 3DS App)]
-     │ writes sdmc:/_aura/twl_launch.ini (ROM path, save slot, wide/AP flags)
-     │ aptSetChainloader(AURA_TWL_BRIDGE_TID, MEDIATYPE_NAND)
-     ▼
-  [Aura TWL Bridge (.cia, UniqueId 0x48004..., Headless DSiWare)]
-     │ 1. Checks & backs up existing /_nds/nds-bootstrap.ini -> /_aura/backups/nds-bootstrap.ini.bak
-     │    if not already backed up for active session.
-     │ 2. Renders isolated nds-bootstrap.ini + invokes nds-bootstrap.nds (SD card)
-     │    OR boots /_aura/lite_3ds.nds (Aura Lite w/ nds-bootstrap backend fallback).
-     ▼
-  [nds-bootstrap] ──(Exit / Soft-Reset)──► [Aura TWL Bridge restores ini & returns to Aura CTR]
-```
+Lens → Profiles → Sync profiles pairs players. Select which main saves to copy and in which direction. Other slots, active player selection and PINs stay local. Save files cannot be merged. Sync before changing devices and after closing the game.
 
-### Dual Fallback Path
-1. **Direct Headless Bridge (`nds-bootstrap`)**: Zero external UI flashes — boots directly from Aura CoverFlow into the DS game via `nds-bootstrap-release.nds` / `nds-bootstrap-nightly.nds`.
-2. **Aura Lite DS-Mode Fallback (`aura-lite`)**: Gain an `nds-bootstrap` loader backend alongside `pico-loader` in `aura-lite` when running under CTR SD (`sdmc:/_nds/nds-bootstrap*.nds`) so users wanting per-game cheats, AP DB toggles, or DS-mode theming get the full Sakura-inspired DS menu without leaving the Aura family.
+## Handoff and recovery
 
----
+Aura verifies the mounted ROM and installed HAUL title and prepares a single-use request at /_aura/ds/pending.ini. The DSiWare bridge claims it, stages the global nds-bootstrap settings with a journal and starts the external release binary via Pico Loader in DSi SD mode. Aura restores the prior settings on its next start. Local bridge failures attempt immediate recovery. External edits are preserved.
 
-## 3. Week-1 Verification Checklist (Real Hardware)
+The release loader lives in /_nds/nds-bootstrap-release.nds. Pico Loader is private to /_aura/ds. Lens downloads the unmodified melonDS save-size table from DS-Homebrew/TWiLightMenu revision f40a056d1af930adbda52850f41ef9fd3f16a059 as a data file and checks its SHA-256. No menu code is linked into Aura. Unknown sizes require an existing save. Existing saves are never expanded automatically.
 
-| Test Case | Old 3DS / 2DS | New 3DS / 2DS XL | Pass Criteria |
-| --- | --- | --- | --- |
-| DSiWare TWL TitleId boot (`aptSetChainloader` CTR → TWL) | [ ] | [ ] | Bridge boots in <1.5s from `Aura.cia` AND `Aura.3dsx` |
-| Non-destructive `/_nds/nds-bootstrap.ini` backup & restore | [ ] | [ ] | Original TWiLight `.ini` matches byte-for-byte after exit |
-| `nds-bootstrap` card-less ROM launch + `.sav` routing to `/_aura/saves/` | [ ] | [ ] | Saves land cleanly without overwriting TWiLight `/saves/` |
-| Widescreen cheat / TWL_FIRM patch toggle | [ ] | [ ] | `TwlBg.cxi` widescreen applies when enabled and Luma game patching is active |
-| Aura Lite (`nds-bootstrap` backend) manual browse launch | [ ] | [ ] | Launches from Bridge or standalone DS mode & detects SD cleanly |
+## Hardware checks still required
 
----
-
-## 4. Open Technical Questions to Settle in Week 1
-
-1. Confirm whether `nds-bootstrap` `UNLAUNCH` / `HB_RETURN` arguments cleanly return to a CTR Title ID (`000400000A0A0000`) or require `Aura TWL Bridge` to restore `/_nds/nds-bootstrap.ini.bak` inside the next Aura CTR boot (`LoadLibrary` startup sweep).
-2. Benchmark TWL bridge `.cia` size (<2 MB DSiWare NAND footprint) and validate minimal SRL header + `libnds` FatFs SD init time on Luma3DS v13.x.
+- Verify GodMode9 conversion, bridge installation and cold start from both Aura entry points.
+- With no cartridge, launch twice and confirm progress in the same slot. Repeat under a second player and check owner data remains unchanged.
+- Start with a pre-existing global INI. Reopen Aura and compare its restored bytes. Repeat without an INI.
+- Insert a DS flashcart and check A, X, B, card removal, and the active player in Aura Lite. Repeat with a retail DS game and a 3DS game.
+- Compare matching profiles in Lens, copy a test main save and recheck both devices. Test diverging saves and a mismatched revision.

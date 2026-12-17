@@ -1,3 +1,5 @@
+#include "aura3ds/ds_launch.hpp"
+#include "aura3ds/title_scanner.hpp"
 #include "aura3ds/launcher.hpp"
 #include "aura/aura_atomic_fs.h"
 #include "aura/aura_launch_state.h"
@@ -111,10 +113,34 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
         return true;
     }
 
+    if (entry.platform == PlatformKind::Slot1Cart && entry.productCode == "NTR-SLOT1") {
+        TitleEntry live;
+        if (!TryScanInsertedCart(live) || live.productCode != entry.productCode ||
+            live.titleId != entry.titleId) {
+            outError = "DS card changed · select the inserted card again";
+            return false;
+        }
+    }
     if (entry.platform == PlatformKind::NdsSd) {
         aura::ClearAuraCtrLaunchSession("sdmc:");
-        if (entry.ndsPath.empty()) {
-            outError = "Missing .nds ROM path";
+        u64 bridge = kDsBridgeId;
+        AM_TitleInfo installed{};
+        if (R_FAILED(AM_GetTitleInfo(MEDIATYPE_NAND, 1, &bridge, &installed)) ||
+            installed.titleID != bridge) {
+            outError = "Install Aura DS Bridge · Lens > Software > DS games";
+            return false;
+        }
+        for (auto path : {"sdmc:/_nds/nds-bootstrap-release.nds", "sdmc:/_aura/ds/picoLoader7.bin",
+                          "sdmc:/_aura/ds/picoLoader9.bin", "sdmc:/_aura/ds/ROMList.h"}) {
+            if (!aura_fs_file_exists(path)) {
+                outError = "Set up DS games in Aura Lens > Software";
+                return false;
+            }
+        }
+        if (!CheckDsGame("sdmc:", entry, outError)) return false;
+        if (aura_fs_probe_file("sdmc:/_aura/backups/nds-bootstrap.tx.json") != AURA_PROBE_ABSENT ||
+            aura_fs_probe_file("sdmc:/_aura/backups/nds-bootstrap.ini.bak") != AURA_PROBE_ABSENT) {
+            outError = "Check the previous DS settings backup first";
             return false;
         }
         EnsureDirRecursive("sdmc:/_aura/saves");
@@ -209,11 +235,8 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
             outError = "Generated nds-bootstrap.ini invalid or missing SAV_PATH";
             return false;
         }
-        const char* destPath = "sdmc:/_aura/nds-bootstrap.ini";
-        if (!aura_atomic_write_bytes(destPath, ini.data(), ini.size())) {
-            outError = "Failed atomically writing /_aura/nds-bootstrap.ini";
+        if (!PrepareDsSave("sdmc:", entry, activeProfile.isOwner, resolvedSav, outError))
             return false;
-        }
 
         AuraLaunchState launchState{};
         aura_sanitize_uid8(activeProfile.uid8.c_str(), launchState.uid8);
@@ -236,9 +259,15 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
             return false;
         }
 
-        AuraLog(LogLevel::Info, "Staged /_aura/nds-bootstrap.ini for " + entry.ndsPath + " (" + activeProfile.uid8 + ")");
-        outError = "Saved /_aura/nds-bootstrap.ini — run AURA_TWL_BRIDGE.nds or Aura Lite";
-        return false;
+        if (!aura_atomic_write_bytes("sdmc:/_aura/ds/pending.ini", ini.data(), ini.size())) {
+            outError = "Failed to prepare DS launch";
+            return false;
+        }
+        gArmedTitleId = bridge;
+        gArmedMediaType = MEDIATYPE_NAND;
+        gHasArmedApt = true;
+        outError.clear();
+        return true;
     }
 
     if (entry.titleId == 0) {

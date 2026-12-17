@@ -883,8 +883,9 @@ bool PrepareCtr3dsSaveBeforeLaunch(
             outNeedsSharedConsent = true;
             outSharedOwnerDisplay = ownerFallbackDisp;
             if (entry.platform == PlatformKind::Slot1Cart || entry.mediaType == 2) {
-                outSharedReason = "Slot-1 cartridge save is stored on the cart and shared with " +
-                                  ownerFallbackDisp + ".";
+                outSharedReason = entry.productCode == "NTR-SLOT1"
+                    ? "Slot-1 uses its own saves. Choose your player on the flashcart."
+                    : "Slot-1 cartridge save is stored on the cart and shared with " + ownerFallbackDisp + ".";
             } else if (entry.platform == PlatformKind::Homebrew) {
                 outSharedReason = "Homebrew app writes directly to SD and shares data with " +
                                   ownerFallbackDisp + ".";
