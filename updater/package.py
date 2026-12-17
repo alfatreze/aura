@@ -9,7 +9,7 @@ p.add_argument("--verify", action="store_true")
 p.add_argument("--header", type=Path)
 p.add_argument("--version")
 p.add_argument("--build", type=int)
-p.add_argument("--notes", default="Signed updates from Lens, Air Sync or Wi-Fi.")
+p.add_argument("--notes", default="System & Diagnostics now shows your running Aura version. After restarting, look for 0.4.0-dev.3.")
 a = p.parse_args()
 if a.header:
     a.header.write_text('constexpr char devKey[] = R"PEM(' + pub.read_text() + ')PEM";\n')

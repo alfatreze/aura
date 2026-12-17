@@ -24,8 +24,8 @@ ROMFS_BIN		:= $(BUILD)/romfs.bin
 ROMFS_FILES		:= romfs/AuraUpdate.3dsx romfs/cacert.pem $(wildcard romfs/effects/*/effect.json)
 APP_TITLE		:= Aura
 # Keep preview versions separate from the monotonically increasing CIA title build.
-AURA_VERSION    := 0.4.0-dev.2
-AURA_TITLE_BUILD := 2
+AURA_VERSION    := 0.4.0-dev.3
+AURA_TITLE_BUILD := 3
 APP_DESCRIPTION := Aura $(AURA_VERSION) | 3DS and DS launcher
 APP_AUTHOR		:= Abel Santos
 ICON			:= assets/icon.png
@@ -66,7 +66,7 @@ $(BUILD)/version.hpp: version-check | $(BUILD)
 	printf '#define AURA_RELEASE_VERSION "%s"\n' "$(AURA_VERSION)" >> "$@.tmp"; \
 	if cmp -s "$@.tmp" "$@"; then rm -f "$@.tmp"; else mv -f "$@.tmp" "$@"; fi
 
-$(BUILD)/main.o: $(BUILD)/version.hpp
+$(BUILD)/main.o $(BUILD)/renderer.o: $(BUILD)/version.hpp
 
 $(BUILD)/%.o: source/%.cpp | $(BUILD)
 	@echo "  CXX.3DS $<"

@@ -13,6 +13,7 @@
 #include <cstdio>
 
 #ifdef __3DS__
+#include "version.hpp"
 #include <3ds.h>
 #include <citro2d.h>
 #endif
@@ -1093,6 +1094,9 @@ void DrawTopScreenForEye(
         DrawRoundedRect(20, 34, 360, 192, 16, cardBg);
         DrawRoundedOutline(20, 34, 360, 192, 16, 1.2f, cardBorder);
         DrawTextC2D(buf, font, 36, 44, 0.54f, ToC2D(txt), C2D_AlignLeft, aura::Tr(controller.CurrentLocale(), aura::UiStr::System));
+
+        DrawTextC2DFit(buf, font, 364, 46, 184.0f, 0.44f, ToC2D(accInk), C2D_AlignRight,
+            "Aura " AURA_RELEASE_VERSION);
 
         std::string modelLine = std::string("Hardware: ") +
             (st.hw.isNew3ds ? "New 3DS / 2DS XL (804 MHz)" : "Old 3DS / 2DS (268 MHz)") +
