@@ -1,3 +1,4 @@
+#include "aura3ds/update.hpp"
 #include "aura3ds/audio_engine.hpp"
 #include "aura/aura_atomic_fs.h"
 #include "aura/nds_bootstrap_tx.hpp"
@@ -377,6 +378,16 @@ int main(int, char**) {
     u64 prevTick = svcGetSystemTick();
 
     aura3ds::SecureAir link;
+    // Publish a receipt only from the actual HOME Menu title after reaching its library.
+    using namespace aura3ds::update;
+    bool reviewOnBoot=false;
+    if (amOk && runningNative() && !controller.State().libraryIsDemo && !controller.State().libraryScanFailed) {
+        reportBoot(AURA_TITLE_BUILD);
+        // Only discard the one-shot wireless inbox once this version has booted.
+        Package sent;
+        if (inspect(sources[1],sent) && sent.build<=AURA_TITLE_BUILD) std::remove(sources[1]);
+        reviewOnBoot=true;
+    }
     unsigned shownTicket = 0;
     aptHookCookie linkHook{};
     aptHook(&linkHook, [](APT_HookType event, void* ctx) {
@@ -393,6 +404,10 @@ int main(int, char**) {
         st.pendingPushConfirm.reset();
         st.requestApprovePush = st.requestDeclinePush = false;
         shownTicket = 0;
+        if (link.inbox.updateReady) {
+            st.reviewAirUpdate=true;
+            link.inbox.updateReady=false;
+        }
         if (link.inbox.reloadLibrary) st.requestReloadLibrary = true;
         if (link.inbox.reloadEffects) st.requestReloadEffects = true;
         link.inbox.reloadLibrary = link.inbox.reloadEffects = false;
@@ -418,6 +433,55 @@ int main(int, char**) {
         u32 kHeld = hidKeysHeld();
 
         auto& linkState = controller.State();
+        if (reviewOnBoot || linkState.requestSoftwareUpdate || linkState.reviewAirUpdate) {
+            const bool manual=linkState.requestSoftwareUpdate, air=linkState.reviewAirUpdate;
+            reviewOnBoot=linkState.requestSoftwareUpdate=linkState.reviewAirUpdate=false;
+            std::string issue;
+            Package p;
+            bool invalid=false;
+            if (!amOk || !runningNative()) {
+                issue="Open Aura from the HOME Menu to update.";
+            } else if (linkState.settings.kioskMode || !linkState.secureKey.empty() ||
+                linkState.HasBlockingModal() || linkState.profilesManifestCorrupt ||
+                linkState.libraryIsDemo || linkState.libraryScanFailed || linkState.swapRecoveryBlocked ||
+                !linkState.quarantinedSaves.empty() || !linkState.pendingRecoveryTitles.empty() ||
+                !linkState.pendingRecoveryError.empty() || !link.inbox.installers.empty() ||
+                installWorker.IsRunning() || linkState.pendingApprovedCiaInstall ||
+                !linkState.pendingCiaInstallPath.empty()) {
+                issue="Unlock Aura and finish pending operations first.";
+            } else {
+                if (!newest(AURA_TITLE_BUILD,p,invalid) && manual) {
+                    renderer.RenderBootSplash("Checking DEV release... B to cancel");
+                    if (!ensureSocInit()) issue="Wi-Fi is unavailable.";
+                    else if (download(issue)) newest(AURA_TITLE_BUILD,p,invalid);
+                }
+                if (p.build) {
+                    const std::string change=std::string(AURA_RELEASE_VERSION)+" -> "+p.version;
+                    bool review=false;
+                    while (aptMainLoop()) {
+                        renderer.RenderBootSplash(change.c_str(),p.notes.c_str());
+                        hidScanInput();
+                        const auto down=hidKeysDown();
+                        if (down & KEY_B) break;
+                        if (down & KEY_A) { review=true; break; }
+                        if (down & KEY_TOUCH) {
+                            touchPosition pos{}; hidTouchRead(&pos);
+                            if (pos.py>=178 && pos.py<=221 && pos.px>=12 && pos.px<=308) {
+                                review=pos.px>=136;
+                                break;
+                            }
+                        }
+                    }
+                    if (review) {
+                        renderer.RenderBootSplash("Preparing installer...");
+                        if (prepareHandoff(p,issue)) break;
+                    }
+                    touching=false;
+                } else if (invalid && issue.empty()) issue="Update signature invalid. Copy again with Lens.";
+            }
+            if (!issue.empty() && (manual || air || invalid || p.build)) controller.ShowToast(issue,210);
+            continue;
+        }
         if (linkState.requestSecureAir) {
             linkState.requestSecureAir = false;
             if (linkState.view != aura3ds::AppView::AuraInstaller ||

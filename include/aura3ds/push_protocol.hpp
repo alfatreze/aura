@@ -23,6 +23,7 @@ enum class PushKind : uint8_t {
     CoverBmp = 4,
     EffectJson = 5,
     EffectSprite = 6,
+    AuraUpdate = 7,
 };
 
 constexpr uint8_t kPushProtocolVersion = 2;
@@ -747,6 +748,8 @@ inline std::string SanitizeEffectIdSlug(std::string_view raw) {
 
 inline std::string ResolvePushDestination(PushKind kind, std::string_view safeName) {
     switch (kind) {
+        case PushKind::AuraUpdate:
+            return safeName=="Aura.aup" ? "sdmc:/_aura/update/air.aup" : "";
         case PushKind::Cia:
             return std::string("sdmc:/cias/") + std::string(safeName);
         case PushKind::NdsRom:

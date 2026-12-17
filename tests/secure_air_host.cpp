@@ -5,6 +5,7 @@
 #include <csignal>
 #include <cassert>
 #include <filesystem>
+#include <fstream>
 #include "aura3ds/portrait_cache.hpp"
 
 // Exercise real encrypted records over local socket pairs in a disposable SD
@@ -50,6 +51,24 @@ static void testFiles() {
         close(fds[0]);
         close(fds[1]);
     };
+    Bytes invalidPackage(1536);
+    transfer(PushKind::AuraUpdate,"Other.aup",invalidPackage,1,0);
+    transfer(PushKind::AuraUpdate,"Aura.aup",invalidPackage,0,5);
+    assert(!inbox.updateReady && !fs::exists("_aura/update/air.aup"));
+    if (const char* path=std::getenv("AURA_SIGNED_FIXTURE")) {
+        std::ifstream input(path,std::ios::binary);
+        Bytes package((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
+        assert(package.size()>1024);
+        package.back()^=1;
+        transfer(PushKind::AuraUpdate,"Aura.aup",package,0,5);
+        assert(!inbox.updateReady && !fs::exists("_aura/update/air.aup"));
+        package.back()^=1;
+        transfer(PushKind::AuraUpdate,"Aura.aup",package,0,0,false,true);
+        transfer(PushKind::AuraUpdate,"Aura.aup",package,0,0);
+        assert(inbox.updateReady && fs::file_size("_aura/update/air.aup")==package.size());
+        transfer(PushKind::AuraUpdate,"Aura.aup",package,3,0);
+        puts("Signed Air Sync update, payload substitution, interruption and replay checks passed");
+    }
     Bytes theme{'{','}'};
     transfer(PushKind::ThemeJson,"../red.json",theme,1,0);
     transfer(PushKind::ThemeJson,"Red.nds",theme,1,0);

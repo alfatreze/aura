@@ -37,6 +37,7 @@ public:
     // The main thread collects these after joining the worker.
     struct Installer { ReceivedPush file; bool erase; };
     std::deque<Installer> installers;
+    bool updateReady = false;
     bool reloadLibrary = false, reloadEffects = false;
     std::string fxId, fxDir;
     std::vector<StagedEffectSprite> sprites;

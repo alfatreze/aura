@@ -33,8 +33,10 @@ bool gArmedCtrSession = false;
 bool HbldrSetTargetAndArgv(Handle hbldrHandle, const std::string& fullSdmcPath) {
     u32* cmdbuf = getThreadCommandBuffer();
     cmdbuf[0] = IPC_MakeHeader(2, 0, 2);  // HBLDR_SetTarget
-    cmdbuf[1] = IPC_Desc_StaticBuffer(fullSdmcPath.size() + 1, 0);
-    cmdbuf[2] = reinterpret_cast<u32>(fullSdmcPath.c_str());
+    // SetTarget opens ARCHIVE_SDMC directly. argv[0] keeps its device prefix.
+    std::string target = fullSdmcPath.starts_with("sdmc:/") ? fullSdmcPath.substr(5) : fullSdmcPath;
+    cmdbuf[1] = IPC_Desc_StaticBuffer(target.size() + 1, 0);
+    cmdbuf[2] = reinterpret_cast<u32>(target.c_str());
     Result rc = svcSendSyncRequest(hbldrHandle);
     if (R_FAILED(rc) || R_FAILED(static_cast<Result>(cmdbuf[1]))) {
         return false;

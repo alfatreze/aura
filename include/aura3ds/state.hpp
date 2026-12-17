@@ -191,6 +191,8 @@ struct AuraAppState {
     bool hasHbldr = false;
     uint32_t sdClusterSize = 0;
     bool requestReloadLibrary = false;
+    bool requestSoftwareUpdate = false;
+    bool reviewAirUpdate = false;
     float slider3d = 0.8f;
     uint8_t batteryLevel = 4;
     bool isCharging = false;

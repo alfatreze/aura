@@ -1,5 +1,6 @@
 #include "aura3ds/cia_installer.hpp"
 #include "aura3ds/logger.hpp"
+#include "aura3ds/update.hpp"
 #include "aura3ds/profile_store.hpp"
 #include "aura3ds/push_protocol.hpp"
 #include "aura/aura_atomic_fs.h"
@@ -541,6 +542,11 @@ bool InstallCiaFile(
     CiaMetadata meta{};
     if (!InspectCiaFileMetadata(approved.path, meta, outError)) {
         if (outError.empty()) outError = "Invalid or corrupt .cia metadata";
+        return false;
+    }
+    if (meta.titleId==update::title && (update::runningNative() || approved.path!=update::installer ||
+        approved.expectedTitleId!=update::title || !approved.expectedTitleVersion)) {
+        outError="Use Software update for Aura, or install with FBI.";
         return false;
     }
     if (approved.expectedTitleId != 0 && meta.titleId != approved.expectedTitleId) {

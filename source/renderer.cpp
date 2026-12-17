@@ -1909,7 +1909,7 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
         DrawTextInBox(buf, font, 124, 178, 118, 26, 0.40f, st.settings.kioskMode ? C2D_Color32(28, 18, 8, 255) : ToC2D(txt), C2D_AlignCenter,
             st.settings.kioskMode ? "Unlock Guest" : "Guest Lock", 4.0f);
         DrawRoundedRect(246, 178, 62, 26, 13, pillBg);
-        DrawTextInBox(buf, font, 246, 178, 62, 26, 0.40f, ToC2D(txt), C2D_AlignCenter, aura::Tr(loc, aura::UiStr::Done), 4.0f);
+        DrawTextInBox(buf, font, 246, 178, 62, 26, 0.40f, ToC2D(txt), C2D_AlignCenter, "Update", 4.0f);
         DrawTextC2DFit(buf, font, 160, 212, 296.0f, 0.38f,
             st.settings.kioskMode ? C2D_Color32(235, 168, 52, 255) : ToC2D(sub), C2D_AlignCenter,
             "Guest Lock is convenience-only; unlockable locally");
@@ -2224,7 +2224,7 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             DrawRoundedRect(14, 38, 292, 190, 14, cardBg);
             DrawRoundedOutline(14, 38, 292, 190, 14, 1.5f, ToC2D(accInk));
             DrawTextC2D(buf, font, 160, 48, 0.49f, ToC2D(txt), C2D_AlignCenter,
-                "Receive this file?");
+                p.kind==PushKind::AuraUpdate ? "Receive an Aura update?" : "Receive this file?");
             DrawTextC2DFit(buf, font, 26, 76, 268.0f, 0.44f, ToC2D(txt), C2D_AlignLeft, p.filename.c_str());
             std::string meta = (p.titleId != 0 ? ("TID " + aura::FormatTitleIdHex(p.titleId) + " · ") : "") +
                                AuraController::FormatBytesHuman(p.payloadSize) +
@@ -2232,6 +2232,7 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             DrawTextC2DFit(buf, font, 26, 100, 268.0f, 0.40f, ToC2D(sub), C2D_AlignLeft, meta.c_str());
             DrawRoundedRect(26, 128, 268, 28, 12, pillBg);
             DrawTextInBox(buf, font, 26, 128, 268, 28, 0.40f, ToC2D(txt), C2D_AlignCenter,
+                p.kind==PushKind::AuraUpdate ? "Close Air Sync to review before installing." :
                 p.kind != PushKind::Cia ? p.destPath.c_str() : (st.receiverDeleteCiaAfterInstall ? "Delete CIA after install · On" : "Delete CIA after install · Off"), 6.0f);
             DrawRoundedRect(26, 174, 126, 34, 14, ToC2D(accInk));
             DrawTextInBox(buf, font, 26, 174, 126, 34, 0.44f, ToC2D(onAcc), C2D_AlignCenter, "Accept (A)", 4.0f);
@@ -2348,11 +2349,12 @@ void AuraRenderer::Shutdown() {
 #endif
 }
 
-void AuraRenderer::RenderBootSplash(const char* statusLine) {
+void AuraRenderer::RenderBootSplash(const char* statusLine, const char* notes) {
 #ifdef __3DS__
     if (!_topLeft || !_botTarget || !_textBuf) return;
     C2D_TextBuf buf = static_cast<C2D_TextBuf>(_textBuf);
     C2D_Font font = static_cast<C2D_Font>(_sysFont);
+    C2D_TextBufClear(buf);
     const char* msg = (statusLine && statusLine[0] != '\0') ? statusLine : "Starting Aura...";
 
     const u32 bgTop = C2D_Color32(22, 16, 36, 255);
@@ -2385,14 +2387,30 @@ void AuraRenderer::RenderBootSplash(const char* statusLine) {
     C2D_TargetClear(static_cast<C3D_RenderTarget*>(_botTarget), bgBot);
     C2D_SceneBegin(static_cast<C3D_RenderTarget*>(_botTarget));
     C2D_DrawRectangle(0, 0, 0.5f, 320, 240, bgTop, bgTop, bgBot, bgBot);
+    if (notes) {
+        DrawTextC2D(buf,font,18,18,0.59f,txtCol,C2D_AlignLeft,"Software update");
+        std::string rest=notes;
+        for (int i=0;i<5 && !rest.empty();i++) {
+            size_t cut=rest.size()>36 ? rest.rfind(' ',36) : rest.size();
+            if (!cut || cut==std::string::npos) cut=36;
+            DrawTextC2DFit(buf,font,18,54+i*21,284,0.44f,subCol,C2D_AlignLeft,rest.substr(0,cut).c_str());
+            rest.erase(0,cut);
+            if (!rest.empty() && rest.front()==' ') rest.erase(0,1);
+        }
+        DrawRoundedRect(12,178,116,43,14,C2D_Color32(52,40,70,255));
+        DrawRoundedRect(136,178,172,43,14,accCol);
+        DrawTextC2D(buf,font,70,190,0.5f,txtCol,C2D_AlignCenter,"B  Later");
+        DrawTextC2D(buf,font,222,190,0.5f,bgBot,C2D_AlignCenter,"A  Review update");
+    } else {
     DrawRoundedRect(24, 84, 272, 72, 16, C2D_Color32(36, 27, 56, 215));
     DrawRoundedOutline(24, 84, 272, 72, 16, 1.0f, C2D_Color32(255, 255, 255, 42));
-    DrawTextC2D(buf, font, 160, 98, 0.48f, txtCol, C2D_AlignCenter, "Preparing your library...");
+    DrawTextC2D(buf, font, 160, 98, 0.48f, txtCol, C2D_AlignCenter, "Aura");
     DrawTextC2DFit(buf, font, 160, 124, 248.0f, 0.41f, subCol, C2D_AlignCenter, msg);
+    }
 
     C3D_FrameEnd(0);
 #else
-    (void)statusLine;
+    (void)statusLine; (void)notes;
 #endif
 }
 
@@ -3026,7 +3044,7 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
         if (ty >= 174 && ty <= 208) {
             if (tx >= 10 && tx <= 122) { controller.State().requestReloadLibrary = true; return; }
             if (tx > 122 && tx <= 244) { controller.ToggleGuestLock(); return; }
-            if (tx > 244) { controller.GoBack(); return; }
+            if (tx > 244) { controller.State().requestSoftwareUpdate=true; return; }
         }
     } else if (st.view == AppView::ProfilePicker) {
         if (st.pinPromptOpen) {

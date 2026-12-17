@@ -21,11 +21,11 @@ MAKEROM		:= $(ECO_TOOLS)/makerom
 TARGET			:= Aura
 BUILD			:= build
 ROMFS_BIN		:= $(BUILD)/romfs.bin
-ROMFS_FILES		:= romfs/cacert.pem $(wildcard romfs/effects/*/effect.json)
+ROMFS_FILES		:= romfs/AuraUpdate.3dsx romfs/cacert.pem $(wildcard romfs/effects/*/effect.json)
 APP_TITLE		:= Aura
 # Keep preview versions separate from the monotonically increasing CIA title build.
-AURA_VERSION    := 0.4.0-dev.1
-AURA_TITLE_BUILD := 1
+AURA_VERSION    := 0.4.0-dev.2
+AURA_TITLE_BUILD := 2
 APP_DESCRIPTION := Aura $(AURA_VERSION) | 3DS and DS launcher
 APP_AUTHOR		:= Abel Santos
 ICON			:= assets/icon.png
@@ -62,6 +62,7 @@ $(BUILD)/version.hpp: version-check | $(BUILD)
 	@rev=$$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown); \
 	if ! git diff --quiet HEAD -- source include Makefile twl-bridge/arm7 twl-bridge/arm9; then rev="$$rev-dirty"; fi; \
 	printf '#define AURA_BUILD_REVISION "%s"\n' "$$rev" > "$@.tmp"; \
+	printf '#define AURA_TITLE_BUILD %s\n' "$(AURA_TITLE_BUILD)" >> "$@.tmp"; \
 	printf '#define AURA_RELEASE_VERSION "%s"\n' "$(AURA_VERSION)" >> "$@.tmp"; \
 	if cmp -s "$@.tmp" "$@"; then rm -f "$@.tmp"; else mv -f "$@.tmp" "$@"; fi
 
@@ -101,6 +102,24 @@ $(TARGET).cia: $(TARGET).elf $(TARGET).smdh $(BUILD)/banner.bin $(ROMFS_FILES) $
 	@python3 tests/check_title_build.py "$@" $(AURA_TITLE_BUILD)
 
 clean:
-	@rm -rf $(BUILD) $(TARGET).elf $(TARGET).smdh $(TARGET).3dsx $(TARGET).cia
+	@rm -rf $(BUILD) romfs/AuraUpdate.3dsx Aura.aup $(TARGET).elf $(TARGET).smdh $(TARGET).3dsx $(TARGET).cia
 
 -include $(DEPS)
+
+$(BUILD)/devkey.hpp: updater/dev-public.pem updater/package.py | $(BUILD)
+	@python3 updater/package.py --header $@
+
+$(BUILD)/update.o: $(BUILD)/devkey.hpp
+
+$(BUILD)/helper.o: updater/main.cpp | $(BUILD)
+	@$(CXX) -MMD -MP -MF $(BUILD)/helper.d $(CXXFLAGS) -c $< -o $@
+
+-include $(BUILD)/helper.d
+
+romfs/AuraUpdate.3dsx: $(addprefix $(BUILD)/,helper.o update.o cia_installer.o title_scanner.o logger.o profile_store.o)
+	@$(CXX) $(LDFLAGS) $^ $(LIBS) -o $(BUILD)/helper.elf
+	@$(_3DSXTOOL) $(BUILD)/helper.elf $@
+
+.PHONY: dev-update
+dev-update: all-packages
+	@python3 updater/package.py --version $(AURA_VERSION) --build $(AURA_TITLE_BUILD) --key "$(AURA_DEV_KEY)"

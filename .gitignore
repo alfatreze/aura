@@ -10,3 +10,6 @@ tests/build/
 *.smdh
 *.cia
 .DS_Store
+
+/Aura.aup
+/romfs/AuraUpdate.3dsx

@@ -1,3 +1,4 @@
+#include "aura3ds/update.hpp"
 // Aura Secure Air Sync v1. This receiver only runs while the opt-in screen
 // is visible. Key material is independent of the legacy short Push code.
 #include "aura3ds/secure_air.hpp"
@@ -265,6 +266,7 @@ bool transferName(PushKind kind,View raw,uint64_t size,std::string& name){
     if (!size || size > kPushMaxPayloadBytes || !SanitizePushFilename(raw,name) ||
         name.front()==' ' || name.find(" .")!=std::string::npos) return false;
     switch(kind){
+        case PushKind::AuraUpdate: return name=="Aura.aup" && size>=1024 && size<=update::limit;
         case PushKind::Cia: return size>=0x20 && EndsWithAsciiInsensitive(name,".cia");
         case PushKind::NdsRom: return size>=512 && size<=(512ULL<<20) && EndsWithAsciiInsensitive(name,".nds");
         case PushKind::ThemeJson: return size<=(1ULL<<20) && EndsWithAsciiInsensitive(name,".json");
@@ -569,13 +571,19 @@ struct Session {
         // Verify bytes read back from storage, not merely the incoming stream.
         std::unique_ptr<FILE,decltype(&std::fclose)> verify(std::fopen(temp.path.c_str(),"rb"),&std::fclose);
         if(!verify)return fail(5);
-        Sha256 hash;
+        Sha256 hash, payload;
         auto heartbeat=clockMs()+3000;
         for(uint64_t left=size;left;){
             auto n=static_cast<size_t>(std::min<uint64_t>(left,chunk));
             if(stop.load()||clockMs()>=deadline||std::fread(frame.data()+4,1,n,verify.get())!=n)return fail(5);
             if(left==size&&!validGameHeader(kind,frame.data()+4,size))return fail(5);
             hash.Update(frame.data()+4,n);
+            if(kind==PushKind::AuraUpdate){
+                // First record always contains the complete 512-byte envelope.
+                const size_t skip=left==size ? 512 : 0;
+                if(n<skip)return fail(5);
+                payload.Update(frame.data()+4+skip,n-skip);
+            }
             left-=n;
             if(clockMs()>=heartbeat){
                 if(!status(7))return false;
@@ -591,6 +599,14 @@ struct Session {
         CiaMetadata metadata{};
         if(kind==PushKind::Cia&&(!InspectCiaFileMetadata(temp.path,metadata,error) ||
             (metadata.titleId>>32)!=0x00040000 || !uint32_t(metadata.titleId)))return fail(5);
+        if(kind==PushKind::AuraUpdate){
+            update::Package p;
+            if(!update::inspect(temp.path.c_str(),p)||Sha256ToHex(payload.Final())!=p.digest)return fail(5);
+#ifdef __3DS__
+            uint16_t current=0;
+            if(!update::runningNative()||!update::installed(current)||current>=p.build)return fail(8);
+#endif
+        }
         if(stop.load()||!absent(full)||!SafeCommitPartFile(temp.path,full,error,false))return fail(5);
         temp.owned=false;
         if(kind==PushKind::EffectSprite){
@@ -608,7 +624,8 @@ struct Session {
         }else if(kind==PushKind::Cia){
             inbox.installers.push_back({{kind,request.filename,full,metadata.titleId,size,Sha256ToHex(digest)},eraseCia});
         }else inbox.reloadLibrary=true;
-        inbox.Notify(kind==PushKind::Cia?"CIA saved. Close to review installs.":"Verified "+request.filename);
+        if(kind==PushKind::AuraUpdate)inbox.updateReady=true;
+        inbox.Notify(kind==PushKind::AuraUpdate?"Close Air Sync to review Aura.":kind==PushKind::Cia?"CIA saved. Close to review installs.":"Verified "+request.filename);
         uint8_t receipt[33]={};
         std::memcpy(receipt+1,digest.data(),digest.size());
         return transmit(receipt,sizeof(receipt));
@@ -619,6 +636,14 @@ struct Session {
         uint8_t op=frame[4];
         View body(reinterpret_cast<const char*>(frame.data()+5),n-1);
         if(op==10)return receiveFile(body);
+        if(op==11 && body.empty()){
+#ifdef __3DS__
+            uint16_t build=0;
+            return value(update::runningNative() && update::installed(build) ? build : 0);
+#else
+            return value(2);
+#endif
+        }
         auto split=body.find('\0');
         const std::string path(body.substr(0,split));
         View extra=split==View::npos?View{}:body.substr(split+1);

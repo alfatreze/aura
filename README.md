@@ -21,6 +21,7 @@
 - **Cover-Tinted Glass Prism & Stereoscopic 3D**: Fixed `400×240` per-eye stereo pipeline with dominant icon accent extraction, Z-plane parallax, and drifting sakura petals.
 - **Hardened Aura Installer (Calm & Safe)**:
   - **Worker-Thread CIA Installer**: Runs off the main UI loop with RAII sleep lock (`aptSetSleepAllowed(false)`), low-battery/charger preflight gate (`ptm:u`), SD free-space check (`FSUSER_GetArchiveResource`), single end-of-install `FSFILE_Flush`, and boot-time interrupted import recovery (`AM_GetPendingTitleList`).
+  - **[Native DEV updates](docs/NATIVE_UPDATES.md)** keep the HOME Menu title and use a separate helper for signed upgrades. First install via FBI. Hardware validation pending.
   - **[Secure Air Sync](docs/SECURE_AIR_SYNC.md)** uses an opt-in encrypted connection on TCP port 5002 for games, artwork, backups, profiles and homebrew. Approve incoming files on the console. The receiver verifies SHA-256 from storage before publishing and refuses to overwrite existing files. Close Air Sync to review each CIA installation separately.
   - **HTTPS + SHA-256 Pinned QR Downloads**: Validates TLS certificates against bundled `romfs:/cacert.pem`, blocks insecure HTTP / unpinned URLs, displays effective origin + TMD Title ID in a separate **Confirm CIA Install** modal with a keep/delete toggle, and supports `B` cancellation.
   - **Read-Only Orphan Ticket Audit**: Inspects orphaned user application tickets cleanly without deleting tickets.
@@ -52,7 +53,7 @@ make all-packages -j8
 ```
 
 ### Installing & Testing
-- **Aura Lens Desktop**: Click **Install Aura on 3DS SD** in [Aura Lens](https://github.com/alfatreze/aura-lens) to atomically stage `/3ds/Aura/Aura.3dsx`, `/cias/Aura.cia`, and `/_aura/AURA_TWL_BRIDGE.nds` with SHA-256 verification.
+- **Aura Lens Desktop**: Click **Install Aura on 3DS SD** in [Aura Lens](https://github.com/alfatreze/aura-lens) to atomically stage `/3ds/Aura/Aura.3dsx`, `/cias/Aura.cia`, `/_aura/update/card.aup` and `/_aura/AURA_TWL_BRIDGE.nds` with SHA-256 verification.
 - **Azahar Emulator / Real 3DS (Luma3DS)**: Load `Aura.3dsx` via Homebrew Launcher or install `Aura.cia` (`Title ID: 000400000A0A0000`).
 
 Licensed under **Apache License, Version 2.0** — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
