@@ -114,32 +114,41 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
     }
 
     if (entry.platform == PlatformKind::Slot1Cart && entry.productCode == "NTR-SLOT1") {
+        AuraLog(LogLevel::Info, "DS1.slot_selected");
         TitleEntry live;
         if (!TryScanInsertedCart(live) || live.productCode != entry.productCode ||
             live.titleId != entry.titleId) {
+            AuraLog(LogLevel::Warn, "DS1.slot_changed");
             outError = "DS card changed · select the inserted card again";
             return false;
         }
     }
     if (entry.platform == PlatformKind::NdsSd) {
         aura::ClearAuraCtrLaunchSession("sdmc:");
+        AuraLog(LogLevel::Info, "DS1.sd_selected");
         u64 bridge = kDsBridgeId;
         AM_TitleInfo installed{};
         if (R_FAILED(AM_GetTitleInfo(MEDIATYPE_NAND, 1, &bridge, &installed)) ||
             installed.titleID != bridge) {
+            AuraLog(LogLevel::Warn, "DS1.bridge_missing");
             outError = "Install Aura DS Bridge · Lens > Software > DS games";
             return false;
         }
         for (auto path : {"sdmc:/_nds/nds-bootstrap-release.nds", "sdmc:/_aura/ds/picoLoader7.bin",
                           "sdmc:/_aura/ds/picoLoader9.bin", "sdmc:/_aura/ds/ROMList.h"}) {
             if (!aura_fs_file_exists(path)) {
+                AuraLog(LogLevel::Warn, "DS1.runtime_missing");
                 outError = "Set up DS games in Aura Lens > Software";
                 return false;
             }
         }
-        if (!CheckDsGame("sdmc:", entry, outError)) return false;
+        if (!CheckDsGame("sdmc:", entry, outError)) {
+            AuraLog(LogLevel::Warn, "DS1.rom_invalid");
+            return false;
+        }
         if (aura_fs_probe_file("sdmc:/_aura/backups/nds-bootstrap.tx.json") != AURA_PROBE_ABSENT ||
             aura_fs_probe_file("sdmc:/_aura/backups/nds-bootstrap.ini.bak") != AURA_PROBE_ABSENT) {
+            AuraLog(LogLevel::Warn, "DS1.recovery_blocked");
             outError = "Check the previous DS settings backup first";
             return false;
         }
@@ -172,6 +181,7 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
             const AuraSaveBindResult preBind =
                 aura_check_or_bind_ds_save_rom(effectiveFull.c_str(), entry.ndsPath.c_str(), false);
             if (preBind == AURA_BIND_COLLISION) {
+                AuraLog(LogLevel::Warn, "DS1.save_collision");
                 outError = "DS save path collision with another ROM — launch blocked";
                 return false;
             }
@@ -203,6 +213,7 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
                         }
                     }
                     if (foundLegacy.size() > 1) {
+                        AuraLog(LogLevel::Warn, "DS1.legacy_conflict");
                         outError = "Conflicting legacy CRC-8 DS saves found — resolve manually";
                         return false;
                     }
@@ -219,6 +230,7 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
             const AuraSaveBindResult bindRes =
                 aura_check_or_bind_ds_save_rom(effectiveFull.c_str(), entry.ndsPath.c_str(), true);
             if (bindRes == AURA_BIND_COLLISION) {
+                AuraLog(LogLevel::Warn, "DS1.save_collision");
                 outError = "DS save path collision with another ROM — launch blocked";
                 return false;
             }
@@ -235,8 +247,10 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
             outError = "Generated nds-bootstrap.ini invalid or missing SAV_PATH";
             return false;
         }
-        if (!PrepareDsSave("sdmc:", entry, activeProfile.isOwner, resolvedSav, outError))
+        if (!PrepareDsSave("sdmc:", entry, activeProfile.isOwner, resolvedSav, outError)) {
+            AuraLog(LogLevel::Warn, "DS1.save_blocked");
             return false;
+        }
 
         AuraLaunchState launchState{};
         aura_sanitize_uid8(activeProfile.uid8.c_str(), launchState.uid8);
@@ -255,14 +269,17 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
         aura_launch_copy_clean_str(launchState.sessionId, sizeof(launchState.sessionId), sidBuf);
         launchState.valid = true;
         if (!aura_save_launch_state_atomic("sdmc:/_aura/state/launch.json", &launchState)) {
+            AuraLog(LogLevel::Warn, "DS1.state_failed");
             outError = "Failed persisting /_aura/state/launch.json";
             return false;
         }
 
         if (!aura_atomic_write_bytes("sdmc:/_aura/ds/pending.ini", ini.data(), ini.size())) {
+            AuraLog(LogLevel::Warn, "DS1.request_failed");
             outError = "Failed to prepare DS launch";
             return false;
         }
+        AuraLog(LogLevel::Info, "DS1.bridge_armed");
         gArmedTitleId = bridge;
         gArmedMediaType = MEDIATYPE_NAND;
         gHasArmedApt = true;

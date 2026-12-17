@@ -33,3 +33,15 @@ The release loader lives in /_nds/nds-bootstrap-release.nds. Pico Loader is priv
 - Start with a pre-existing global INI. Reopen Aura and compare its restored bytes. Repeat without an INI.
 - Insert a DS flashcart and check A, X, B, card removal, and the active player in Aura Lite. Repeat with a retail DS game and a 3DS game.
 - Compare matching profiles in Lens, copy a test main save and recheck both devices. Test diverging saves and a mismatched revision.
+
+## DSpico read-only experiment
+
+Build with make -C ds-probe and make -C twl-bridge. The two binaries share one reader. A standalone launch from the flashcart can inherit a DLDI driver. A console launch from an installed bridge usually lacks one. This test deliberately measures what the launch environment exposes. It does not initialize a cold cartridge with a private driver or perform raw bus commands. A failed console test alone cannot establish that a dedicated adapter would fail.
+
+With both cards in the same 3DS, run AuraProbe.nds from the flashcart, then run the installed updated bridge directly from HOME with X held down. Start with no pending launch request. The test only checks directories and boot markers. It prints a code and creates no files. The first path needs DSi mode to see the console SD. Enter both codes in Lens DEV under Help & diagnostics. A missing driver or DS-only mode is a useful result.
+
+D1 codes contain flags and CRC-8 with seed D1 and polynomial 07, high byte first. Bits 0 to 9 mean bridge entry, TWL mode, readable Slot-1 driver, PICO driver ID, console root, cart root, console FIRM marker, cart loader marker, distinct volumes and repeatable read. No byte values from the media are exported. The checksum catches transcription mistakes and does not authenticate a device.
+
+A positive test requires two matching samples, TWL mode, a readable Slot-1 driver, boot.firm on sd and _pico/picoLoader7.bin on fat with neither matching path present on the other card. A card with both sets of markers is inconclusive. The alternative _picoboot.nds marker can indicate a readable cart but is insufficient for a positive dual result. Cached reads can satisfy this check. Repeat after a cold start and test a retail cartridge as a negative control. No result authorizes writing or syncing saves.
+
+The official DSpico DLDI driver identifies itself as PICO in LNH-team/dspico-dldi, source/dldi_header.s. GodMode9i's separate flashcart initialization path is a reference for a future cold-start adapter. This experiment does not include that code.

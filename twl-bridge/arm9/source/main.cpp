@@ -6,6 +6,7 @@
 #include "aura/aura_atomic_fs.h"
 #include "aura/nds_bootstrap_tx.hpp"
 #include "picoLoader7.h"
+#include "../../../ds-probe/source/display.hpp"
 
 #include <fat.h>
 #include <nds.h>
@@ -35,7 +36,13 @@ void WaitForStartExit() {
 void AppendBridgeLog(const char* line) {
     mkdir("/_aura", 0777);
     mkdir("/_aura/logs", 0777);
-    FILE* f = std::fopen("/_aura/logs/twl_bridge.log", "ab");
+    const char* log = "/_aura/logs/twl_bridge.log";
+    struct stat st{};
+    if (!stat(log,&st) && st.st_size >= 32768) {
+        std::remove("/_aura/logs/twl_bridge.log.1");
+        if (std::rename(log,"/_aura/logs/twl_bridge.log.1")) return;
+    }
+    FILE* f = std::fopen(log, "ab");
     if (f) {
         std::fprintf(f, "[TWL] %s\n", line);
         std::fflush(f);
@@ -219,26 +226,40 @@ int Fail(const char* message) {
 }  // namespace
 
 int main() {
-    if (!isDSiMode() || !fatInitDefault()) return Fail("Console SD unavailable.");
+    const bool init = fatInitDefault();
+    scanKeys();
+    if (!isDSiMode() || !init || (keysHeld() & KEY_X)) return ShowStorageTest(true);
     // Consume a request once. Opening the bridge from HOME must never replay a
     // previous player's game or fall through to someone else's global INI.
-    if (!FileExists(kPending)) return Fail("Choose a DS game in Aura.");
+    if (!FileExists(kPending)) return ShowStorageTest(true);
+    AppendBridgeLog("DS1.request");
     std::remove(kConsumed);
-    if (std::rename(kPending, kConsumed) != 0) return Fail("Cannot claim launch request.");
+    if (std::rename(kPending, kConsumed) != 0) {
+        AppendBridgeLog("DS1.claim_failed");
+        return Fail("Cannot claim launch request.");
+    }
     mkdir("/_aura/backups", 0777);
     mkdir("/_aura/logs", 0777);
     char err[160]{};
-    if (!ValidateNdsRomHeader(kBootstrap, err, sizeof(err))) return Fail(err);
+    if (!ValidateNdsRomHeader(kBootstrap, err, sizeof(err))) {
+        AppendBridgeLog("DS1.bootstrap_invalid");
+        return Fail(err);
+    }
     if (aura::RestoreNdsBootstrapIniTx(kGlobal, kBackup, kJournal) ==
-        aura::BootstrapRestoreStatus::FailedPreserveEvidence)
+        aura::BootstrapRestoreStatus::FailedPreserveEvidence) {
+        AppendBridgeLog("DS1.restore_failed");
         return Fail("Check the previous DS settings backup in Aura.");
+    }
     std::string message;
-    if (!aura::StageNdsBootstrapIniTx(kConsumed, kGlobal, kBackup, kJournal, "twlbridge", message))
+    if (!aura::StageNdsBootstrapIniTx(kConsumed, kGlobal, kBackup, kJournal, "twlbridge", message)) {
+        AppendBridgeLog("DS1.stage_failed");
         return Fail(message.c_str());
+    }
     std::remove(kConsumed);
+    AppendBridgeLog("DS1.handoff_started");
     BootTargetViaPicoLoader(kBootstrap, err, sizeof(err));
     // A successful handoff never returns. Restore immediately on local failure.
-    AppendBridgeLog(err);
+    AppendBridgeLog("DS1.handoff_failed");
     aura::RestoreNdsBootstrapIniTx(kGlobal, kBackup, kJournal);
     return Fail(err);
 }

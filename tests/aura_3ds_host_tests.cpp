@@ -1,3 +1,4 @@
+#include "../ds-probe/source/probe.hpp"
 #include "aura3ds/ds_launch.hpp"
 #include <filesystem>
 #include "aura/aura_atomic_fs.h"
@@ -3402,6 +3403,26 @@ void TestMenuTouchHitboxes() {
     ++gPassed;
 }
 
+void TestDualRead() {
+    using namespace probe;
+    const unsigned base = Twl | SlotDriver | Pico;
+    Sample dual{true,true,123,456,0,true,true};
+    CHECK(evaluate(base,dual,dual) == 0x3fe);
+    CHECK(evaluate(base|Bridge,dual,dual) == 0x3ff);
+    CHECK((evaluate(SlotDriver|Pico,dual,dual)&Distinct)==0);
+    CHECK((evaluate(Twl,dual,dual)&Distinct)==0);
+    auto alias = dual;
+    alias.cartLacksFirmware = false;
+    CHECK(!(evaluate(base,alias,alias)&Distinct));
+    auto changed = dual;
+    changed.loader++;
+    CHECK(!(evaluate(base,dual,changed)&(Stable|Distinct)));
+    CHECK(evaluate(Bridge,Sample{},Sample{}) == Bridge);
+    CHECK(checksum(0x3fe) == 0x64 && checksum(0x3ff) == 0x63);
+    CHECK(checksum(0x253) == 0x3b);
+    ++gPassed;
+}
+
 void TestDirectDsLaunch() {
     using namespace aura3ds;
     namespace fs = std::filesystem;
@@ -3473,6 +3494,7 @@ void TestDirectDsLaunch() {
 }  // namespace
 
 int main() {
+    TestDualRead();
     TestDirectDsLaunch();
     TestOver300TitlesBypassAndFilters();
     TestLayoutsDrawerTogglesAndNdsBootstrap();
