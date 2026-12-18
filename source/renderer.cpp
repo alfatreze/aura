@@ -2037,11 +2037,11 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             DrawTextC2DFit(buf, font, px + 34, py + 3, 108.0f, 0.42f, ToC2D(txt), C2D_AlignLeft, p.displayName.c_str());
             DrawTextC2DFit(buf, font, px + 34, py + 20, 108.0f, 0.36f,
                 selected ? ToC2D(accInk) : ToC2D(sub), C2D_AlignLeft,
-                p.isOwner ? "Owner · Tap" : "Player · Tap");
+                selected ? "Selected" : p.isOwner ? "Owner" : "Player");
         }
 
         DrawRoundedRect(14, 202, 292, 28, 14, ToC2D(accInk));
-        DrawTextInBox(buf, font, 14, 202, 292, 28, 0.42f, ToC2D(onAcc), C2D_AlignCenter, "Assign Quarantine to Selected (A)", 6.0f);
+        DrawTextInBox(buf, font, 14, 202, 292, 28, 0.42f, ToC2D(onAcc), C2D_AlignCenter, "Assign save to selected player (A)", 6.0f);
     }
 
     // Modal confirmation overlays (single TopActiveModal priority source of truth, `P3-03`)
@@ -2877,7 +2877,7 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
         }
         if (st.installerTab == InstallerTab::SdCia) {
             const bool hasRec = !st.pendingRecoveryTitles.empty();
-            if (hasRec && ty > 32 && ty <= 58) {
+            if (hasRec && tx >= 12 && tx < 308 && ty >= 34 && ty < 56) {
                 controller.State().requestClearPendingRecovery = true;
                 return;
             }
@@ -3137,14 +3137,13 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
             size_t row = i / 2;
             float px = 10.0f + static_cast<float>(col) * 152.0f;
             float py = 32.0f + static_cast<float>(row) * 40.0f;
-            if (tx >= px && tx <= px + 148.0f && ty >= py - 2.0f && ty <= py + 38.0f) {
+            if (tx >= px && tx < px + 148.0f && ty >= py && ty < py + 36.0f) {
+                // Selecting a recipient is a preview. Only the Assign button or A commits.
                 controller.State().quarantineProfileCursor = i;
-                controller.State().resolveQuarantineUid = profs[i].uid8;
-                controller.State().requestResolveQuarantine = true;
                 return;
             }
         }
-        if (ty >= 198 && ty <= 236 && !profs.empty()) {
+        if (tx >= 14 && tx < 306 && ty >= 202 && ty < 230 && !profs.empty()) {
             size_t idx = std::min(st.quarantineProfileCursor, profs.size() - 1);
             controller.State().resolveQuarantineUid = profs[idx].uid8;
             controller.State().requestResolveQuarantine = true;

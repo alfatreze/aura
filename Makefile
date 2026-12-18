@@ -24,8 +24,8 @@ ROMFS_BIN		:= $(BUILD)/romfs.bin
 ROMFS_FILES		:= romfs/AuraUpdate.3dsx romfs/cacert.pem $(wildcard romfs/effects/*/effect.json)
 APP_TITLE		:= Aura
 # Keep preview versions separate from the monotonically increasing CIA title build.
-AURA_VERSION    := 0.4.0-dev.4
-AURA_TITLE_BUILD := 4
+AURA_VERSION    := 0.4.0-dev.5
+AURA_TITLE_BUILD := 5
 APP_DESCRIPTION := Aura $(AURA_VERSION) | 3DS and DS launcher
 APP_AUTHOR		:= Abel Santos
 ICON			:= assets/icon.png

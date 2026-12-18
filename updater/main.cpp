@@ -2,6 +2,7 @@
 #include "aura3ds/update.hpp"
 #include "aura3ds/cia_installer.hpp"
 #include "aura3ds/title_scanner.hpp"
+#include "aura/aura_atomic_fs.h"
 #include <3ds.h>
 #include <cstdio>
 
@@ -70,6 +71,10 @@ bool apply(std::string& error) {
         if (error.empty()) error="Could not confirm the new version.";
         return false;
     }
+    // Optional evidence only. A history write failure cannot undo an AM commit.
+    const std::string source = p.path==update::sources[0]?"card":p.path==update::sources[1]?"air":"web";
+    const std::string receipt = source+" "+std::to_string(p.build)+" "+p.digest+"\n";
+    aura_atomic_write_bytes("sdmc:/_aura/update/last-install.txt",receipt.data(),receipt.size());
     update::record("restart",current,p.build);
     return true;
 }

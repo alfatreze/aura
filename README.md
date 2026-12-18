@@ -52,6 +52,8 @@ make -f Makefile.host test
 make all-packages -j8
 ```
 
+The host suite includes [handheld visual and touch regression tests](docs/VISUAL_TESTS.md). Run `make -f Makefile.host visual-test` to regenerate the two-screen review gallery.
+
 ### Installing & Testing
 - **Aura Lens Desktop**: Click **Install Aura on 3DS SD** in [Aura Lens](https://github.com/alfatreze/aura-lens) to atomically stage `/3ds/Aura/Aura.3dsx`, `/cias/Aura.cia`, `/_aura/update/card.aup` and `/_aura/AURA_TWL_BRIDGE.nds` with SHA-256 verification.
 - **Azahar Emulator / Real 3DS (Luma3DS)**: Load `Aura.3dsx` via Homebrew Launcher or install `Aura.cia` (`Title ID: 000400000A0A0000`).

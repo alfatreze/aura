@@ -241,7 +241,7 @@ int main(int argc,char** argv) {
     alarm(45);
     std::atomic<bool> stop{false};
     AirInbox inbox;
-    for(int i=0;i<5;++i){
+    for(int i=0;i<6;++i){
         int peer=accept(fd,nullptr,nullptr);
         if(peer<0)return 3;
         Session(peer,stop,clockMs()+30000,2,inbox).run(key);

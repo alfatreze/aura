@@ -28,7 +28,7 @@ tests/build/dual_inventory_test: tests/dual_inventory_test.cpp ds-probe/source/i
 	@mkdir -p tests/build
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-test: tests/build/aura_3ds_tests tests/build/homebrew_link_test tests/build/backup_link_test tests/build/dual_inventory_test
+test: visual-test tests/build/aura_3ds_tests tests/build/homebrew_link_test tests/build/backup_link_test tests/build/dual_inventory_test
 	./tests/build/aura_3ds_tests
 	./tests/build/homebrew_link_test
 	./tests/build/backup_link_test
@@ -38,3 +38,16 @@ clean:
 	rm -rf tests/build
 
 -include $(DEPS)
+
+# Compile the production drawing branches against a recording Citro2D driver.
+VISUAL_OBJS := $(filter-out tests/build/obj/source/renderer.o tests/build/obj/tests/aura_3ds_host_tests.o,$(OBJS))
+tests/build/visual-scenes: tests/visual/scenes.cpp $(wildcard tests/visual/*.h*) source/renderer.cpp $(VISUAL_OBJS) Makefile.host
+	@mkdir -p tests/build
+	$(CXX) $(CXXFLAGS) -Itests/visual $< $(VISUAL_OBJS) -o $@
+
+.PHONY: visual-test visual-update
+visual-test: tests/build/visual-scenes
+	python3 tests/visual/compare.py
+
+visual-update: tests/build/visual-scenes
+	python3 tests/visual/compare.py --update

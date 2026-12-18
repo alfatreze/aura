@@ -81,7 +81,7 @@ if not a.key or not a.key.is_file() or not a.version or not a.build or not 1 <= 
 if a.key.stat().st_mode & 0o077:
     p.error("private key must be owner-only")
 if a.notes is None:
-    a.notes = f"Aura {a.version} improves update recovery and fixes launcher issues."
+    a.notes = f"Aura {a.version} adds installation history and Air Sync delivery checks for Lens."
 for s, length in ((a.version, 31), (a.notes, 159)):
     if not s or len(s) > length or not s.isascii() or not s.isprintable():
         p.error("invalid version or notes")

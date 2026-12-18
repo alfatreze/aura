@@ -656,6 +656,14 @@ struct Session {
         inbox.Notify(kind==PushKind::AuraUpdate?"Close Air Sync to review Aura.":kind==PushKind::Cia?"CIA saved. Close to review installs.":"Verified "+request.filename);
         uint8_t receipt[33]={};
         std::memcpy(receipt+1,digest.data(),digest.size());
+        // Preserve the last verified delivery before the acknowledgment can be lost.
+        // Never log a filename, user identity or key. Failure here cannot uncommit a copy.
+        if(kind==PushKind::Cia || kind==PushKind::NdsRom || kind==PushKind::AuraUpdate) {
+            const std::string rel="_aura/update/last-push.bin";
+            receipt[0]=static_cast<uint8_t>(kind);
+            if(makeDirs(rel)) aura_atomic_write_bytes((root+rel).c_str(),receipt,sizeof(receipt));
+            receipt[0]=0;
+        }
         return transmit(receipt,sizeof(receipt));
     }
     bool process(){
@@ -671,6 +679,22 @@ struct Session {
 #else
             return value(2);
 #endif
+        }
+        if(op==12 && body.empty()){
+            // Fixed file names and lengths. No path or read range supplied by the peer.
+            uint8_t reply[1+33+80]={};
+            auto readReceipt=[&](const char* rel,size_t count,uint8_t* out,bool exact) {
+                const auto path=root+rel;
+                if(!regular(path))return;
+                FILE* f=std::fopen(path.c_str(),"rb");
+                if(!f)return;
+                const auto n=std::fread(out,1,count,f);
+                const bool valid=(!exact || n==count) && std::fgetc(f)==EOF && !std::ferror(f);
+                if(std::fclose(f)!=0 || !valid) std::memset(out,0,count);
+            };
+            readReceipt("_aura/update/last-push.bin",33,reply+1,true);
+            readReceipt("_aura/update/last-install.txt",80,reply+34,false);
+            return transmit(reply,sizeof(reply));
         }
         auto split=body.find('\0');
         const std::string path(body.substr(0,split));
