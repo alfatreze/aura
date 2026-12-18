@@ -62,10 +62,22 @@ static void testFiles() {
         package.back()^=1;
         transfer(PushKind::AuraUpdate,"Aura.aup",package,0,5);
         assert(!inbox.updateReady && !fs::exists("_aura/update/air.aup"));
+        const std::string slot=root+"_aura/update/air.aup";
+        std::ofstream(slot,std::ios::binary).write(reinterpret_cast<const char*>(package.data()),package.size());
+        assert(damagedAirUpdate(slot));
+        std::ofstream(slot+".lens-part")<<"orphan";
+        transfer(PushKind::AuraUpdate,"Aura.aup",package,0,5);
+        assert(damagedAirUpdate(slot)&&!inbox.updateReady);
         package.back()^=1;
+        std::ofstream(slot+".bak")<<"keep";
+        transfer(PushKind::AuraUpdate,"Aura.aup",package,3,0);
+        assert(fs::file_size(slot+".bak")==4);
+        fs::remove(slot+".bak");
         transfer(PushKind::AuraUpdate,"Aura.aup",package,0,0,false,true);
+        assert(damagedAirUpdate(slot)&&!inbox.updateReady);
         transfer(PushKind::AuraUpdate,"Aura.aup",package,0,0);
-        assert(inbox.updateReady && fs::file_size("_aura/update/air.aup")==package.size());
+        assert(inbox.updateReady && fs::file_size(slot)==package.size()&&!damagedAirUpdate(slot));
+        assert(fs::file_size(slot+".lens-part")==6);
         transfer(PushKind::AuraUpdate,"Aura.aup",package,3,0);
         puts("Signed Air Sync update, payload substitution, interruption and replay checks passed");
     }
@@ -80,6 +92,14 @@ static void testFiles() {
     assert(fs::file_size("_aura/themes/Red/theme.json")==theme.size());
     transfer(PushKind::NdsRom,"bad.nds",Bytes(1024),0,5);
     assert(!fs::exists("roms/nds/bad.nds"));
+    Bytes overlap(1024);
+    for(auto at:{0x20,0x30}){overlap[at+1]=2;overlap[at+12]=16;}
+    overlap[0x21]=1;
+    overlap[0x20]=0x60; // Offset 352 overlaps the header Aura checks before launch.
+    const auto crc=aura::NdsBannerCrc16(overlap.data(),0x15e);
+    overlap[0x15e]=crc&255;overlap[0x15f]=crc>>8;
+    transfer(PushKind::NdsRom,"overlap.nds",overlap,0,5);
+    assert(!fs::exists("roms/nds/overlap.nds"));
     Bytes cia(0x3000);
     cia[0]=0x20;cia[1]=0x20;cia[8]=64;cia[12]=64;
     cia[16]=0x34;cia[17]=0xb;cia[24]=128;

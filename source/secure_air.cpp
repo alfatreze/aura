@@ -244,6 +244,20 @@ bool absent(const std::string& path){
     return lstat(path.c_str(),&s)!=0 && errno==ENOENT;
 #endif
 }
+// This slot belongs exclusively to signed updates. A damaged inbox must
+// not block retries, but a pending verified package or recovery backup
+// must survive, even when Lens sends a different filename or payload.
+bool damagedAirUpdate(const std::string& path){
+    if(path!=root+"_aura/update/air.aup"||!absent(path+".bak"))return false;
+    struct stat st{};
+#ifdef __3DS__
+    if(stat(path.c_str(),&st)!=0||!S_ISREG(st.st_mode))return false;
+#else
+    if(lstat(path.c_str(),&st)!=0||!S_ISREG(st.st_mode))return false;
+#endif
+    update::Package queued;
+    return !update::inspect(path.c_str(),queued)||!update::verifyPayload(queued);
+}
 bool makeDirs(const std::string& rel){
     for(auto at=rel.find('/');at!=std::string::npos;at=rel.find('/',at+1)){
         auto dir=root+rel.substr(0,at);
@@ -286,10 +300,10 @@ bool validGameHeader(PushKind kind,const uint8_t* h,uint64_t size){
         return size>=32 && word(0)==0x2020 && !h[4] && !h[5] && word(8) && word(12)
             && word(24) && !word(28);
     if(kind!=PushKind::NdsRom)return true;
-    if(size<0x160 || (h[18]!=0&&h[18]!=2&&h[18]!=3) ||
+    if(size<512 || (h[18]!=0&&h[18]!=2&&h[18]!=3) ||
        aura::NdsBannerCrc16(h,0x15e)!=(h[0x15e]|h[0x15f]<<8))return false;
     for(size_t p:{0x20,0x30})
-        if(word(p)<0x160 || !word(p+12) || word(p)+word(p+12)>size)return false;
+        if(word(p)<512 || !word(p+12) || word(p)+word(p+12)>size)return false;
     return true;
 }
 
@@ -370,6 +384,7 @@ struct Session {
         Bytes out;
         bool ok=true;
         for(;;){
+            if(stop.load()||clockMs()>=deadline){ok=false;break;}
             errno=0;
             auto* e=readdir(d);
             if(!e){ok=errno==0;break;}
@@ -506,6 +521,7 @@ struct Session {
         auto dest=ResolvePushDestination(kind,request.filename);
         if(!dest.starts_with("sdmc:/")||!safePath(View(dest).substr(6)))return status(1);
         request.destPath=root+dest.substr(6);
+        bool repairUpdate=false;
         if(effect){
             if(!ParseEffectWireFilename(kind,request.filename,request.effectId,leaf))return status(1);
             const auto live=effects+"/"+request.effectId;
@@ -513,7 +529,11 @@ struct Session {
             if(!inbox.fxId.empty()&&inbox.fxId!=request.effectId)return status(6);
             if(kind==PushKind::EffectSprite&&inbox.sprites.size()>=32)return status(6);
             if(!inbox.fxDir.empty()&&!absent(inbox.fxDir+"/"+leaf))return status(3);
-        }else if(!absent(request.destPath)||!absent(request.destPath+std::string(part)))return status(3);
+        }else if(!absent(request.destPath)){
+            repairUpdate=kind==PushKind::AuraUpdate&&damagedAirUpdate(request.destPath);
+            if(!repairUpdate)return status(3);
+        }
+        if(!effect&&kind!=PushKind::AuraUpdate&&!absent(request.destPath+std::string(part)))return status(3);
         uint64_t space=0;
         if(!available(space)||space<size+(16ULL<<20))return status(2);
         bool eraseCia=false;
@@ -549,7 +569,14 @@ struct Session {
         const auto& full=request.destPath;
         if(!makeDirs(full.substr(root.size())))return fail(5);
         PendingPart temp{full+std::string(part)};
-        if(!absent(full)||!absent(temp.path))return fail(3);
+        if(kind==PushKind::AuraUpdate&&!absent(temp.path)){
+            // A power loss can strand a .lens-part file. Never delete or
+            // truncate it while receiving a retry.
+            uint8_t id[8]{};
+            if(!randomBytes(id,sizeof(id)))return fail(5);
+            temp.path+="-"+std::to_string(number(id,8));
+        }
+        if((!repairUpdate&&!absent(full))||!absent(temp.path))return fail(3);
         if(!temp.openNew())return fail(5);
         if(!status())return false;
         uint64_t received=0;
@@ -607,7 +634,8 @@ struct Session {
             if(!update::runningNative()||!update::installed(current)||current>=p.build)return fail(8);
 #endif
         }
-        if(stop.load()||!absent(full)||!SafeCommitPartFile(temp.path,full,error,false))return fail(5);
+        if(repairUpdate&&!damagedAirUpdate(full))return fail(3);
+        if(stop.load()||(!repairUpdate&&!absent(full))||!SafeCommitPartFile(temp.path,full,error,repairUpdate))return fail(5);
         temp.owned=false;
         if(kind==PushKind::EffectSprite){
             inbox.sprites.push_back({leaf,Sha256ToHex(digest)});
@@ -658,9 +686,12 @@ struct Session {
                 if(!(path.ends_with(backup)||path.ends_with(part))||!allow(path,false,true))return status(1);
                 // Only a stale checksum may be retired without a live replacement.
                 if(path.ends_with(backup)&&!bare(path).ends_with(".sav.sha256")&&!regular(root+std::string(bare(path))))return status(1);
-                if(path.ends_with(backup)&&bare(path).ends_with(".sav.sha256"))rollback.clear();
                 const auto full=root+path;
-                return status(regular(full)&&std::remove(full.c_str())==0?0:1);
+                if(!regular(full)||std::remove(full.c_str())!=0)return status(1);
+                // Discarding an unrelated checksum must not cancel recovery
+                // of a live save if Lens disconnects before promotion.
+                if(path.ends_with(backup)&&rollback==root+std::string(bare(path)))rollback.clear();
+                return status();
             }
             case 7:{uint64_t space=0;return available(space)?value(space):status(1);}
             case 8:{

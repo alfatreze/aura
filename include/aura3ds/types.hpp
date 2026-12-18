@@ -51,6 +51,30 @@ struct TitleEntry {
     aura::BacklogRibbon ribbon = aura::BacklogRibbon::None;
 };
 
+// DS cartridges share a TWL jump target. Their header, not that ID, identifies a game.
+inline bool IsDsCartridge(const TitleEntry& t) {
+    return t.platform == PlatformKind::Slot1Cart &&
+           (t.productCode.starts_with("NTR-SLOT1-") || !t.ndsPath.empty() ||
+            t.titleId == 0x0004800000000000ULL);
+}
+
+inline std::string TitlePersistenceKey(const TitleEntry& t) {
+    if (t.platform == PlatformKind::Slot1Cart && t.productCode.starts_with("NTR-SLOT1-")) return t.productCode;
+    if (!t.homebrewPath.empty()) return t.homebrewPath;
+    return !t.ndsPath.empty() ? t.ndsPath : aura::FormatTitleIdHex(t.titleId);
+}
+
+// File-backed apps have no title ID. Keep their texture keys separate from CTR IDs and covers.
+inline uint64_t TitleTextureKey(const TitleEntry& t) {
+    if (t.titleId && !IsDsCartridge(t)) return t.titleId;
+    const auto& src = !t.homebrewPath.empty() ? t.homebrewPath :
+                      !t.ndsPath.empty() ? t.ndsPath :
+                      IsDsCartridge(t) ? t.productCode : t.name;
+    uint64_t h = 14695981039346656037ULL;
+    for (char c : src) h = (h ^ static_cast<uint8_t>(c)) * 1099511628211ULL;
+    return (h & 0x1FFFFFFFFFFFFFFFULL) | (1ULL << 61);
+}
+
 struct CiaFileEntry {
     std::string path;
     std::string filename;

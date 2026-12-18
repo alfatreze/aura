@@ -38,7 +38,10 @@ bool authentic(const uint8_t* h) {
 bool field(const uint8_t* raw, size_t length, std::string& value) {
     value.clear();
     for (size_t i=0;i<length;i++) {
-        if (!raw[i]) return !value.empty();
+        if (!raw[i]) {
+            for (size_t j=i+1;j<length;j++) if (raw[j]) return false;
+            return !value.empty();
+        }
         if (raw[i]<32 || raw[i]>126) return false;
         value += static_cast<char>(raw[i]);
     }
@@ -50,6 +53,7 @@ bool inspect(const char* path, Package& out) {
     File f(std::fopen(path,"rb"),std::fclose);
     if (!f || fread(h,1,sizeof(h),f.get())!=sizeof(h) ||
         memcmp(h,"AURADEV1",8) || !authentic(h)) return false;
+    for (size_t i=246;i<256;i++) if (h[i]) return false;
     Package p;
     uint64_t id;
     memcpy(&id,h+8,8);
@@ -73,27 +77,42 @@ bool newest(uint16_t current, Package& out, bool& invalid) {
         if (stat(path,&st)) { if (errno!=ENOENT) invalid=true; continue; }
         Package p;
         if (!inspect(path,p)) { invalid=true; continue; }
-        if (p.build>current && p.build>out.build) out=p;
+        if (p.build<=current || p.build<=out.build) continue;
+        // A signed header alone does not ensure the copy completed intact.
+        // Fall back to the next inbox instead of repeatedly offering bad data.
+        if (!verifyPayload(p)) { invalid=true; continue; }
+        out=p;
     }
     return out.build!=0;
 }
-bool extract(const Package& p,const char* output) {
+static bool streamPayload(const Package& p,FILE* dest) {
     File src(std::fopen(p.path.c_str(),"rb"),std::fclose);
     if (!src || fseek(src.get(),512,SEEK_SET)) return false;
-    File dest(std::fopen(output,"wb"),std::fclose);
-    if (!dest) return false;
     Sha256 hash;
     uint8_t buf[8192];
     for (size_t left=p.size;left;) {
         const auto n=std::min(left,sizeof(buf));
-        if (fread(buf,1,n,src.get())!=n || fwrite(buf,1,n,dest.get())!=n) return false;
+        if (fread(buf,1,n,src.get())!=n || (dest && fwrite(buf,1,n,dest)!=n)) return false;
         hash.Update(buf,n);
         left-=n;
     }
-    if (fclose(dest.release()) || Sha256ToHex(hash.Final())!=p.digest) return false;
+    return fgetc(src.get())==EOF && !ferror(src.get()) && Sha256ToHex(hash.Final())==p.digest;
+}
+bool verifyPayload(const Package& p) {
+    return streamPayload(p,nullptr);
+}
+bool extract(const Package& p,const char* output) {
+    const std::string part=std::string(output)+".part";
+    File dest(std::fopen(part.c_str(),"wb"),std::fclose);
+    if (!dest) return false;
+    bool ok=streamPayload(p,dest.get());
+    ok=fclose(dest.release())==0 && ok;
     CiaMetadata meta{};
     std::string error;
-    return InspectCiaFileMetadata(output,meta,error) && meta.titleId==title && meta.titleVersion==p.build;
+    ok=ok && InspectCiaFileMetadata(part,meta,error) && meta.fileSize==p.size &&
+        meta.titleId==title && meta.titleVersion==p.build && aura_atomic_replace_file(part.c_str(),output);
+    if (!ok) std::remove(part.c_str());
+    return ok;
 }
 #ifdef __3DS__
 bool installed(uint16_t& build) {
@@ -119,7 +138,12 @@ void reportBoot(unsigned build) {
     char state[24]{};
     unsigned previous=0,target=0;
     File f(fopen(receipt,"rb"),std::fclose);
-    if (f && fscanf(f.get(),"AURADEV1 %23s %u %u",state,&previous,&target)==3) {
+    char row[64]{};
+    const size_t bytes=f ? fread(row,1,sizeof(row)-1,f.get()) : 0;
+    if (bytes && feof(f.get()) && !ferror(f.get()) &&
+        sscanf(row,"AURADEV1 %23s %5u %5u",state,&previous,&target)==3 &&
+        previous<=UINT16_MAX && target<=UINT16_MAX &&
+        std::string(row,bytes)==std::string("AURADEV1 ")+state+" "+std::to_string(previous)+" "+std::to_string(target)+"\n") {
         if (previous==build && !strcmp(state,"running") && target==build) return;
         if (target>build && (!strcmp(state,"installing") || !strcmp(state,"restart") || !strcmp(state,"recovery"))) {
             f.reset();

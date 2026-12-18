@@ -13,12 +13,6 @@
 namespace aura3ds {
 namespace {
 
-std::string TitleKey(const TitleEntry& t) {
-    if (t.platform == PlatformKind::Slot1Cart && t.productCode.starts_with("NTR-SLOT1-")) return t.productCode;
-    if (!t.homebrewPath.empty()) return t.homebrewPath;
-    return !t.ndsPath.empty() ? t.ndsPath : aura::FormatTitleIdHex(t.titleId);
-}
-
 bool ReadSmallTextFile(const std::string& path, std::string& outText) {
     outText.clear();
     FILE* f = std::fopen(path.c_str(), "rb");
@@ -280,7 +274,7 @@ bool LoadProfileFavorites(
     const OverlayReadStatus st = LoadFavoritesKeysInternal(sdRoot, cleanUid, isOwner, keys);
     if (st != OverlayReadStatus::CorruptOrError) {
         for (auto& t : titles) {
-            std::string tk = TitleKey(t);
+            std::string tk = TitlePersistenceKey(t);
             t.favorite = (std::find(keys.begin(), keys.end(), tk) != keys.end());
         }
         return true;
@@ -308,7 +302,7 @@ bool SaveProfileFavorites(
     std::vector<std::string> knownTitleKeys;
     knownTitleKeys.reserve(titles.size());
     for (const auto& t : titles) {
-        std::string tk = TitleKey(t);
+        std::string tk = TitlePersistenceKey(t);
         if (!tk.empty()) knownTitleKeys.push_back(std::move(tk));
     }
 
@@ -323,7 +317,7 @@ bool SaveProfileFavorites(
     }
     for (const auto& t : titles) {
         if (!t.favorite) continue;
-        std::string tk = TitleKey(t);
+        std::string tk = TitlePersistenceKey(t);
         if (!tk.empty() && std::find(mergedKeys.begin(), mergedKeys.end(), tk) == mergedKeys.end()) {
             mergedKeys.push_back(std::move(tk));
         }
@@ -338,6 +332,7 @@ bool SaveProfileFavorites(
     }
 
     std::string jsonStr = aura::SerializeProfileFavoritesJson(cleanUid, mergedKeys);
+    if (jsonStr.size() > 256u * 1024u) return false; // Must remain readable by ReadSmallTextFile.
     std::string jsonPath = JoinProfileSdPath(sdRoot, aura::ProfilePaths::FavoritesPath(cleanUid));
     bool ok = aura_atomic_write_bytes(jsonPath.c_str(), jsonStr.data(), jsonStr.size());
 
@@ -369,7 +364,7 @@ bool LoadProfilePlaytime(
     }
 #endif
     for (auto& t : titles) {
-        std::string tk = TitleKey(t);
+        std::string tk = TitlePersistenceKey(t);
         t.playCount = 0;
         t.playMinutes = 0;
         for (const auto& e : doc.entries) {
@@ -390,7 +385,7 @@ bool AddMissingMinutes(const std::string& root, const std::string& uid, TitleEnt
         title.playMinutes > INT32_MAX - minutes || uid.empty() || uid != aura::SanitizeProfileUid8(uid)) return false;
     aura::ProfilePlaytimeDoc doc;
     if (LoadPlaytimeDocInternal(root,uid,doc) != OverlayReadStatus::Ok || doc.uid8 != uid) return false;
-    const auto key = TitleKey(title);
+    const auto key = TitlePersistenceKey(title);
     aura::ProfilePlaytimeEntry* record = nullptr;
     for (auto& entry : doc.entries) {
         if (entry.id != key) continue;
@@ -423,7 +418,7 @@ bool SaveProfilePlaytime(
     doc.uid8 = cleanUid;
 
     for (const auto& t : titles) {
-        std::string tk = TitleKey(t);
+        std::string tk = TitlePersistenceKey(t);
         if (tk.empty()) continue;
         bool found = false;
         for (auto& e : doc.entries) {

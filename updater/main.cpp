@@ -19,6 +19,9 @@ bool confirm() {
     }
     return false;
 }
+struct ExtractedInstaller {
+    ~ExtractedInstaller() { std::remove(update::installer); }
+};
 bool apply(std::string& error) {
     uint16_t current=0;
     u64 host=0;
@@ -40,18 +43,20 @@ bool apply(std::string& error) {
         error="Package invalid or SD full. Copy again with Lens.";
         return false;
     }
+    ExtractedInstaller cleanup;
     auto recovery=CheckPendingCiaRecoveryDetailed();
     if (!recovery.ok || !recovery.ownedPendingTitles.empty()) {
         error="Review pending installations in Aura first.";
         return false;
     }
-    printf("\n  Build %u -> %u\n\n%s\n\nKeep the console powered on.\n\n[A] Update and restart    [B] Later\n", current,p.build,p.notes.c_str());
+    printf("\n  Build %u -> %u\n\n%s\n\nKeep the console powered on.\n\n[A] Update and restart    [B] Close\n", current,p.build,p.notes.c_str());
     if (!confirm()) {
-        std::remove(update::installer);
-        return true;
+        // Relaunching Aura here immediately opens the boot prompt again.
+        error.clear();
+        return false;
     }
     uint16_t actual=0;
-    if (!update::installed(actual) || actual!=current || !update::record("installing",current,p.build)) {
+    if (!update::installed(actual) || actual!=current) {
         error="Card or installation changed. Try again.";
         return false;
     }
@@ -59,13 +64,13 @@ bool apply(std::string& error) {
     const bool ok=InstallCiaFile(approved,[](const InstallProgress& progress) {
         printf("\rUpdating Aura  %u%%   ",unsigned(progress.percent));
     },error);
-    if (!ok || !update::installed(actual) || actual!=p.build) {
+    if (!ok) return false;
+    if (!update::installed(actual) || actual!=p.build) {
         update::record("recovery",current,p.build);
         if (error.empty()) error="Could not confirm the new version.";
         return false;
     }
     update::record("restart",current,p.build);
-    std::remove(update::installer);
     return true;
 }
 }
@@ -75,9 +80,10 @@ int main() {
     printf("\n  AURA  /  SOFTWARE UPDATE\n\n");
     bool am=R_SUCCEEDED(amInit()), power=R_SUCCEEDED(ptmuInit());
     std::string error="System services unavailable.";
+    if (am && power) error.clear();
     if (am && power && apply(error)) {
         aptSetChainloader(update::title,MEDIATYPE_SD);
-    } else {
+    } else if (!error.empty()) {
         printf("\n%s\n\nOpen Aura again or reinstall the verified\nAura.cia using FBI. Keep your SD files.\n\n[B] Close\n",error.c_str());
         confirm();
     }

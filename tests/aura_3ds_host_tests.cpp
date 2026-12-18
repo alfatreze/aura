@@ -103,12 +103,14 @@ void TestLayoutsDrawerTogglesAndNdsBootstrap() {
     CHECK(ctrl.State().view == AppView::GameDrawer);
     uint8_t nextSlot = ctrl.CycleSaveSlot();
     CHECK(nextSlot == 1);
-    bool wide = ctrl.TogglePatchOrWide();
+    const bool wide = ctrl.SelectedTitle()->lumaPatchOrWide;
     std::string ini = AuraController::BuildNdsBootstrapIni(*ctrl.SelectedTitle(), wide);
     CHECK(ini.find("NDS_PATH = sd:") != std::string::npos);
     CHECK(ini.find("SAV_PATH = sd:") != std::string::npos);
     CHECK(ini.find("SAVE_PATH") == std::string::npos);
-    CHECK(!wide && ini.find("WIDESCREEN") == std::string::npos);
+    // Legacy indexes can still have this bit set. Neither state should request unsupported patches.
+    CHECK(ini.find("WIDESCREEN") == std::string::npos);
+    CHECK(ini == AuraController::BuildNdsBootstrapIni(*ctrl.SelectedTitle(), !wide));
     CHECK(ini.find("BOOST_CPU = -1") != std::string::npos);
     CHECK(ini.find("BOOST_VRAM = 0") != std::string::npos);
     CHECK(ini.find(".sav1") != std::string::npos);
@@ -551,6 +553,115 @@ void TestV03NonceGuardRibbonsGuestLockAndSaves() {
     ++gPassed;
 }
 
+void TestLargeGridAndEmptyResults() {
+    using namespace aura3ds;
+    AuraController ctrl;
+    AuraRenderer renderer;
+    std::vector<TitleEntry> titles(351);
+    for (size_t i = 0; i < titles.size(); ++i) titles[i].titleId = i + 1;
+    ctrl.SetLibrary(std::move(titles));
+    ctrl.MoveSelection(-1);
+    CHECK(ctrl.State().selectedFilteredIdx == 350);
+    CHECK(LibraryGrid::TileY(350, ctrl.State().scroller.Offset()) == 148.0f);
+    renderer.HandleBottomTap(ctrl, 40, 167);
+    CHECK(ctrl.State().selectedFilteredIdx == 348);
+    ctrl.SetFilter(FilterMode::Favorites);
+    CHECK(!ctrl.SelectedTitle() && ctrl.State().scroller.Offset() == 0.0f);
+    renderer.HandleBottomTap(ctrl, 282, 218);
+    CHECK(ctrl.State().view == AppView::HomeGrid);
+    ctrl.SetSearchQuery("missing");
+    renderer.HandleBottomTap(ctrl, 58, 218);
+    CHECK(ctrl.SelectedTitle() && ctrl.State().searchQuery.empty() && ctrl.State().filter == FilterMode::All);
+    ctrl.ToggleFavorite();
+    ctrl.SetFilter(FilterMode::Favorites);
+    ctrl.OpenView(AppView::GameDrawer);
+    ctrl.ToggleFavorite();
+    CHECK(ctrl.State().view == AppView::HomeGrid && !ctrl.SelectedTitle());
+    ++gPassed;
+}
+
+void TestTitleIdentityAndCartridgePersistence() {
+    using namespace aura3ds;
+    AuraController ctrl;
+    TitleEntry a;
+    a.platform = PlatformKind::Homebrew;
+    a.name = "Tool";
+    a.homebrewPath = "/3ds/Tool/Tool.3dsx";
+    TitleEntry b = a;
+    b.homebrewPath = "/3ds/Tool [beta]/Tool.3dsx";
+    CHECK(TitleTextureKey(a) != TitleTextureKey(b));
+    ctrl.SetLibrary({a, b});
+    ctrl.SelectFilteredIndex(1);
+    ctrl.SetFilter(FilterMode::Only3ds);
+    CHECK(ctrl.SelectedTitle() && ctrl.SelectedTitle()->homebrewPath == b.homebrewPath);
+    ctrl.SetLibrary({a, b});
+    CHECK(ctrl.SelectedTitle() && ctrl.SelectedTitle()->homebrewPath == b.homebrewPath);
+    ctrl.CreateShelf("My \"tools\"", true);
+    CHECK(ctrl.State().filteredIndices.size() == 1);
+    CHECK(ctrl.SelectedTitle() && ctrl.SelectedTitle()->homebrewPath == b.homebrewPath);
+    ctrl.CycleActiveShelf();
+
+    char tmp[] = "/tmp/aura_cart_XXXXXX";
+    const auto temp = mkdtemp(tmp);
+    CHECK(temp != nullptr);
+    if (!temp) return;
+    const std::string root(temp);
+    ctrl.State().profileSdRoot = root;
+    const auto shPath = root + "/shelves.json";
+    CHECK(SaveCustomShelves(ctrl.State().shelves, shPath.c_str()));
+    std::vector<aura::CustomShelf> shelves;
+    CHECK(LoadCustomShelves(shelves, shPath.c_str()));
+    CHECK(shelves.size() == 1 && shelves[0].name == "My \"tools\"" &&
+          shelves[0].itemKeys == std::vector<std::string>{b.homebrewPath});
+
+    TitleEntry cart;
+    cart.platform = PlatformKind::Slot1Cart;
+    cart.mediaType = 2;
+    cart.titleId = 0x000400000011C500ULL;
+    cart.productCode = "CTR-P-ECRE";
+    ctrl.OnCartSlotTransition(false, true, nullptr);
+    CHECK(!ctrl.State().lastCartInserted);
+    ctrl.OnCartSlotTransition(false, true, &cart);
+    CHECK(ctrl.State().filteredIndices.size() == 3 && ctrl.State().storage.installedCount == 3);
+    CHECK(ctrl.SelectedTitle() && ctrl.SelectedTitle()->homebrewPath == b.homebrewPath);
+    ctrl.SetFilter(FilterMode::OnlyDs);
+    CHECK(ctrl.State().filteredIndices.empty());
+    ctrl.SetFilter(FilterMode::All);
+    ctrl.SelectFilteredIndex(2);
+    ctrl.OnCartSlotTransition(true, false, nullptr);
+    CHECK(ctrl.SelectedTitle() && ctrl.SelectedTitle()->homebrewPath == b.homebrewPath);
+    CHECK(ctrl.State().storage.installedCount == 2);
+
+    cart.titleId = 0x0004800000000000ULL;
+    cart.productCode = "NTR-SLOT1-45435245-1234";
+    ctrl.SetFilter(FilterMode::OnlyDs);
+    ctrl.OnCartSlotTransition(false, true, &cart);
+    CHECK(ctrl.State().filteredIndices.size() == 1 && ctrl.SelectedTitle());
+    CHECK(ctrl.ToggleFavorite());
+    CHECK(ctrl.CycleRibbon() == aura::BacklogRibbon::Playing);
+    ctrl.RecordPreparedLaunch(cart);
+    CHECK(SaveProfilePlaytime(root, ctrl.ActiveProfile().uid8, ctrl.State().library));
+    ctrl.OnCartSlotTransition(true, false, nullptr);
+    const auto ribbons = root + "/_aura/backlog.json";
+    CHECK(SaveBacklogRibbons(ctrl.State().library, ribbons.c_str()));
+    TitleEntry different = cart;
+    different.productCode = "NTR-SLOT1-45435245-5678";
+    ctrl.OnCartSlotTransition(false, true, &different);
+    CHECK(ctrl.SelectedTitle() && !ctrl.SelectedTitle()->favorite && !ctrl.SelectedTitle()->playCount &&
+          ctrl.SelectedTitle()->ribbon == aura::BacklogRibbon::None);
+    ctrl.OnCartSlotTransition(true, false, nullptr);
+    ctrl.OnCartSlotTransition(false, true, &cart);
+    CHECK(ctrl.SelectedTitle() && ctrl.SelectedTitle()->favorite && ctrl.SelectedTitle()->playCount == 1 &&
+          ctrl.SelectedTitle()->ribbon == aura::BacklogRibbon::Playing);
+    std::ofstream(ribbons) << R"({"version":2,"entries":[]})";
+    CHECK(!SaveBacklogRibbons(ctrl.State().library, ribbons.c_str()));
+    CHECK(ctrl.CycleRibbon() == aura::BacklogRibbon::Playing);
+    std::ofstream(shPath) << R"({"version":2,"shelves":[]})";
+    CHECK(!SaveCustomShelves({}, shPath.c_str()));
+    std::filesystem::remove_all(root);
+    ++gPassed;
+}
+
 void TestTactileAudioShelvesSpotlightDayNightAndMemories() {
     using namespace aura3ds;
 
@@ -811,12 +922,27 @@ void TestMultiProfilesPinThemesSaveTransferAndSharedBadge() {
     // Interactive PIN prompt flow
     CHECK(ctrl.BeginSwitchOrPinPrompt(p2Uid));
     CHECK(ctrl.State().pinPromptOpen);
+    // Block only the manifest's staging file, after favorites/playtime can be flushed.
+    const auto blockedPart = JoinProfileSdPath(sdRoot, aura::ProfilePaths::ManifestPath()) + ".part";
+    CHECK(std::filesystem::create_directory(blockedPart));
+    CHECK(!ctrl.PushPinInput('U'));
+    CHECK(!ctrl.PushPinInput('D'));
+    CHECK(!ctrl.PushPinInput('L'));
+    CHECK(!ctrl.PushPinInput('R'));
+    CHECK(ctrl.ActiveProfile().uid8 == "owner001" && ctrl.State().theme.id == "sakura");
+    CHECK(ctrl.State().pinPromptOpen && ctrl.State().pinEntryBuffer.empty());
+    CHECK(ctrl.State().toastText.find("Could not switch") != std::string::npos);
+    CHECK(std::filesystem::remove(blockedPart));
     CHECK(!ctrl.PushPinInput('U'));
     CHECK(!ctrl.PushPinInput('D'));
     CHECK(!ctrl.PushPinInput('L'));
     CHECK(ctrl.PushPinInput('R'));
     CHECK(!ctrl.State().pinPromptOpen);
     CHECK(ctrl.ActiveProfile().uid8 == p2Uid);
+    CHECK(!ctrl.State().requestSaveProfiles);
+    aura::ProfilesManifest afterSwitch;
+    CHECK(LoadProfilesManifest(sdRoot, afterSwitch) == aura::ManifestLoadStatus::Loaded);
+    CHECK(afterSwitch.activeUid == p2Uid);
     CHECK(ctrl.State().theme.id == "cyber-berry");
     CHECK(ctrl.State().settings.themeId == "cyber-berry");
     CHECK(ctrl.State().settings.backdropFxId == "silk-wave");
@@ -3358,8 +3484,11 @@ void TestMenuTouchHitboxes() {
     renderer.HandleBottomTap(ctrl, 160, 115); // Ribbon row
     CHECK(ctrl.SelectedTitle()->ribbon != ribBefore);
     const bool patchBefore = ctrl.SelectedTitle()->lumaPatchOrWide;
-    renderer.HandleBottomTap(ctrl, 160, 178); // Patch row
-    CHECK(ctrl.SelectedTitle()->lumaPatchOrWide != patchBefore);
+    renderer.HandleBottomTap(ctrl, 160, 178); // Installation source is informational.
+    CHECK(ctrl.SelectedTitle()->lumaPatchOrWide == patchBefore);
+    renderer.HandleBottomTap(ctrl, 220, 178);
+    CHECK(ctrl.State().requestMinutesKeyboard);
+    ctrl.State().requestMinutesKeyboard = false;
     renderer.HandleBottomTap(ctrl, 160, 209); // Details row
     CHECK(ctrl.State().drawerDetailsOpen);
     renderer.HandleBottomTap(ctrl, 90, 50);   // < Back to Options
@@ -3682,6 +3811,8 @@ int main() {
     TestHardwareScalingAndBinaryIndex();
     TestSmdhColorNotesActivityAndThemePagination();
     TestV03NonceGuardRibbonsGuestLockAndSaves();
+    TestLargeGridAndEmptyResults();
+    TestTitleIdentityAndCartridgePersistence();
     TestTactileAudioShelvesSpotlightDayNightAndMemories();
     TestBackdropFxLoaderControllerAndPushV2();
     TestMultiProfilesPinThemesSaveTransferAndSharedBadge();

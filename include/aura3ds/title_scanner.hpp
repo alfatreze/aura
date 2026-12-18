@@ -38,6 +38,9 @@ bool LoadLibraryIndex(
     std::vector<TitleEntry>& outTitles,
     size_t maxInlineAssetBytes = 8u * 1024u * 1024u);
 
+/// @brief Refresh live capacity, free space and ticket count even when the title index is cached.
+void RefreshStorageTotals(StorageSummary& outStorage);
+
 struct TitleScanResult {
     std::vector<TitleEntry> titles;
     StorageSummary storage;

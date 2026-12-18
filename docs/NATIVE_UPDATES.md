@@ -14,7 +14,7 @@ The review action launches the helper from Aura's RomFS through the default Home
 
 ## Recovery
 
-A failed transfer can be retried after reviewing the destination. A pending Air Sync package is never overwritten. Restart Aura to review it. If the package is corrupt, preserve a copy of the failed file and clear only the affected reserved inbox before retrying. An interrupted install can leave an outstanding title import. Review the Installer recovery screen first. If Aura will not start, use the known-good CIA from Lens in FBI. No automatic rollback or power-loss guarantee is implied. Do not remove profiles, title directories or saves.
+A failed transfer can be retried after reviewing the destination. Restart Aura to review a pending Air Sync package. Valid packages are protected. A damaged Air Sync package can be replaced after explicit confirmation and verification. Keep recovery backups until the installed build has been confirmed. An interrupted install can leave an outstanding title import. Review the Installer recovery screen first. If Aura will not start, use the known-good CIA from Lens in FBI. No automatic rollback or power-loss guarantee is implied. Do not remove profiles, title directories or saves.
 
 The three reserved files are `/_aura/update/card.aup`, `air.aup` and `web.aup`. The highest authenticated build above the current version wins. Stored status is a bounded local observation in `/_aura/update/status.txt`. A successful transfer does not prove installation. Only the installed native process can issue a running receipt through this code path. A user can edit an SD receipt, so it is only a display hint. The updater independently queries AM before installation. It never trusts a receipt as approval.
 

@@ -3,6 +3,8 @@
 #include "aura3ds/logger.hpp"
 #include "aura/aura_atomic_fs.h"
 #include "aura/metadata.hpp"
+#include "aura/profiles.hpp"
+#include <map>
 #include "aura/nds_banner.hpp"
 
 #include <algorithm>
@@ -163,8 +165,12 @@ bool ScanNdsDir(
 
         std::string fullPath = std::string(dirPath) + "/" + fname;
         struct stat st{};
-        if (stat(fullPath.c_str(), &st) != 0) continue;
+        if (stat(fullPath.c_str(), &st) != 0) {
+            closedir(dir);
+            return false;
+        }
 
+        if (!S_ISREG(st.st_mode)) continue;
         TitleEntry e;
         e.platform = PlatformKind::NdsSd;
         e.mediaType = 1;
@@ -281,7 +287,10 @@ bool Scan3dsxDir(
         std::string fname = ent->d_name;
         std::string fullPath = std::string(dirPath) + "/" + fname;
         struct stat st{};
-        if (stat(fullPath.c_str(), &st) != 0) continue;
+        if (stat(fullPath.c_str(), &st) != 0) {
+            closedir(dir);
+            return false;
+        }
         if (S_ISDIR(st.st_mode)) {
             if (depth == 0) {
                 if (!Scan3dsxDir(fullPath.c_str(), out, usedInlineAssetBytes, maxInlineAssetBytes, depth + 1)) {
@@ -291,7 +300,7 @@ bool Scan3dsxDir(
             }
             continue;
         }
-        if (!EndsWithCaseInsensitive(fname, ".3dsx")) continue;
+        if (!S_ISREG(st.st_mode) || !EndsWithCaseInsensitive(fname, ".3dsx")) continue;
 
         TitleEntry e;
         e.platform = PlatformKind::Homebrew;
@@ -326,6 +335,24 @@ bool Scan3dsxDir(
 
 }  // namespace
 
+void RefreshStorageTotals(StorageSummary& outStorage) {
+#ifdef __3DS__
+    struct statvfs vfs{};
+    if (statvfs("sdmc:/", &vfs) == 0) {
+        outStorage.totalBytes = static_cast<uint64_t>(vfs.f_blocks) * static_cast<uint64_t>(vfs.f_frsize);
+        outStorage.freeBytes = static_cast<uint64_t>(vfs.f_bfree) * static_cast<uint64_t>(vfs.f_frsize);
+    }
+
+    u32 ticketCount = 0;
+    if (R_SUCCEEDED(AM_GetTicketCount(&ticketCount))) {
+        outStorage.ticketCount = ticketCount;
+    }
+
+#else
+    (void)outStorage;
+#endif
+}
+
 TitleScanResult ScanInstalledTitlesChecked(
     size_t maxInlineAssetBytes,
     const std::function<void(const char*)>& onProgress) {
@@ -341,17 +368,7 @@ TitleScanResult ScanInstalledTitlesChecked(
         }
     };
 
-    struct statvfs vfs{};
-    if (statvfs("sdmc:/", &vfs) == 0) {
-        outStorage.totalBytes = static_cast<uint64_t>(vfs.f_blocks) * static_cast<uint64_t>(vfs.f_frsize);
-        outStorage.freeBytes = static_cast<uint64_t>(vfs.f_bfree) * static_cast<uint64_t>(vfs.f_frsize);
-    }
-
-    u32 ticketCount = 0;
-    if (R_SUCCEEDED(AM_GetTicketCount(&ticketCount))) {
-        outStorage.ticketCount = ticketCount;
-    }
-
+    RefreshStorageTotals(outStorage);
     emitProgress("Scanning 3DS titles...");
 
     // 1. Scan SDMC 3DS & DSiWare/Virtual Console titles without a 300-title cap.
@@ -368,13 +385,16 @@ TitleScanResult ScanInstalledTitlesChecked(
     } else if (count > 0) {
         std::vector<u64> ids(count);
         u32 read = 0;
-        if (R_FAILED(AM_GetTitleList(&read, MEDIATYPE_SD, count, ids.data()))) {
+        if (R_FAILED(AM_GetTitleList(&read, MEDIATYPE_SD, count, ids.data())) || read != count) {
             result.ok = false;
             result.amSdOk = false;
             result.error = "AM_GetTitleList(MEDIATYPE_SD) failed";
         } else {
             std::vector<AM_TitleInfo> infos(read);
-            AM_GetTitleInfo(MEDIATYPE_SD, read, ids.data(), infos.data());
+            if (R_FAILED(AM_GetTitleInfo(MEDIATYPE_SD, read, ids.data(), infos.data()))) {
+                result.ok = result.amSdOk = false;
+                result.error = "AM_GetTitleInfo(MEDIATYPE_SD) failed";
+            }
 
             u32 scannedEligible = 0;
             for (u32 i = 0; i < read; ++i) {
@@ -406,7 +426,7 @@ TitleScanResult ScanInstalledTitlesChecked(
                 e.sizeBytes = infos[i].size;
                 outStorage.ctr3dsBytes += e.sizeBytes;
 
-                char pcode[16] = {};
+                char pcode[17] = {};
                 if (R_SUCCEEDED(AM_GetTitleProductCode(MEDIATYPE_SD, tid, pcode)) && pcode[0] != 0) {
                     e.productCode = pcode;
                 } else {
@@ -456,10 +476,12 @@ TitleScanResult ScanInstalledTitlesChecked(
         if (result.error.empty()) result.error = "SD directory enumeration error";
     } else {
         emitProgress("Scanning homebrew...");
+        const size_t firstApp = out.size();
         if (!Scan3dsxDir("sdmc:/3ds", out, usedInlineAssetBytes, maxInlineAssetBytes)) {
             result.ok = false;
             if (result.error.empty()) result.error = "SD directory enumeration error";
         }
+        for (size_t i = firstApp; i < out.size(); ++i) outStorage.ctr3dsBytes += out[i].sizeBytes;
     }
 #else
     (void)usedInlineAssetBytes;
@@ -488,7 +510,7 @@ std::vector<CiaFileEntry> ScanCiaFolder(const std::string& dirPath) {
         if (!EndsWithCaseInsensitive(fname, ".cia")) continue;
         std::string full = dirPath + "/" + fname;
         struct stat st{};
-        if (stat(full.c_str(), &st) != 0) continue;
+        if (stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
         files.push_back(CiaFileEntry{full, fname, CleanFilenameDisplay(fname), static_cast<uint64_t>(st.st_size)});
     }
     closedir(dir);
@@ -497,15 +519,7 @@ std::vector<CiaFileEntry> ScanCiaFolder(const std::string& dirPath) {
 
 namespace {
 
-std::string JsonEscape(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-        if (c == '"' || c == '\\') out.push_back('\\');
-        out.push_back(c);
-    }
-    return out;
-}
+using aura::EscapeJsonString;
 
 bool ValidateAidxHeaderFn(const char* path, void* ctx) {
     (void)ctx;
@@ -636,7 +650,7 @@ bool SaveAuraSettings(const aura::AuraSettings& settings, const char* path) {
     std::string json;
     json.reserve(640);
     json += "{\n";
-    json += "  \"themeId\": \"" + JsonEscape(clean.themeId) + "\",\n";
+    json += "  \"themeId\": \"" + EscapeJsonString(clean.themeId) + "\",\n";
     json += "  \"darkModeOverride\": " + std::to_string(static_cast<unsigned>(clean.darkModeOverride)) + ",\n";
     json += "  \"accentPreset\": " + std::to_string(static_cast<unsigned>(clean.accentPreset)) + ",\n";
     json += "  \"petalDensity\": " + std::to_string(static_cast<unsigned>(clean.petalDensity)) + ",\n";
@@ -645,18 +659,18 @@ bool SaveAuraSettings(const aura::AuraSettings& settings, const char* path) {
     json += std::string("  \"frostedGlass\": ") + (clean.frostedGlass ? "true" : "false") + ",\n";
     json += std::string("  \"lumaAutoboot\": ") + (clean.lumaAutoboot ? "true" : "false") + ",\n";
     json += std::string("  \"kioskMode\": ") + (clean.kioskMode ? "true" : "false") + ",\n";
-    json += "  \"guestPin\": \"" + JsonEscape(clean.guestPin) + "\",\n";
-    json += "  \"locale\": \"" + JsonEscape(clean.locale) + "\",\n";
+    json += "  \"guestPin\": \"" + EscapeJsonString(clean.guestPin) + "\",\n";
+    json += "  \"locale\": \"" + EscapeJsonString(clean.locale) + "\",\n";
     json += std::string("  \"highContrast\": ") + (clean.highContrast ? "true" : "false") + ",\n";
     json += std::string("  \"reducedMotion\": ") + (clean.reducedMotion ? "true" : "false") + ",\n";
     json += std::string("  \"autoDayNight\": ") + (clean.autoDayNight ? "true" : "false") + ",\n";
-    json += "  \"dayThemeId\": \"" + JsonEscape(clean.dayThemeId) + "\",\n";
-    json += "  \"nightThemeId\": \"" + JsonEscape(clean.nightThemeId) + "\",\n";
+    json += "  \"dayThemeId\": \"" + EscapeJsonString(clean.dayThemeId) + "\",\n";
+    json += "  \"nightThemeId\": \"" + EscapeJsonString(clean.nightThemeId) + "\",\n";
     json += "  \"dayStartHour\": " + std::to_string(static_cast<unsigned>(clean.dayStartHour)) + ",\n";
     json += "  \"nightStartHour\": " + std::to_string(static_cast<unsigned>(clean.nightStartHour)) + ",\n";
     json += std::string("  \"audioMuted\": ") + (clean.audioMuted ? "true" : "false") + ",\n";
     json += std::string("  \"bgmEnabled\": ") + (clean.bgmEnabled ? "true" : "false") + ",\n";
-    json += "  \"backdropFxId\": \"" + JsonEscape(clean.backdropFxId) + "\"\n";
+    json += "  \"backdropFxId\": \"" + EscapeJsonString(clean.backdropFxId) + "\"\n";
     json += "}\n";
     return aura_atomic_write_bytes(path, json.data(), json.size());
 }
@@ -674,7 +688,7 @@ void ApplySavedFavorites(std::vector<TitleEntry>& titles) {
     std::fclose(f);
 
     for (auto& t : titles) {
-        std::string key = !t.ndsPath.empty() ? t.ndsPath : aura::FormatTitleIdHex(t.titleId);
+        std::string key = TitlePersistenceKey(t);
         if (std::find(keys.begin(), keys.end(), key) != keys.end()) {
             t.favorite = true;
         }
@@ -689,7 +703,7 @@ void SaveFavorites(const std::vector<TitleEntry>& titles) {
     if (!f) return;
     for (const auto& t : titles) {
         if (!t.favorite) continue;
-        std::string key = !t.ndsPath.empty() ? t.ndsPath : aura::FormatTitleIdHex(t.titleId);
+        std::string key = TitlePersistenceKey(t);
         std::fprintf(f, "%s\n", key.c_str());
     }
     std::fclose(f);
@@ -697,57 +711,139 @@ void SaveFavorites(const std::vector<TitleEntry>& titles) {
 
 namespace {
 
-std::string TitlePersistenceKey(const TitleEntry& t) {
-    if (t.platform == PlatformKind::Slot1Cart && t.productCode.starts_with("NTR-SLOT1-")) return t.productCode;
-    if (!t.homebrewPath.empty()) return t.homebrewPath;
-    return !t.ndsPath.empty() ? t.ndsPath : aura::FormatTitleIdHex(t.titleId);
+// Read both v1 collections using the shared JSON string parser. Searching for the next
+// quote or ']' corrupts names with escapes and DS paths such as "Game [USA].nds".
+struct CollectionReader {
+    std::string_view text;
+    size_t pos = 0;
+
+    bool take(char token) {
+        pos = aura::detail::SkipWs(text, pos);
+        if (pos == text.size() || text[pos] != token) return false;
+        ++pos;
+        return true;
+    }
+
+    bool string(std::string& value) {
+        return aura::detail::ParseJsonString(text, pos, value) && !value.empty();
+    }
+
+    template<typename Read>
+    bool object(Read field) {
+        if (!take('{')) return false;
+        if (take('}')) return true;
+        std::string key;
+        do {
+            if (!string(key) || !take(':') || !field(key)) return false;
+        } while (take(','));
+        return take('}');
+    }
+
+    template<typename Read>
+    bool array(Read item) {
+        if (!take('[')) return false;
+        if (take(']')) return true;
+        do {
+            if (!item()) return false;
+        } while (take(','));
+        return take(']');
+    }
+
+    template<typename Read>
+    bool collection(std::string_view name, Read item) {
+        int version = 0;
+        bool found = false;
+        return object([&](const std::string& key) {
+            if (key == "version")
+                return !version && aura::detail::ParseJsonInt(text, pos, version) && version == 1;
+            if (key != name) return aura::detail::SkipJsonValue(text, pos);
+            if (found) return false;
+            found = true;
+            return array(item);
+        }) && version == 1 && found && aura::detail::SkipWs(text, pos) == text.size();
+    }
+};
+
+constexpr size_t kMaxCollectionBytes = 256u * 1024u;
+
+using Ribbons = std::map<std::string, aura::BacklogRibbon>;
+
+bool ParseCollection(CollectionReader r, Ribbons& rows) {
+    return r.collection("entries", [&]() {
+        std::string id, slug;
+        if (!r.object([&](const std::string& key) {
+            if (key == "id") return id.empty() && r.string(id);
+            if (key == "ribbon") return slug.empty() && r.string(slug);
+            return aura::detail::SkipJsonValue(r.text, r.pos);
+        }) || id.empty()) return false;
+        const auto ribbon = aura::ParseBacklogRibbon(slug);
+        if (ribbon == aura::BacklogRibbon::None && slug != "none") return false;
+        rows[std::move(id)] = ribbon;
+        return true;
+    });
 }
 
-}  // namespace
+bool ParseCollection(CollectionReader r, std::vector<aura::CustomShelf>& rows) {
+    return r.collection("shelves", [&]() {
+        aura::CustomShelf sh;
+        bool items = false;
+        unsigned colors = 0;
+        if (!r.object([&](const std::string& key) {
+            if (key == "id") return sh.id.empty() && r.string(sh.id);
+            if (key == "name") return sh.name.empty() && r.string(sh.name);
+            if (key == "itemKeys") {
+                if (items) return false;
+                items = true;
+                return r.array([&]() { return r.string(sh.itemKeys.emplace_back()); });
+            }
+            if (key != "accent") return aura::detail::SkipJsonValue(r.text, r.pos);
+            return r.object([&](const std::string& component) {
+                if (component != "r" && component != "g" && component != "b")
+                    return aura::detail::SkipJsonValue(r.text, r.pos);
+                int value = 0;
+                if (!aura::detail::ParseJsonInt(r.text, r.pos, value) || value < 0 || value > 255) return false;
+                if (component == "r") { sh.accent.r = static_cast<uint8_t>(value); colors |= 1; }
+                if (component == "g") { sh.accent.g = static_cast<uint8_t>(value); colors |= 2; }
+                if (component == "b") { sh.accent.b = static_cast<uint8_t>(value); colors |= 4; }
+                return true;
+            });
+        }) || sh.id.empty() || sh.name.empty() || !items || colors != 7) return false;
+        rows.push_back(std::move(sh));
+        return true;
+    });
+}
 
-bool LoadBacklogRibbons(std::vector<TitleEntry>& titles, const char* path) {
+template<typename Rows>
+bool ReadCollection(const char* path, Rows& out) {
     if (!RecoverBeforeLoad(path, aura_validate_json_object_file)) return false;
     FILE* f = std::fopen(path, "rb");
     if (!f) {
         if (errno != ENOENT) return false;
-        for (auto& t : titles) t.ribbon = aura::BacklogRibbon::None;
+        out.clear();
         return true;
     }
     std::string text;
     char buf[1024];
     while (size_t n = std::fread(buf, 1, sizeof(buf), f)) {
         text.append(buf, n);
-        if (text.size() > 256 * 1024) break;
+        if (text.size() > kMaxCollectionBytes) break;
     }
-    const bool invalid = std::ferror(f) || text.size() > 256 * 1024;
+    const bool invalid = std::ferror(f) || text.size() > kMaxCollectionBytes;
     if (std::fclose(f) != 0 || invalid) return false;
+    Rows parsed;
+    if (!ParseCollection(CollectionReader{text}, parsed)) return false;
+    out = std::move(parsed);
+    return true;
+}
 
-    std::vector<std::pair<std::string, aura::BacklogRibbon>> loaded;
-    size_t pos = 0;
-    while ((pos = text.find("\"id\"", pos)) != std::string::npos) {
-        size_t q1 = text.find('"', pos + 4);
-        size_t q2 = (q1 != std::string::npos) ? text.find('"', q1 + 1) : std::string::npos;
-        size_t rPos = (q2 != std::string::npos) ? text.find("\"ribbon\"", q2) : std::string::npos;
-        if (rPos == std::string::npos) break;
-        size_t rq1 = text.find('"', rPos + 8);
-        size_t rq2 = (rq1 != std::string::npos) ? text.find('"', rq1 + 1) : std::string::npos;
-        if (rq2 == std::string::npos) break;
+}  // namespace
 
-        std::string id = text.substr(q1 + 1, q2 - q1 - 1);
-        std::string rSlug = text.substr(rq1 + 1, rq2 - rq1 - 1);
-        loaded.emplace_back(std::move(id), aura::ParseBacklogRibbon(rSlug));
-        pos = rq2 + 1;
-    }
-
+bool LoadBacklogRibbons(std::vector<TitleEntry>& titles, const char* path) {
+    Ribbons rows;
+    if (!ReadCollection(path, rows)) return false;
     for (auto& t : titles) {
-        t.ribbon = aura::BacklogRibbon::None;
-        std::string key = TitlePersistenceKey(t);
-        for (const auto& kv : loaded) {
-            if (kv.first == key) {
-                t.ribbon = kv.second;
-                break;
-            }
-        }
+        const auto it = rows.find(TitlePersistenceKey(t));
+        t.ribbon = it == rows.end() ? aura::BacklogRibbon::None : it->second;
     }
     return true;
 }
@@ -757,20 +853,24 @@ bool SaveBacklogRibbons(const std::vector<TitleEntry>& titles, const char* path)
 #ifdef __3DS__
     mkdir("sdmc:/_aura", 0777);
 #endif
+    // Merge known titles. An ejected cartridge or temporarily absent ROM keeps its ribbon.
+    Ribbons rows;
+    if (!ReadCollection(path, rows)) return false;
+    for (const auto& t : titles) rows[TitlePersistenceKey(t)] = t.ribbon;
     std::string json = "{\n  \"version\": 1,\n  \"entries\": [\n";
     bool first = true;
-    for (const auto& t : titles) {
-        if (t.ribbon == aura::BacklogRibbon::None) continue;
+    for (const auto& [id, ribbon] : rows) {
+        if (ribbon == aura::BacklogRibbon::None) continue;
         if (!first) json += ",\n";
         first = false;
         json += "    { \"id\": \"";
-        json += JsonEscape(TitlePersistenceKey(t));
+        json += EscapeJsonString(id);
         json += "\", \"ribbon\": \"";
-        json += aura::BacklogRibbonSlug(t.ribbon);
+        json += aura::BacklogRibbonSlug(ribbon);
         json += "\" }";
     }
     json += "\n  ]\n}\n";
-    return aura_atomic_write_bytes(path, json.data(), json.size());
+    return json.size() <= kMaxCollectionBytes && aura_atomic_write_bytes(path, json.data(), json.size());
 }
 
 bool LegacyCartIdentity(const uint8_t* header, size_t size, char* out, size_t capacity) {
@@ -802,7 +902,7 @@ bool TryScanInsertedCart(TitleEntry& outCart) {
             outCart.platform = PlatformKind::Slot1Cart;
             outCart.name = "Game Card";
             outCart.publisher = "Slot-1 3DS Cart";
-            char pcode[16]{};
+            char pcode[17]{};
             if (R_SUCCEEDED(AM_GetTitleProductCode(MEDIATYPE_GAME_CARD, ctid, pcode)) && pcode[0] != 0) {
                 outCart.productCode = pcode;
             } else {
@@ -836,71 +936,7 @@ bool TryScanInsertedCart(TitleEntry& outCart) {
 }
 
 bool LoadCustomShelves(std::vector<aura::CustomShelf>& outShelves, const char* path) {
-    if (!RecoverBeforeLoad(path, aura_validate_json_object_file)) {
-        return false;
-    }
-    FILE* f = std::fopen(path, "rb");
-    if (!f) return false;
-    std::string text;
-    char buf[1024];
-    while (size_t n = std::fread(buf, 1, sizeof(buf), f)) {
-        text.append(buf, n);
-        if (text.size() > 256 * 1024) break;
-    }
-    std::fclose(f);
-
-    std::vector<aura::CustomShelf> parsed;
-    size_t pos = 0;
-    while ((pos = text.find("\"name\"", pos)) != std::string::npos) {
-        size_t q1 = text.find('"', pos + 6);
-        size_t q2 = (q1 != std::string::npos) ? text.find('"', q1 + 1) : std::string::npos;
-        if (q2 == std::string::npos) break;
-        std::string sname = text.substr(q1 + 1, q2 - q1 - 1);
-
-        size_t nextName = text.find("\"name\"", q2 + 1);
-        size_t blockEnd = (nextName == std::string::npos) ? text.size() : nextName;
-
-        aura::CustomShelf sh;
-        sh.id = aura::SlugifyShelfId(sname);
-        sh.name = std::move(sname);
-        sh.accent = aura::PickShelfAccent(parsed.size());
-
-        auto parseU8After = [&](const char* k, uint8_t fb) -> uint8_t {
-            size_t kp = text.find(k, q2);
-            if (kp == std::string::npos || kp >= blockEnd) return fb;
-            size_t col = text.find(':', kp);
-            if (col == std::string::npos || col >= blockEnd) return fb;
-            return static_cast<uint8_t>(std::clamp(std::atoi(text.c_str() + col + 1), 0, 255));
-        };
-        sh.accent.r = parseU8After("\"r\"", sh.accent.r);
-        sh.accent.g = parseU8After("\"g\"", sh.accent.g);
-        sh.accent.b = parseU8After("\"b\"", sh.accent.b);
-
-        size_t keysPos = text.find("\"itemKeys\"", q2);
-        if (keysPos != std::string::npos && keysPos < blockEnd) {
-            size_t arrStart = text.find('[', keysPos);
-            size_t arrEnd = (arrStart != std::string::npos) ? text.find(']', arrStart) : std::string::npos;
-            if (arrStart != std::string::npos && arrEnd != std::string::npos && arrEnd <= blockEnd) {
-                size_t cur = arrStart + 1;
-                while (cur < arrEnd) {
-                    size_t kq1 = text.find('"', cur);
-                    if (kq1 == std::string::npos || kq1 >= arrEnd) break;
-                    size_t kq2 = text.find('"', kq1 + 1);
-                    if (kq2 == std::string::npos || kq2 >= arrEnd) break;
-                    std::string item = text.substr(kq1 + 1, kq2 - kq1 - 1);
-                    if (!item.empty()) sh.itemKeys.push_back(std::move(item));
-                    cur = kq2 + 1;
-                }
-            }
-        }
-
-        if (!sh.name.empty()) parsed.push_back(std::move(sh));
-        pos = q2 + 1;
-    }
-
-    if (parsed.empty()) return false;
-    outShelves = std::move(parsed);
-    return true;
+    return ReadCollection(path, outShelves);
 }
 
 bool SaveCustomShelves(const std::vector<aura::CustomShelf>& shelves, const char* path) {
@@ -908,25 +944,28 @@ bool SaveCustomShelves(const std::vector<aura::CustomShelf>& shelves, const char
 #ifdef __3DS__
     mkdir("sdmc:/_aura", 0777);
 #endif
+    // Never overwrite an unreadable or newer schema with an empty list on shutdown.
+    std::vector<aura::CustomShelf> existing;
+    if (!ReadCollection(path, existing)) return false;
     std::string json = "{\n  \"version\": 1,\n  \"shelves\": [\n";
     for (size_t i = 0; i < shelves.size(); ++i) {
         const auto& sh = shelves[i];
         json += "    {\n";
-        json += "      \"id\": \"" + JsonEscape(sh.id) + "\",\n";
-        json += "      \"name\": \"" + JsonEscape(sh.name) + "\",\n";
+        json += "      \"id\": \"" + EscapeJsonString(sh.id) + "\",\n";
+        json += "      \"name\": \"" + EscapeJsonString(sh.name) + "\",\n";
         json += "      \"accent\": { \"r\": " + std::to_string(static_cast<unsigned>(sh.accent.r)) +
                 ", \"g\": " + std::to_string(static_cast<unsigned>(sh.accent.g)) +
                 ", \"b\": " + std::to_string(static_cast<unsigned>(sh.accent.b)) + " },\n";
         json += "      \"itemKeys\": [";
         for (size_t j = 0; j < sh.itemKeys.size(); ++j) {
             if (j != 0) json += ", ";
-            json += "\"" + JsonEscape(sh.itemKeys[j]) + "\"";
+            json += "\"" + EscapeJsonString(sh.itemKeys[j]) + "\"";
         }
         json += "]\n    }";
         json += (i + 1 < shelves.size()) ? ",\n" : "\n";
     }
     json += "  ]\n}\n";
-    return aura_atomic_write_bytes(path, json.data(), json.size());
+    return json.size() <= kMaxCollectionBytes && aura_atomic_write_bytes(path, json.data(), json.size());
 }
 
 namespace {
@@ -1055,7 +1094,7 @@ uint32_t ComputeQuickLibrarySignature() {
     if (R_SUCCEEDED(AM_GetTitleCount(MEDIATYPE_SD, &sdCount)) && sdCount > 0 && sdCount <= 16384) {
         std::vector<u64> ids(sdCount);
         u32 read = 0;
-        if (R_SUCCEEDED(AM_GetTitleList(&read, MEDIATYPE_SD, sdCount, ids.data()))) {
+        if (R_SUCCEEDED(AM_GetTitleList(&read, MEDIATYPE_SD, sdCount, ids.data())) && read <= sdCount) {
             for (u32 i = 0; i < read; ++i) {
                 uint32_t hi = static_cast<uint32_t>(ids[i] >> 32);
                 if (hi == 0x00040000u || hi == 0x00048004u) {

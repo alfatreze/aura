@@ -138,7 +138,7 @@ bool AuraController::SwitchActiveProfile(const std::string& uid8, const std::str
     const aura::UserProfile oldActive = ActiveProfile();
     const bool changingUser = (oldActive.uid8 != target.uid8);
 
-    if (changingUser && !_state.profileSdRoot.empty()) {
+    if (changingUser && !_state.profileSdRoot.empty() && !_state.libraryIsDemo && !_state.libraryScanFailed) {
         if ((_state.favoritesOverlayLoaded && !SaveProfileFavorites(
                 _state.profileSdRoot, oldActive.uid8, oldActive.isOwner, _state.library)) ||
             (_state.playtimeOverlayLoaded && !SaveProfilePlaytime(
@@ -148,6 +148,17 @@ bool AuraController::SwitchActiveProfile(const std::string& uid8, const std::str
         }
     }
 
+    // Commit the active player before switching the visible theme, library and save destination.
+    // On a failed write the previous profile remains fully active and the PIN can be retried.
+    if (changingUser && !_state.profileSdRoot.empty()) {
+        auto updated = _state.profilesManifest;
+        updated.activeUid = target.uid8;
+        if (!SaveProfilesManifest(_state.profileSdRoot, updated)) {
+            ShowToast("Could not switch profiles. Check your SD card.");
+            return false;
+        }
+        _state.requestSaveProfiles = false;
+    }
     _state.profilesManifest.activeUid = target.uid8;
     for (size_t i = 0; i < _state.profilesManifest.profiles.size(); ++i) {
         if (_state.profilesManifest.profiles[i].uid8 == target.uid8) {
@@ -182,9 +193,11 @@ bool AuraController::SwitchActiveProfile(const std::string& uid8, const std::str
     _state.pinSetupMode = false;
     _state.pendingPinUid8.clear();
     _state.pinEntryBuffer.clear();
-    _state.requestSaveProfiles = true;
+    if (changingUser && _state.profileSdRoot.empty()) _state.requestSaveProfiles = true;
     _state.requestRefreshCtrSaveInfo = true;
-    ShowToast("Switched to " + target.displayName);
+    if (!_state.favoritesOverlayLoaded || !_state.playtimeOverlayLoaded)
+        ShowToast("Switched to " + target.displayName + ". Some profile data could not be read.");
+    else ShowToast("Switched to " + target.displayName);
     return true;
 }
 
@@ -266,6 +279,7 @@ bool AuraController::PushPinInput(char keyChar) {
 
     std::string targetUid = _state.pendingPinUid8;
     std::string attempt = _state.pinEntryBuffer;
+    _state.pinEntryBuffer.clear(); // A failed SD write should also allow a fresh attempt.
     if (SwitchActiveProfile(targetUid, attempt)) {
         if (_state.view == AppView::ProfilePicker) {
             _state.view = _state.returnView;
@@ -590,43 +604,13 @@ void AuraController::InitDefaultDemoLibrary() {
 }
 
 void AuraController::SetLibrary(std::vector<TitleEntry> entries) {
-    bool hasPrev = false;
-    uint64_t prevTitleId = 0;
-    uint8_t prevMediaType = 0;
-    std::string prevNdsPath;
-    std::string prevName;
-    if (const auto* cur = SelectedTitle()) {
-        hasPrev = true;
-        prevTitleId = cur->titleId;
-        prevMediaType = cur->mediaType;
-        prevNdsPath = cur->ndsPath;
-        prevName = cur->name;
-    }
-
+    const auto* previous = SelectedTitle();
     _state.pendingRestoreConfirm.reset();
     _state.pendingUninstallConfirm.reset();
-    _state.filteredIndices.clear();
-    _state.selectedFilteredIdx = 0;
-    _state.library = std::move(entries);
+    _state.library.swap(entries); // entries keeps the previous selection alive until filtering finishes.
     _state.libraryManagerPage = 0;
     _state.storage.installedCount = static_cast<uint32_t>(_state.library.size());
-    RebuildFilter();
-
-    if (hasPrev) {
-        for (size_t j = 0; j < _state.filteredIndices.size(); ++j) {
-            const size_t libIdx = _state.filteredIndices[j];
-            if (libIdx >= _state.library.size()) continue;
-            const auto& cand = _state.library[libIdx];
-            if (cand.titleId == prevTitleId &&
-                cand.mediaType == prevMediaType &&
-                cand.ndsPath == prevNdsPath &&
-                cand.name == prevName) {
-                _state.selectedFilteredIdx = j;
-                SyncScrollerBounds();
-                break;
-            }
-        }
-    }
+    RebuildFilterPreserving(previous);
 }
 
 void AuraController::SetCiaFiles(std::vector<CiaFileEntry> files) {
@@ -638,19 +622,10 @@ void AuraController::SetCiaFiles(std::vector<CiaFileEntry> files) {
 }
 
 void AuraController::RebuildFilter() {
-    bool hasPrev = false;
-    uint64_t prevId = 0;
-    uint8_t prevMediaType = 0;
-    std::string prevNdsPath;
-    std::string prevName;
-    if (const auto* cur = SelectedTitle()) {
-        hasPrev = true;
-        prevId = cur->titleId;
-        prevMediaType = cur->mediaType;
-        prevNdsPath = cur->ndsPath;
-        prevName = cur->name;
-    }
+    RebuildFilterPreserving(SelectedTitle());
+}
 
+void AuraController::RebuildFilterPreserving(const TitleEntry* previous) {
     auto containsInsensitive = [](const std::string& hay, const std::string& needle) -> bool {
         if (needle.empty()) return true;
         auto it = std::search(hay.begin(), hay.end(), needle.begin(), needle.end(), [](char a, char b) {
@@ -673,10 +648,12 @@ void AuraController::RebuildFilter() {
                 match = true;
                 break;
             case FilterMode::Only3ds:
-                match = (t.platform == PlatformKind::Ctr3ds || t.platform == PlatformKind::VirtualConsole || t.platform == PlatformKind::Homebrew);
+                match = t.platform == PlatformKind::Ctr3ds || t.platform == PlatformKind::VirtualConsole ||
+                        t.platform == PlatformKind::Homebrew ||
+                        (t.platform == PlatformKind::Slot1Cart && !IsDsCartridge(t));
                 break;
             case FilterMode::OnlyDs:
-                match = (t.platform == PlatformKind::NdsSd || t.platform == PlatformKind::Slot1Cart);
+                match = t.platform == PlatformKind::NdsSd || IsDsCartridge(t);
                 break;
             case FilterMode::Favorites:
                 match = t.favorite;
@@ -689,7 +666,7 @@ void AuraController::RebuildFilter() {
                 break;
         }
         if (match && activeShelf) {
-            std::string key = !t.ndsPath.empty() ? t.ndsPath : aura::FormatTitleIdHex(t.titleId);
+            std::string key = TitlePersistenceKey(t);
             match = aura::ShelfContainsItem(*activeShelf, key);
         }
         if (match && !_state.searchQuery.empty()) {
@@ -703,20 +680,28 @@ void AuraController::RebuildFilter() {
     }
 
     _state.selectedFilteredIdx = 0;
-    if (hasPrev) {
+    bool retained = false;
+    if (previous) {
         for (size_t j = 0; j < _state.filteredIndices.size(); ++j) {
             const auto& cand = _state.library[_state.filteredIndices[j]];
-            if (cand.titleId == prevId &&
-                cand.mediaType == prevMediaType &&
-                cand.ndsPath == prevNdsPath &&
-                cand.name == prevName) {
+            if (cand.titleId == previous->titleId && cand.mediaType == previous->mediaType &&
+                cand.platform == previous->platform && cand.ndsPath == previous->ndsPath &&
+                cand.homebrewPath == previous->homebrewPath &&
+                (cand.platform != PlatformKind::Slot1Cart || cand.productCode == previous->productCode)) {
                 _state.selectedFilteredIdx = j;
+                retained = true;
                 break;
             }
         }
     }
     ClampSelection();
     SyncScrollerBounds();
+    if (_state.view == AppView::GameDrawer && !retained) {
+        _state.drawerDetailsOpen = false;
+        _state.pendingRestoreConfirm.reset();
+        _state.pendingUninstallConfirm.reset();
+        _state.view = _state.returnView;
+    }
 }
 
 const TitleEntry* AuraController::SelectedTitle() const {
@@ -762,14 +747,15 @@ void AuraController::ClampSelection() {
 }
 
 void AuraController::SyncScrollerBounds() {
-    size_t n = _state.filteredIndices.size();
-    if (n <= 8) {
-        _state.scroller.SetBounds(0.0f, 0.0f);
-        return;
-    }
-    size_t rows = (n + 3) / 4;
-    float maxY = static_cast<float>((rows > 2 ? rows - 2 : 0) * 58);
-    _state.scroller.SetBounds(0.0f, maxY);
+    const size_t count = _state.filteredIndices.size();
+    const auto rows = (count + LibraryGrid::columns - 1) / LibraryGrid::columns;
+    const auto maxRow = rows > LibraryGrid::rows ? rows - LibraryGrid::rows : 0;
+    _state.scroller.SetBounds(0.0f, maxRow * LibraryGrid::pitch);
+    const auto row = _state.selectedFilteredIdx / LibraryGrid::columns;
+    const auto minStart = row >= LibraryGrid::rows ? row + 1 - LibraryGrid::rows : 0;
+    const auto start = std::round(_state.scroller.Offset() / LibraryGrid::pitch);
+    _state.scroller.JumpTo(std::clamp(start, static_cast<float>(minStart), static_cast<float>(row)) *
+                           LibraryGrid::pitch);
 }
 
 void AuraController::MoveSelection(int delta) {
@@ -786,14 +772,7 @@ void AuraController::MoveSelection(int delta) {
         _state.switchGustVel + (delta >= 0 ? -1.4f : 1.4f),
         -2.4f, 2.4f);
 
-    // Ensure selected row stays visible inside scroller.
-    size_t row = _state.selectedFilteredIdx / 4;
-    float rowY = static_cast<float>(row * 58);
-    if (rowY < _state.scroller.Offset()) {
-        _state.scroller.JumpTo(rowY);
-    } else if (rowY > _state.scroller.Offset() + 58.0f) {
-        _state.scroller.JumpTo(rowY - 58.0f);
-    }
+    SyncScrollerBounds();
     if (_state.view == AppView::GameDrawer) {
         _state.requestRefreshCtrSaveInfo = true;
     }
@@ -804,6 +783,7 @@ void AuraController::SelectFilteredIndex(size_t idx) {
     _state.pendingUninstallConfirm.reset();
     if (idx < _state.filteredIndices.size()) {
         _state.selectedFilteredIdx = idx;
+        SyncScrollerBounds();
         if (_state.view == AppView::GameDrawer) {
             _state.requestRefreshCtrSaveInfo = true;
         }
@@ -811,6 +791,7 @@ void AuraController::SelectFilteredIndex(size_t idx) {
 }
 
 void AuraController::OpenView(AppView v) {
+    if (v == AppView::GameDrawer && !SelectedTitle()) return;
     if (_state.settings.kioskMode && (v == AppView::AuraInstaller || v == AppView::DisplayStudio)) {
         ShowToast("Guest Lock active (convenience only) — unlock locally in System Sheet");
         return;
@@ -909,7 +890,19 @@ void AuraController::GoBack() {
 bool AuraController::ToggleFavorite() {
     TitleEntry* t = SelectedTitleMutable();
     if (!t) return false;
+    if (_state.profilesManifestCorrupt || _state.libraryIsDemo || _state.libraryScanFailed ||
+        !_state.favoritesOverlayLoaded) {
+        ShowToast("Favorites unavailable. Check your profile and SD card.");
+        return t->favorite;
+    }
     t->favorite = !t->favorite;
+    const auto& active = ActiveProfile();
+    if (!_state.profileSdRoot.empty() &&
+        !SaveProfileFavorites(_state.profileSdRoot, active.uid8, active.isOwner, _state.library)) {
+        t->favorite = !t->favorite;
+        ShowToast("Could not save favorites. Check your SD card.");
+        return t->favorite;
+    }
     ShowToast(t->favorite ? ("Pinned " + t->name + " to Favorites") : ("Removed Favorite"));
     if (_state.filter == FilterMode::Favorites && !t->favorite) {
         RebuildFilter();
@@ -930,7 +923,18 @@ uint8_t AuraController::CycleSaveSlot() {
 aura::BacklogRibbon AuraController::CycleRibbon() {
     TitleEntry* t = SelectedTitleMutable();
     if (!t) return aura::BacklogRibbon::None;
-    t->ribbon = aura::NextBacklogRibbon(t->ribbon);
+    if (_state.libraryIsDemo || _state.libraryScanFailed || !_state.backlogOverlayLoaded) {
+        ShowToast("Ribbons unavailable. Check your SD card.");
+        return t->ribbon;
+    }
+    const auto before = t->ribbon;
+    t->ribbon = aura::NextBacklogRibbon(before);
+    if (!_state.profileSdRoot.empty() &&
+        !SaveBacklogRibbons(_state.library, JoinProfileSdPath(_state.profileSdRoot, "/_aura/backlog.json").c_str())) {
+        t->ribbon = before;
+        ShowToast("Could not save the ribbon. Check your SD card.");
+        return before;
+    }
     ShowToast(std::string("Ribbon: ") + aura::BacklogRibbonLabel(t->ribbon));
     if ((_state.filter == FilterMode::Playing && t->ribbon != aura::BacklogRibbon::Playing) ||
         (_state.filter == FilterMode::Backlog && t->ribbon != aura::BacklogRibbon::Backlog)) {
@@ -964,7 +968,7 @@ void AuraController::CreateShelf(const std::string& name, bool addSelected) {
     sh.accent = aura::PickShelfAccent(_state.shelves.size());
     if (addSelected) {
         if (const auto* sel = SelectedTitle()) {
-            std::string key = !sel->ndsPath.empty() ? sel->ndsPath : aura::FormatTitleIdHex(sel->titleId);
+            std::string key = TitlePersistenceKey(*sel);
             aura::ToggleShelfItem(sh, key);
         }
     }
@@ -1004,7 +1008,7 @@ bool AuraController::ToggleSelectedInActiveShelf() {
     size_t idx = (_state.activeShelfIndex >= 0 && static_cast<size_t>(_state.activeShelfIndex) < _state.shelves.size())
         ? static_cast<size_t>(_state.activeShelfIndex)
         : 0;
-    std::string key = !sel->ndsPath.empty() ? sel->ndsPath : aura::FormatTitleIdHex(sel->titleId);
+    std::string key = TitlePersistenceKey(*sel);
     bool added = aura::ToggleShelfItem(_state.shelves[idx], key);
     ShowToast((added ? "Added to " : "Removed from ") + _state.shelves[idx].name);
     if (_state.activeShelfIndex >= 0 && !added) {
@@ -1020,7 +1024,7 @@ std::string AuraController::SelectedShelfLabel() const {
         : 0;
     const auto& sh = _state.shelves[idx];
     if (const auto* sel = SelectedTitle()) {
-        std::string key = !sel->ndsPath.empty() ? sel->ndsPath : aura::FormatTitleIdHex(sel->titleId);
+        std::string key = TitlePersistenceKey(*sel);
         return sh.name + (aura::ShelfContainsItem(sh, key) ? " [In]" : " [Add]");
     }
     return sh.name;
@@ -1039,23 +1043,33 @@ void AuraController::SetSearchQuery(const std::string& query) {
 }
 
 void AuraController::OnCartSlotTransition(bool prevInserted, bool nowInserted, const TitleEntry* cartEntry) {
+    // The slot sensor may fire before the header is readable. Leave it pending for the next poll.
+    if (!prevInserted && nowInserted && !cartEntry) return;
     _state.lastCartInserted = nowInserted;
-    if (!prevInserted && nowInserted && cartEntry) {
-        _state.cartSpotlight = *cartEntry;
-        bool updated = false;
-        for (auto& existing : _state.library) {
-            if (existing.platform == PlatformKind::Slot1Cart) {
-                existing = *cartEntry;
-                updated = true;
-                break;
-            }
+    if (prevInserted == nowInserted) return;
+    std::optional<TitleEntry> previous;
+    if (const auto* selected = SelectedTitle()) previous = *selected;
+    if (nowInserted) {
+        std::vector<TitleEntry> incoming{*cartEntry};
+        if (!_state.profileSdRoot.empty() && !_state.libraryIsDemo && !_state.libraryScanFailed) {
+            // Loading only the new entry keeps unsaved changes for existing titles intact.
+            const auto& active = ActiveProfile();
+            const auto& root = _state.profileSdRoot;
+            if (_state.favoritesOverlayLoaded)
+                _state.favoritesOverlayLoaded = LoadProfileFavorites(root, active.uid8, active.isOwner, incoming);
+            if (_state.playtimeOverlayLoaded)
+                _state.playtimeOverlayLoaded = LoadProfilePlaytime(root, active.uid8, incoming);
+            if (_state.backlogOverlayLoaded)
+                _state.backlogOverlayLoaded = LoadBacklogRibbons(incoming,
+                    JoinProfileSdPath(root, "/_aura/backlog.json").c_str());
         }
-        if (!updated) {
-            _state.library.insert(_state.library.begin(), *cartEntry);
-            RebuildFilter();
-        }
-        ShowToast("Cartridge clicked in: " + cartEntry->name);
-    } else if (prevInserted && !nowInserted) {
+        _state.cartSpotlight = incoming.front();
+        auto existing = std::find_if(_state.library.begin(), _state.library.end(),
+            [](const auto& e) { return e.platform == PlatformKind::Slot1Cart; });
+        if (existing == _state.library.end()) _state.library.insert(_state.library.begin(), std::move(incoming.front()));
+        else *existing = std::move(incoming.front());
+        ShowToast("Cartridge clicked in: " + _state.cartSpotlight->name);
+    } else {
         _state.dsChoice.reset();
         _state.cartSpotlight.reset();
         if (_state.pendingLaunch && _state.pendingLaunch->platform == PlatformKind::Slot1Cart)
@@ -1065,9 +1079,10 @@ void AuraController::OnCartSlotTransition(bool prevInserted, bool nowInserted, c
         _state.sharedLaunchConsented = false;
         _state.freshSaveConsented = false;
         std::erase_if(_state.library, [](const auto& e) { return e.platform == PlatformKind::Slot1Cart; });
-        RebuildFilter();
         ShowToast("Cartridge ejected");
     }
+    _state.storage.installedCount = static_cast<uint32_t>(_state.library.size());
+    RebuildFilterPreserving(previous ? &*previous : nullptr);
 }
 
 void AuraController::ToggleAutoDayNight() {
@@ -1131,15 +1146,6 @@ void AuraController::ToggleAudioMute() {
     _state.settings.audioMuted = !_state.settings.audioMuted;
     _state.requestMuteToggle = true;
     ShowToast(_state.settings.audioMuted ? "Audio Muted" : "Audio Unmuted");
-}
-
-bool AuraController::TogglePatchOrWide() {
-    TitleEntry* t = SelectedTitleMutable();
-    if (!t) return false;
-    if (t->platform == PlatformKind::NdsSd || t->platform == PlatformKind::Slot1Cart) return false;
-    t->lumaPatchOrWide = !t->lumaPatchOrWide;
-    ShowToast("Luma Game Patch: " + std::string(t->lumaPatchOrWide ? "On" : "Off"));
-    return t->lumaPatchOrWide;
 }
 
 void AuraController::ToggleDrawerDetails() {

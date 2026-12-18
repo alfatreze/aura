@@ -23,13 +23,13 @@
 namespace aura3ds {
 namespace {
 
+#ifdef __3DS__
 bool gHasArmedApt = false;
 bool gChainloadToSelf = false;
 u64 gArmedTitleId = 0;
 u8 gArmedMediaType = 0;
 bool gArmedCtrSession = false;
 
-#ifdef __3DS__
 bool HbldrSetTargetAndArgv(Handle hbldrHandle, const std::string& fullSdmcPath) {
     u32* cmdbuf = getThreadCommandBuffer();
     cmdbuf[0] = IPC_MakeHeader(2, 0, 2);  // HBLDR_SetTarget
@@ -339,9 +339,11 @@ bool PrepareLaunchTitle(const TitleEntry& entry, const aura::UserProfile& active
                         const std::string qDir =
                             std::string("sdmc:") + aura::ProfilePaths::QuarantineDir() + "/" +
                             tidHex + "_" + MakeSwapTimestamp();
-                        aura::AtomicQuarantineSaveTree(qDir, liveFiles);
+                        const bool copied = aura::AtomicQuarantineSaveTree(qDir, liveFiles);
                         aura::ClearAuraCtrLaunchSession("sdmc:");
-                        outError = "Live save modified outside Aura — quarantined before launch";
+                        outError = copied
+                            ? "Live save modified outside Aura — quarantined before launch"
+                            : "Save changed. Could not back it up. Check SD space before retrying.";
                         return false;
                     }
                 }

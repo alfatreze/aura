@@ -14,6 +14,7 @@ struct Package {
     std::string version, notes, digest, path;
 };
 bool inspect(const char* path, Package& out);
+bool verifyPayload(const Package& package);
 bool extract(const Package& package, const char* output);
 bool record(const char* state, unsigned current, unsigned target);
 bool installed(uint16_t& build);

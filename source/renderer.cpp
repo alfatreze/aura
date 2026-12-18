@@ -294,11 +294,19 @@ const aura::NdsBannerAnim* LookupOrDecodeNdsBanner(const TitleEntry& item) {
     return &slot.anim;
 }
 
+// A name may begin with a multibyte character. Pass a complete code point to Citro2D.
+std::string Initial(const std::string& name, char fallback) {
+    if (name.empty()) return std::string(1, fallback);
+    size_t n = 1;
+    while (n < 4 && n < name.size() && (static_cast<unsigned char>(name[n]) & 0xC0) == 0x80) ++n;
+    return name.substr(0, n);
+}
+
 void DrawIconTileContent(const TitleEntry& item, float x, float y, float sz,
                          GpuIconCache* iconCache, C2D_TextBuf buf, C2D_Font font, float floatTimeSec = 0.0f) {
     if (iconCache && !item.smdhIcon48.empty()) {
         C2D_Image img{};
-        if (iconCache->GetOrUpload(item.titleId, item.smdhIcon48, img)) {
+        if (iconCache->GetOrUpload(TitleTextureKey(item), item.smdhIcon48, img)) {
             float sc = sz / 48.0f;
             C2D_DrawImageAt(img, x, y, 0.5f, nullptr, sc, sc);
             return;
@@ -325,13 +333,9 @@ void DrawIconTileContent(const TitleEntry& item, float x, float y, float sz,
         ToC2D(topC, 220), ToC2D(topC, 220), ToC2D(botC, 90), ToC2D(botC, 90));
 
     // Inner clean monogram / platform glyph
-    char mono[3] = {
-        item.name.empty() ? 'A' : item.name[0],
-        '\0',
-        '\0',
-    };
+    const auto mono = Initial(item.name, 'A');
     float fontSc = std::max(0.42f, sz / 52.0f);
-    DrawTextInBox(buf, font, x, y, sz, sz, fontSc, C2D_Color32(255, 255, 255, 245), C2D_AlignCenter, mono, 2.0f);
+    DrawTextInBox(buf, font, x, y, sz, sz, fontSc, C2D_Color32(255, 255, 255, 245), C2D_AlignCenter, mono.c_str(), 2.0f);
 }
 
 /// @brief Renders the cover-tinted 3D beveled Glass Prism Case with moving specular edge highlights.
@@ -384,7 +388,8 @@ void DrawGlassPrismCase(
     C2D_DrawRectangle(ix, iy, 0.5f, caseW, caseH,
         ToC2D(cTop, 255), ToC2D(cTop, 255), ToC2D(cBot, 255), ToC2D(cBot, 255));
 
-    bool is3ds = (item.platform == PlatformKind::Ctr3ds);
+    const bool is3ds = item.platform == PlatformKind::Ctr3ds ||
+                       (item.platform == PlatformKind::Slot1Cart && !IsDsCartridge(item));
     float spineW = is3ds ? 9.0f : 7.0f;
     u32 spineCol = is3ds ? C2D_Color32(250, 250, 254, 255)
                          : (item.platform == PlatformKind::VirtualConsole ? C2D_Color32(36, 30, 52, 255) : C2D_Color32(236, 232, 244, 255));
@@ -394,13 +399,7 @@ void DrawGlassPrismCase(
     // Render full SD box art inside jewel case artwork area if available, falling back to title icon.
     const float artW = std::max(8.0f, caseW - spineW);
     const float artX = is3ds ? ix : (ix + spineW);
-    uint64_t coverKey = item.titleId;
-    if (coverKey == 0) {
-        uint64_t h = 14695981039346656037ULL;
-        const std::string& src = !item.ndsPath.empty() ? item.ndsPath : item.name;
-        for (char c : src) h = (h ^ static_cast<uint8_t>(c)) * 1099511628211ULL;
-        coverKey = (h & 0x3FFFFFFFFFFFFFFFULL) | 1ULL;
-    }
+    const uint64_t coverKey = TitleTextureKey(item);
     C2D_Image coverImg{};
     if (iconCache &&
         iconCache->GetOrLoadSdCover(coverKey, item.productCode, item.titleId, coverImg) &&
@@ -1149,7 +1148,15 @@ void DrawTopScreenForEye(
             "Pick which profile owns this save");
         DrawTextC2DFit(buf, font, 200, 184, 324.0f, 0.40f, ToC2D(sub), C2D_AlignCenter,
             "Other profiles remain safely isolated.");
-    } else if (sel) {
+    } else if (!sel && (st.view == AppView::HomeGrid || st.view == AppView::BannerList ||
+                       st.view == AppView::CoverFlow)) {
+        const bool empty = st.library.empty();
+        DrawTextC2DFit(buf, font, 200, 90, 352, 0.58f, ToC2D(txt), C2D_AlignCenter,
+            st.libraryScanFailed ? "Library scan incomplete" : empty ? "Your library is empty" : "No matching titles");
+        DrawTextC2DFit(buf, font, 200, 122, 352, 0.43f, ToC2D(sub), C2D_AlignCenter,
+            st.libraryScanFailed ? "Check the SD card and restart Aura." :
+            empty ? "Insert a game card or add games with Aura Lens." : "Choose Show all to clear filters, search and shelf.");
+    } else if (sel && st.view != AppView::ProfilePicker && st.view != AppView::Memories) {
         // Default Hero Stage: Floating Glass Prism Case + Frosted Widescreen Metadata Card
         float bob = st.settings.reducedMotion ? 0.0f : (std::sin(st.floatTimeSec * 2.2f) * 3.5f);
         DrawGlassPrismCase(*sel, 200.0f + px.heroShiftX, 72.0f + bob + px.heroShiftY, 84.0f, 74.0f, light, st.floatTimeSec, st.tiltX, st.tiltY, true, iconCache, buf, font);
@@ -1170,7 +1177,9 @@ void DrawTopScreenForEye(
         const std::string activity = st.playtimeOverlayLoaded && !st.libraryIsDemo
             ? std::to_string(sel->playCount) + "× · " + AuraController::FormatPlayHours(sel->playMinutes)
             : "Activity unavailable";
-        std::snprintf(stats, sizeof(stats), "%s · %s", activity.c_str(), FormatSaveSlotLabel(sel->saveSlot).c_str());
+        const std::string slot = sel->platform == PlatformKind::NdsSd
+            ? " · " + FormatSaveSlotLabel(sel->saveSlot) : "";
+        std::snprintf(stats, sizeof(stats), "%s%s", activity.c_str(), slot.c_str());
         const float statsW = (sel->ribbon != aura::BacklogRibbon::None) ? 182.0f : 276.0f;
         DrawRoundedRect(92, 197, statsW, 20, 10, pillBg);
         DrawTextInBox(buf, font, 92, 197, statsW, 20, 0.40f, ToC2D(sub), C2D_AlignLeft, stats, 8.0f);
@@ -1215,7 +1224,7 @@ void DrawTopScreenForEye(
         DrawRoundedOutline(30, 34, 340, 178, 16, 1.4f, ToC2D(accInk));
         DrawTextC2D(buf, font, 200, 44, 0.54f, ToC2D(txt), C2D_AlignCenter, "Who's playing?");
         DrawTextC2DFit(buf, font, 200, 70, 316.0f, 0.42f, ToC2D(sub), C2D_AlignCenter,
-            "Isolated themes, favorites, playtime & saves");
+            "Personal themes, favorites and playtime");
 
         if (!st.profilesManifest.profiles.empty()) {
             size_t idx = std::min(st.profilePickerCursor, st.profilesManifest.profiles.size() - 1);
@@ -1223,8 +1232,8 @@ void DrawTopScreenForEye(
             DrawRadialGlow(86, 136, 34, prof.accentColor, 95);
             if (!DrawProfilePortrait(st.portraits, iconCache, idx, prof, 86, 136, 52)) {
                 C2D_DrawCircleSolid(86, 136, 0.5f, 24, ToC2D(prof.accentColor, 255));
-                char initStr[2] = { prof.displayName.empty() ? 'P' : prof.displayName[0], '\0' };
-                DrawTextC2D(buf, font, 86, 124, 0.62f, ToC2D(aura::ContrastOnAccentFill(prof.accentColor)), C2D_AlignCenter, initStr);
+                const auto initStr = Initial(prof.displayName, 'P');
+                DrawTextC2D(buf, font, 86, 124, 0.62f, ToC2D(aura::ContrastOnAccentFill(prof.accentColor)), C2D_AlignCenter, initStr.c_str());
             }
 
             std::string roleTag = prof.displayName + (prof.isOwner ? " (Owner)" : " (Player)");
@@ -1275,9 +1284,10 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
         DrawTextInBox(buf, font, 26, 4, 58, 22, 0.42f, ToC2D(txt), C2D_AlignLeft, prof.displayName.c_str(), 2.0f);
     };
     auto drawBottomDock = [&]() {
-        const char* cta = (sel && sel->giftWrapped) ? "Unwrap Gift" : aura::Tr(loc, aura::UiStr::Launch);
-        DrawRoundedRect(10, 204, 118, 30, 15, ToC2D(accInk));
-        DrawTextInBox(buf, font, 10, 204, 118, 30, 0.48f, ToC2D(onAcc), C2D_AlignCenter, cta, 8.0f);
+        const char* cta = !sel ? (st.library.empty() ? "No titles" : "Show all") :
+            sel->giftWrapped ? "Unwrap Gift" : aura::Tr(loc, aura::UiStr::Launch);
+        DrawRoundedRect(10, 204, 118, 30, 15, st.library.empty() ? pillBg : ToC2D(accInk));
+        DrawTextInBox(buf, font, 10, 204, 118, 30, 0.48f, ToC2D(st.library.empty() ? sub : onAcc), C2D_AlignCenter, cta, 8.0f);
 
         bool hasSearch = !st.searchQuery.empty();
         DrawRoundedRect(134, 204, 54, 30, 15, hasSearch ? ToC2D(accInk, 55) : cardBg);
@@ -1291,7 +1301,7 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
 
         DrawRoundedRect(256, 204, 54, 30, 15, cardBg);
         DrawRoundedOutline(256, 204, 54, 30, 15, st.settings.highContrast ? 1.8f : 1.0f, cardBorder);
-        DrawTextInBox(buf, font, 256, 204, 54, 30, 0.43f, ToC2D(txt), C2D_AlignCenter, aura::Tr(loc, aura::UiStr::Options), 4.0f);
+        DrawTextInBox(buf, font, 256, 204, 54, 30, 0.43f, ToC2D(sel ? txt : sub), C2D_AlignCenter, aura::Tr(loc, aura::UiStr::Options), 4.0f);
     };
 
     if (st.view == AppView::HomeGrid) {
@@ -1314,11 +1324,10 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
         // 4x3 borderless icon grid
         float scrollY = st.scroller.Offset();
         for (size_t fi = 0; fi < st.filteredIndices.size(); ++fi) {
-            size_t col = fi % 4;
-            size_t row = fi / 4;
+            size_t col = fi % LibraryGrid::columns;
             float ix = 22.0f + col * 72.0f;
-            float iy = 36.0f + static_cast<float>(row) * 56.0f - scrollY;
-            if (iy < 26.0f || iy > 198.0f) continue;
+            float iy = LibraryGrid::TileY(fi, scrollY);
+            if (!LibraryGrid::Visible(iy)) continue;
 
             const auto& item = st.library[st.filteredIndices[fi]];
             bool focused = (fi == st.selectedFilteredIdx);
@@ -1443,10 +1452,9 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
                 sel->favorite ? "Favorite: Pinned (X)" : "Favorite: Off (X)",
                 ribLine,
                 shelfRow.c_str(),
-                sel->platform == PlatformKind::Slot1Cart ? "Launch from Slot-1" :
-                (sel->platform == PlatformKind::NdsSd)
-                    ? "DS loader: nds-bootstrap"
-                    : (sel->lumaPatchOrWide ? "Luma Game Patch: On" : "Luma Game Patch: Off"),
+                sel->platform == PlatformKind::Slot1Cart ? "Game card (Slot-1)" :
+                sel->platform == PlatformKind::NdsSd ? "DS loader: nds-bootstrap" :
+                sel->platform == PlatformKind::Homebrew ? "Homebrew (.3dsx)" : "Installed on SD card",
                 "(i) Saves, IDs & Uninstall >",
             };
 
@@ -1473,10 +1481,13 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
             DrawRoundedRect(24, detTopY, 170, 22, 10, pillBg);
             DrawTextInBox(buf, font, 24, detTopY, 170, 22, 0.41f, ToC2D(accInk), C2D_AlignCenter, "< Back to Options", 6.0f);
 
-            std::string tidHex = aura::FormatTitleIdHex(sel->titleId);
-            DrawTextC2DFit(buf, font, 26, detTopY + 26, 268.0f, 0.40f, ToC2D(sub), C2D_AlignLeft, ("Title ID: " + tidHex).c_str());
+            const auto identity = !sel->ndsPath.empty() ? sel->ndsPath :
+                !sel->homebrewPath.empty() ? sel->homebrewPath :
+                IsDsCartridge(*sel) ? "Slot-1 DS cartridge" : "Title ID: " + aura::FormatTitleIdHex(sel->titleId);
+            DrawTextC2DFit(buf, font, 26, detTopY + 26, 268.0f, 0.40f, ToC2D(sub), C2D_AlignLeft, identity.c_str());
             DrawTextC2DFit(buf, font, 26, detTopY + 42, 268.0f, 0.40f, ToC2D(sub), C2D_AlignLeft,
-                ("Code: " + sel->productCode + " · " + FormatSaveSlotLabel(sel->saveSlot)).c_str());
+                ("Code: " + sel->productCode + (sel->platform == PlatformKind::NdsSd
+                    ? " · " + FormatSaveSlotLabel(sel->saveSlot) : "")).c_str());
 
             if (canTransferDsSave) {
                 DrawTextC2DFit(buf, font, 26, detTopY + 58, 268.0f, 0.40f, ToC2D(sub), C2D_AlignLeft,
@@ -1938,9 +1949,9 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
 
             if (!DrawProfilePortrait(st.portraits, iconCache, i, p, px+18, py+18, 26)) {
                 C2D_DrawCircleSolid(px + 18, py + 18, 0.5f, 10.5f, ToC2D(p.accentColor, 255));
-                char initCh[2] = { p.displayName.empty() ? 'P' : p.displayName[0], '\0' };
+                const auto initCh = Initial(p.displayName, 'P');
                 DrawTextInBox(buf, font, px + 8, py + 8, 20, 20, 0.42f,
-                    ToC2D(aura::ContrastOnAccentFill(p.accentColor)), C2D_AlignCenter, initCh, 1.0f);
+                    ToC2D(aura::ContrastOnAccentFill(p.accentColor)), C2D_AlignCenter, initCh.c_str(), 1.0f);
             }
 
             DrawTextC2DFit(buf, font, px + 34, py + 3, 108.0f, 0.42f, ToC2D(txt), C2D_AlignLeft, p.displayName.c_str());
@@ -2019,9 +2030,9 @@ void DrawBottomScreen(const AuraController& controller, GpuIconCache* iconCache,
                 selected ? ToC2D(p.accentColor, 240) : cardBorder);
 
             C2D_DrawCircleSolid(px + 18, py + 18, 0.5f, 10.5f, ToC2D(p.accentColor, 255));
-            char initCh[2] = { p.displayName.empty() ? 'P' : p.displayName[0], '\0' };
+            const auto initCh = Initial(p.displayName, 'P');
             DrawTextInBox(buf, font, px + 8, py + 8, 20, 20, 0.42f,
-                ToC2D(aura::ContrastOnAccentFill(p.accentColor)), C2D_AlignCenter, initCh, 1.0f);
+                ToC2D(aura::ContrastOnAccentFill(p.accentColor)), C2D_AlignCenter, initCh.c_str(), 1.0f);
 
             DrawTextC2DFit(buf, font, px + 34, py + 3, 108.0f, 0.42f, ToC2D(txt), C2D_AlignLeft, p.displayName.c_str());
             DrawTextC2DFit(buf, font, px + 34, py + 20, 108.0f, 0.36f,
@@ -2631,6 +2642,12 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
         }
         if (ty >= 200 && ty <= 238) {
             if (tx >= 6 && tx <= 131) {
+                if (!controller.SelectedTitle() && !st.library.empty()) {
+                    controller.State().activeShelfIndex = -1;
+                    controller.State().searchQuery.clear();
+                    controller.SetFilter(FilterMode::All);
+                    return;
+                }
                 controller.RequestLaunchSelected();
                 return;
             }
@@ -2662,10 +2679,10 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
         if (ty >= 32 && ty <= 199) {
             float scrollY = st.scroller.Offset();
             for (size_t fi = 0; fi < st.filteredIndices.size(); ++fi) {
-                size_t col = fi % 4;
-                size_t row = fi / 4;
+                size_t col = fi % LibraryGrid::columns;
                 float ix = 22.0f + col * 72.0f;
-                float iy = 36.0f + static_cast<float>(row) * 56.0f - scrollY;
+                float iy = LibraryGrid::TileY(fi, scrollY);
+                if (!LibraryGrid::Visible(iy)) continue;
                 if (tx >= ix - 4.0f && tx <= ix + 52.0f && ty >= iy - 4.0f && ty <= iy + 50.0f) {
                     if (fi == st.selectedFilteredIdx) {
                         controller.RequestLaunchSelected();
@@ -2717,7 +2734,6 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
                             case 3:
                                 if (tx >= 175 && CanAddMinutes(st, controller.SelectedTitle()))
                                     controller.State().requestMinutesKeyboard = true;
-                                else controller.TogglePatchOrWide();
                                 break;
                             case 4: controller.ToggleDrawerDetails(); break;
                         }
@@ -3089,7 +3105,7 @@ void AuraRenderer::HandleBottomTap(AuraController& controller, uint16_t tx, uint
         }
         if (ty >= 200 && ty <= 236) {
             if (tx >= 10 && tx <= 134) {
-                controller.State().requestCreateProfileKeyboard = true;
+                if (profs.size() < 8) controller.State().requestCreateProfileKeyboard = true;
                 return;
             }
             if (tx > 134 && tx <= 218 && !profs.empty()) {

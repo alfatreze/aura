@@ -54,6 +54,7 @@ static int progress(void* context,curl_off_t,curl_off_t,curl_off_t,curl_off_t) {
 }
 bool download(std::string& error) {
     const char* tmp="sdmc:/_aura/update/web.part";
+    mkdir("sdmc:/_aura",0755);
     mkdir(dir,0755);
     Download d{fopen(tmp,"wb")};
     if (!d.file) {error="Check SD free space.";return false;}
@@ -88,12 +89,11 @@ bool download(std::string& error) {
     if (!ok) error=d.stopped?"Update check cancelled.":"Cannot reach DEV release. Try Lens.";
     else if (!inspect(tmp,incoming) || !installed(current)) error="Update could not be verified.";
     else if (incoming.build<=current) error="No newer DEV build available.";
-    else if (!extract(incoming,installer)) error="Download damaged or SD full.";
+    else if (!verifyPayload(incoming)) error="Download damaged. Try again.";
     else {
-        std::remove(installer);
         Package existing;
-        if (inspect(sources[2],existing) && existing.build>incoming.build) error="Newer update already on SD.";
-        else if (!aura_atomic_copy_file(tmp,sources[2])) error="Unable to save update.";
+        if (inspect(sources[2],existing) && existing.build>incoming.build && verifyPayload(existing)) error="Newer update already on SD.";
+        else if (!aura_atomic_replace_file(tmp,sources[2])) error="Unable to save update.";
         else error.clear();
     }
     std::remove(tmp);

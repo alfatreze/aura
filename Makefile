@@ -24,8 +24,8 @@ ROMFS_BIN		:= $(BUILD)/romfs.bin
 ROMFS_FILES		:= romfs/AuraUpdate.3dsx romfs/cacert.pem $(wildcard romfs/effects/*/effect.json)
 APP_TITLE		:= Aura
 # Keep preview versions separate from the monotonically increasing CIA title build.
-AURA_VERSION    := 0.4.0-dev.3
-AURA_TITLE_BUILD := 3
+AURA_VERSION    := 0.4.0-dev.4
+AURA_TITLE_BUILD := 4
 APP_DESCRIPTION := Aura $(AURA_VERSION) | 3DS and DS launcher
 APP_AUTHOR		:= Abel Santos
 ICON			:= assets/icon.png
@@ -60,7 +60,7 @@ $(BUILD):
 # Refresh only when the source revision or dirty state changes.
 $(BUILD)/version.hpp: version-check | $(BUILD)
 	@rev=$$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown); \
-	if ! git diff --quiet HEAD -- source include Makefile twl-bridge/arm7 twl-bridge/arm9; then rev="$$rev-dirty"; fi; \
+	if ! git diff --quiet HEAD -- source include Makefile updater romfs twl-bridge/arm7 twl-bridge/arm9; then rev="$$rev-dirty"; fi; \
 	printf '#define AURA_BUILD_REVISION "%s"\n' "$$rev" > "$@.tmp"; \
 	printf '#define AURA_TITLE_BUILD %s\n' "$(AURA_TITLE_BUILD)" >> "$@.tmp"; \
 	printf '#define AURA_RELEASE_VERSION "%s"\n' "$(AURA_VERSION)" >> "$@.tmp"; \
@@ -122,4 +122,5 @@ romfs/AuraUpdate.3dsx: $(addprefix $(BUILD)/,helper.o update.o cia_installer.o t
 
 .PHONY: dev-update
 dev-update: all-packages
+	@test -n "$(AURA_DEV_KEY)" || { echo "Set AURA_DEV_KEY to the DEV signing key."; exit 1; }
 	@python3 updater/package.py --version $(AURA_VERSION) --build $(AURA_TITLE_BUILD) --key "$(AURA_DEV_KEY)"

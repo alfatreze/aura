@@ -244,11 +244,6 @@ int main(int, char**) {
     RefreshHardwareTelemetry1Hz(controller.State(), ptmuOk, acOk);
     controller.ApplyAutoDayNightForHour(controller.State().clockHour);
 
-    // Initialize Slot-1 state so we only fire Click-In Spotlight on physical insertion transitions.
-    bool initialCart = false;
-    FSUSER_CardSlotIsInserted(&initialCart);
-    controller.State().lastCartInserted = initialCart;
-
     auto audioPtr = std::make_unique<aura3ds::AuraAudioEngine>();
     auto& audio = *audioPtr;
     audio.Init(controller.State().settings.audioMuted, controller.State().settings.bgmEnabled);
@@ -264,11 +259,13 @@ int main(int, char**) {
             [&](const char* msg) { renderer.RenderBootSplash(msg); });
         if (!scan.ok) {
             controller.State().libraryScanFailed = true;
-            controller.State().libraryIsDemo = true;
-            controller.InitDefaultDemoLibrary();
+            controller.State().libraryIsDemo = false;
+            controller.SetLibrary(std::move(scan.titles));
+            controller.State().storage = scan.storage;
+            controller.ShowToast("Incomplete library. Check SD and rescan.", 300);
             aura3ds::AuraLog(
                 aura3ds::LogLevel::Warn,
-                scan.error.empty() ? "Boot title scan failed — loaded read-only demo library" : scan.error);
+                scan.error.empty() ? "Boot title scan failed — preserving partial scan" : scan.error);
         } else {
             controller.State().libraryScanFailed = false;
             controller.State().libraryIsDemo = false;
@@ -279,6 +276,7 @@ int main(int, char**) {
         }
     } else {
         aura3ds::StorageSummary summary;
+        aura3ds::RefreshStorageTotals(summary);
         summary.installedCount = static_cast<uint32_t>(titles.size());
         for (const auto& t : titles) {
             if (t.platform == aura3ds::PlatformKind::NdsSd) summary.ndsBytes += t.sizeBytes;
@@ -290,6 +288,11 @@ int main(int, char**) {
         controller.State().storage = summary;
         controller.SetCiaFiles(aura3ds::ScanCiaFolder());
     }
+
+    // A card may still be starting up. Retry on the next poll until we read a title.
+    const auto& bootLibrary = controller.State().library;
+    controller.State().lastCartInserted = std::any_of(bootLibrary.begin(), bootLibrary.end(),
+        [](const auto& t) { return t.platform == aura3ds::PlatformKind::Slot1Cart; });
 
     // Boot-time crash recovery for interrupted 3DS User SaveData swaps & Aura launch session trust.
     renderer.RenderBootSplash("Checking save safety...");
@@ -433,7 +436,10 @@ int main(int, char**) {
         u32 kHeld = hidKeysHeld();
 
         auto& linkState = controller.State();
-        if (reviewOnBoot || linkState.requestSoftwareUpdate || linkState.reviewAirUpdate) {
+        // Let the player finish unlocking and dismiss foreground prompts before reviewing an inbox.
+        const bool canReviewOnBoot = reviewOnBoot && !linkState.HasBlockingModal() &&
+            linkState.view != aura3ds::AppView::ProfilePicker && linkState.view != aura3ds::AppView::QuarantinePicker;
+        if (canReviewOnBoot || linkState.requestSoftwareUpdate || linkState.reviewAirUpdate) {
             const bool manual=linkState.requestSoftwareUpdate, air=linkState.reviewAirUpdate;
             reviewOnBoot=linkState.requestSoftwareUpdate=linkState.reviewAirUpdate=false;
             std::string issue;
@@ -453,7 +459,11 @@ int main(int, char**) {
                 if (!newest(AURA_TITLE_BUILD,p,invalid) && manual) {
                     renderer.RenderBootSplash("Checking DEV release... B to cancel");
                     if (!ensureSocInit()) issue="Wi-Fi is unavailable.";
-                    else if (download(issue)) newest(AURA_TITLE_BUILD,p,invalid);
+                    else if (!download(issue)) {
+                        if (issue.empty()) issue="Download failed. Try Lens.";
+                    } else if (!newest(AURA_TITLE_BUILD,p,invalid) && !invalid) {
+                        issue="Update unavailable. Check your SD card.";
+                    }
                 }
                 if (p.build) {
                     const std::string change=std::string(AURA_RELEASE_VERSION)+" -> "+p.version;
@@ -477,7 +487,7 @@ int main(int, char**) {
                         if (prepareHandoff(p,issue)) break;
                     }
                     touching=false;
-                } else if (invalid && issue.empty()) issue="Update signature invalid. Copy again with Lens.";
+                } else if (invalid && issue.empty()) issue="Update files damaged. Copy again with Lens.";
             }
             if (!issue.empty() && (manual || air || invalid || p.build)) controller.ShowToast(issue,210);
             continue;
@@ -778,81 +788,58 @@ int main(int, char**) {
                     break;
             }
         } else {
-        if (kDown & KEY_START) {
-            if (controller.State().view == aura3ds::AppView::GameDrawer) {
-                controller.State().requestMinutesKeyboard = true;
-            } else if (controller.State().view == aura3ds::AppView::DisplayStudio) controller.GoBack();
-            else controller.OpenView(aura3ds::AppView::DisplayStudio);
-        }
-        if (kDown & KEY_SELECT) {
-            if ((kHeld & KEY_L) && (kHeld & KEY_R)) {
-                controller.ToggleGuestLock();
-            } else {
-                controller.CycleMainLayout();
-            }
-        }
-        if (kDown & KEY_RIGHT)  { controller.MoveSelection(1); audio.PlayFocusTick(); }
-        if (kDown & KEY_LEFT)   { controller.MoveSelection(-1); audio.PlayFocusTick(); }
-        if (kDown & KEY_DOWN)   { controller.MoveSelection(4); audio.PlayFocusTick(); }
-        if (kDown & KEY_UP)     { controller.MoveSelection(-4); audio.PlayFocusTick(); }
-        if (kDown & KEY_X) {
-            if (controller.State().profilesManifestCorrupt ||
-                controller.State().libraryIsDemo ||
-                controller.State().libraryScanFailed ||
-                !controller.State().favoritesOverlayLoaded) {
-                controller.ShowToast("Favorites locked while manifest/library is unsafe");
-            } else {
-                controller.ToggleFavorite();
-                aura3ds::SaveProfileFavorites(
-                    "sdmc:",
-                    controller.ActiveProfile().uid8,
-                    controller.ActiveProfile().isOwner,
-                    controller.State().library);
+            // Resolve one action against the view visible when these keys went down.
+            // In particular, A + B must never dismiss a tool and launch the game behind it.
+            using aura3ds::AppView;
+            const AppView view = controller.State().view;
+            const bool browsing = view == AppView::HomeGrid || view == AppView::BannerList || view == AppView::CoverFlow;
+            const bool game = browsing || view == AppView::GameDrawer;
+            const bool shoulders = (kHeld & KEY_L) && (kHeld & KEY_R);
+            if (kDown & KEY_B) {
+                if (view == AppView::HomeGrid && shoulders) controller.State().shouldExit = true;
+                else controller.GoBack();
+            } else if (kDown & KEY_SELECT) {
+                if (shoulders) controller.ToggleGuestLock();
+                else if (browsing) controller.CycleMainLayout();
+            } else if (kDown & KEY_START) {
+                if (view == AppView::GameDrawer) controller.State().requestMinutesKeyboard = true;
+                else if (view == AppView::DisplayStudio) controller.GoBack();
+                else if (browsing) controller.OpenView(AppView::DisplayStudio);
+            } else if (kDown & KEY_A) {
+                if (view == AppView::GiftUnwrap) {
+                    controller.TriggerGiftUnwrap();
+                    audio.PlayGiftChime();
+                } else if (game) {
+                    controller.RequestLaunchSelected();
+                }
+            } else if (game && (kDown & KEY_X)) {
+                if (controller.State().profilesManifestCorrupt || controller.State().libraryIsDemo ||
+                    controller.State().libraryScanFailed || !controller.State().favoritesOverlayLoaded) {
+                    controller.ShowToast("Favorites locked while manifest/library is unsafe");
+                } else {
+                    controller.ToggleFavorite();
+                    audio.PlayFocusTick();
+                }
+            } else if (game && (kDown & KEY_Y)) {
+                if (view == AppView::GameDrawer) controller.GoBack();
+                else controller.OpenView(AppView::GameDrawer);
+                audio.PlayDrawerWhoosh();
+            } else if (!shoulders && (kDown & (KEY_L | KEY_R))) {
+                const bool left = kDown & KEY_L;
+                if (view == AppView::GameNotes) {
+                    controller.SetNotePage((controller.State().activeNotePage + (left ? 7 : 1)) % 8);
+                } else if (view == AppView::DisplayStudio) {
+                    controller.StepStudioThemePage(left ? -1 : 1);
+                } else if (browsing) {
+                    if (left) controller.CycleFilter();
+                    else controller.CycleTheme();
+                }
+            } else if (game && (kDown & (KEY_RIGHT | KEY_LEFT | KEY_DOWN | KEY_UP))) {
+                const int step = view == AppView::HomeGrid ? aura3ds::LibraryGrid::columns : 1;
+                controller.MoveSelection((kDown & KEY_RIGHT) ? 1 : (kDown & KEY_LEFT) ? -1 :
+                                         (kDown & KEY_DOWN) ? step : -step);
                 audio.PlayFocusTick();
             }
-        }
-        if (kDown & KEY_Y) {
-            if (controller.State().view == aura3ds::AppView::GameDrawer) {
-                controller.GoBack();
-                audio.PlayDrawerWhoosh();
-            } else {
-                controller.OpenView(aura3ds::AppView::GameDrawer);
-                audio.PlayDrawerWhoosh();
-            }
-        }
-        if (kDown & KEY_L) {
-            if (controller.State().view == aura3ds::AppView::GameNotes) {
-                controller.SetNotePage((controller.State().activeNotePage + 7) % 8);
-            } else if (controller.State().view == aura3ds::AppView::DisplayStudio) {
-                controller.StepStudioThemePage(-1);
-            } else {
-                controller.CycleFilter();
-            }
-        }
-        if (kDown & KEY_R) {
-            if (controller.State().view == aura3ds::AppView::GameNotes) {
-                controller.SetNotePage((controller.State().activeNotePage + 1) % 8);
-            } else if (controller.State().view == aura3ds::AppView::DisplayStudio) {
-                controller.StepStudioThemePage(1);
-            } else {
-                controller.CycleTheme();
-            }
-        }
-        if (kDown & KEY_B) {
-            if (controller.State().view == aura3ds::AppView::HomeGrid && (kHeld & KEY_L) && (kHeld & KEY_R)) {
-                controller.State().shouldExit = true;
-            } else {
-                controller.GoBack();
-            }
-        }
-        if (kDown & KEY_A) {
-            if (controller.State().view == aura3ds::AppView::GiftUnwrap) {
-                controller.TriggerGiftUnwrap();
-                audio.PlayGiftChime();
-            } else {
-                controller.RequestLaunchSelected();
-            }
-        }
         }
 
         // Touch drag / tap / Game Notes stylus drawing handling
@@ -1082,8 +1069,8 @@ int main(int, char**) {
                    !installWorker.IsRunning()) {
             std::string ciaPath = std::move(controller.State().pendingCiaInstallPath);
             controller.State().pendingCiaInstallPath.clear();
-            if (controller.State().libraryIsDemo) {
-                controller.ShowToast("Demo mode — cannot install sample CIA");
+            if (controller.State().libraryIsDemo || controller.State().libraryScanFailed) {
+                controller.ShowToast("Rescan the library before installing.");
             } else {
                 std::array<uint8_t, 32> ciaDigest{};
                 uint64_t ciaBytes = 0;
@@ -1186,8 +1173,8 @@ int main(int, char**) {
             controller.State().requestSaveProfiles = false;
             if (controller.State().profilesManifestCorrupt) {
                 controller.ShowToast("profiles.json corrupt — refusing to overwrite");
-            } else {
-                aura3ds::SaveProfilesManifest("sdmc:", controller.State().profilesManifest);
+            } else if (!aura3ds::SaveProfilesManifest("sdmc:", controller.State().profilesManifest)) {
+                controller.ShowToast("Profile changes not saved. Check SD card.", 240);
             }
         }
         if (controller.State().requestMuteToggle) {
@@ -1542,7 +1529,10 @@ int main(int, char**) {
             controller.State().sharedLaunchConsented = false;
             const bool freshConsented = controller.State().freshSaveConsented;
             controller.State().freshSaveConsented = false;
-            if (controller.State().profilesManifestCorrupt) {
+            if (controller.State().libraryScanFailed || controller.State().libraryIsDemo) {
+                controller.State().pendingLaunch.reset();
+                controller.ShowToast("Check SD and rescan before launching.");
+            } else if (controller.State().profilesManifestCorrupt) {
                 controller.State().pendingLaunch.reset();
                 controller.ShowToast("profiles.json corrupt — launch locked");
             } else if (installWorker.IsRunning()) {

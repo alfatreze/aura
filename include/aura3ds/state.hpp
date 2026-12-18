@@ -25,6 +25,17 @@
 
 namespace aura3ds {
 
+// The grid, touch targets and D-pad must all advance by the same number of pixels.
+struct LibraryGrid {
+    static constexpr size_t columns = 4;
+    static constexpr size_t rows = 3;
+    static constexpr float pitch = 56.0f;
+    static constexpr float TileY(size_t index, float offset) {
+        return 36.0f + static_cast<float>(index / columns) * pitch - offset;
+    }
+    static constexpr bool Visible(float y) { return y >= 31.0f && y <= 153.0f; }
+};
+
 enum class ActiveModalKind : uint8_t {
     None = 0,
     CiaConfirm,
@@ -312,7 +323,6 @@ public:
     bool ToggleFavorite();
     uint8_t CycleSaveSlot();
     aura::BacklogRibbon CycleRibbon();
-    bool TogglePatchOrWide();
     void ToggleDrawerDetails();
     bool ToggleGuestLock();
     bool CanAccessAdminAction(std::string& outReason) const;
@@ -392,6 +402,7 @@ public:
     static std::string FormatPlayHours(uint32_t minutes);
 
 private:
+    void RebuildFilterPreserving(const TitleEntry* previous);
     AuraAppState _state;
     uint32_t _rngState = 0x5A3F19C1u;
 
